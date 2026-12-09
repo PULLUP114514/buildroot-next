@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-EPASS_DRM_APP_VERSION = 7df160d56d3ddca7a62f03cd885406b4202f2e4f
+EPASS_DRM_APP_VERSION = 492a172291ecdb8eece2868f8c1de29f081e6308
 EPASS_DRM_APP_SITE = $(call github,rhodesepass,drm_app_neo,$(EPASS_DRM_APP_VERSION))
 # epass-fonts: 提供 pkg-config 'epass-fonts', app 构建期据此取共享字体目录,
 # 不再自带字体 (字体由 epass-fonts 包装到 /usr/share/fonts/epass)。

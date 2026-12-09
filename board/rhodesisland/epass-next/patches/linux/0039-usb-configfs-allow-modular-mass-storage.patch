@@ -1,0 +1,12 @@
+Subject: [PATCH] usb: gadget: permit a loadable configfs mass storage function
+
+The display app binds the function only while its driver disk is visible.
+The existing usbfunc:mass_storage module alias supports configfs autoload.
+
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -345,3 +345,3 @@
+ config USB_CONFIGFS_MASS_STORAGE
+-	bool "Mass storage"
++	tristate "Mass storage"
+ 	depends on USB_CONFIGFS

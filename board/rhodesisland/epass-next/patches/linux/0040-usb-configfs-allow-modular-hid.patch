@@ -1,0 +1,9 @@
+Subject: [PATCH] usb: gadget: allow configfs HID to be built as a module
+
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -458,3 +458,3 @@
+ config USB_CONFIGFS_F_HID
+-	bool "HID function"
++	tristate "HID function"
+ 	depends on USB_CONFIGFS
