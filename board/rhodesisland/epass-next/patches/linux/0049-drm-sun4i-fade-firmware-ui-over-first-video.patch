@@ -1,0 +1,246 @@
+From: ePass maintainers
+Subject: [PATCH] drm: sun4i: fade the firmware UI over the first native video
+
+Keep the D1 boot framebuffer and its C8 palette on UI1 above the first
+native YUV frame, then fade it out on panel frame completions. Keep the
+CRTC vblank reference through the fade and drainage of firmware reads.
+A visible native UI takes ownership immediately.
+
+---
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -383,7 +383,7 @@
+  * no frame to tear.
+  */
+ static void sun8i_mixer_stage_arm(struct sun8i_mixer *mixer,
+-				  struct drm_crtc *crtc)
++				  struct drm_crtc *crtc, bool video_only)
+ {
+ 	unsigned long flags;
+ 	bool armed = false;
+@@ -394,6 +394,9 @@
+ 	if (drm_crtc_vblank_get(crtc) == 0) {
+ 		spin_lock_irqsave(&mixer->palette_hw_lock, flags);
+ 		sun8i_mixer_stage_merge(mixer);
++		/* An older UI update in the journal can replace firmware pixels. */
++		mixer->stage_video_only = video_only &&
++			(!mixer->stage_pending || mixer->stage_video_only);
+ 		if (mixer->stage_pending)
+ 			armed = true;	/* previous arm's reference stands */
+ 		else
+@@ -408,10 +411,78 @@
+ 		spin_lock_irqsave(&mixer->palette_hw_lock, flags);
+ 		sun8i_mixer_stage_merge(mixer);
+ 		sun8i_mixer_stage_flush(mixer);
++		mixer->stage_video_only = false;
++		if (mixer->boot_fade_left) {
++			mixer->boot_fade_left = 0;
++			WRITE_ONCE(mixer->boot_fb_pending, false);
++			mixer->boot_fb_frames = 2;
++		}
+ 		spin_unlock_irqrestore(&mixer->palette_hw_lock, flags);
+ 	}
+ }
+ 
++#define SUN8I_BOOT_FADE_FRAMES	18
++
++/* D1 mixer0 has VI0 underneath UI1; firmware used UI1 overlay 0 on pipe 0. */
++static bool sun8i_mixer_route_boot_overlay(struct sun8i_mixer *mixer)
++{
++	void __iomem *regs = mixer->palette_regs;
++	u32 ui = DE2_CH_BASE + DE2_CH_SIZE, bld = DE2_BLD_BASE;
++	u32 control = SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ui, 0);
++	u32 attr = readl(regs + control);
++	u32 addr = readl(regs + SUN8I_MIXER_CHAN_UI_LAYER_TOP_LADDR(ui, 0));
++	u32 size = readl(regs + SUN8I_MIXER_CHAN_UI_LAYER_SIZE(ui, 0));
++	unsigned int i;
++
++	if (!(attr & SUN8I_MIXER_CHAN_UI_LAYER_ATTR_EN) ||
++	    ((attr & SUN8I_MIXER_CHAN_UI_LAYER_ATTR_FBFMT_MASK) >>
++	     SUN8I_MIXER_CHAN_UI_LAYER_ATTR_FBFMT_OFFSET) != SUN8I_MIXER_FBFMT_PALETTE8 ||
++	    addr < mixer->boot_fb_base || addr >= mixer->boot_fb_base + mixer->boot_fb_size ||
++	    size != readl(regs + SUN8I_MIXER_BLEND_OUTSIZE(bld)))
++		return false;
++
++	if (!mixer->boot_fade_left) {
++		writel(size, regs + SUN8I_MIXER_BLEND_ATTR_INSIZE(bld, 1));
++		writel(0, regs + SUN8I_MIXER_BLEND_ATTR_COORD(bld, 1));
++	}
++	for (i = 0; i < mixer->stage_n; i++) {
++		struct sun8i_staged_write *write = &mixer->stage[i];
++
++		if (write->offset == control)
++			write->value = attr;
++		else if (write->offset == SUN8I_MIXER_BLEND_ROUTE(bld))
++			write->value |= 1U << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(1);
++		else if (write->offset == SUN8I_MIXER_BLEND_PIPE_CTL(bld))
++			write->value |= SUN8I_MIXER_BLEND_PIPE_CTL_EN(1);
++	}
++	return true;
++}
++
++static void sun8i_mixer_step_boot_fade(struct sun8i_mixer *mixer)
++{
++	void __iomem *regs = mixer->palette_regs;
++	u32 ui = DE2_CH_BASE + DE2_CH_SIZE, bld = DE2_BLD_BASE;
++	void __iomem *control = regs + SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ui, 0);
++	void __iomem *pipe = regs + SUN8I_MIXER_BLEND_PIPE_CTL(bld);
++	void __iomem *route = regs + SUN8I_MIXER_BLEND_ROUTE(bld);
++	u32 attr = readl(control);
++	unsigned int alpha;
++
++	if (--mixer->boot_fade_left) {
++		alpha = DIV_ROUND_CLOSEST(mixer->boot_fade_left * 255, SUN8I_BOOT_FADE_FRAMES);
++		attr &= ~(SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MASK |
++			  SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_MASK);
++		writel(attr | SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_LAYER |
++		       SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA(alpha), control);
++	} else {
++		writel(0, control);
++		writel(readl(pipe) & ~SUN8I_MIXER_BLEND_PIPE_CTL_EN(1), pipe);
++		writel(readl(route) & ~SUN8I_MIXER_BLEND_ROUTE_PIPE_MSK(1), route);
++		dev_printk(KERN_DEBUG, regmap_get_device(mixer->engine.regs),
++			   "Boot UI fade complete\n");
++	}
++}
++
+ /*
+  * Perform an armed palette upload from the TCON vblank interrupt.
+  *
+@@ -436,6 +507,7 @@
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+ 	struct drm_crtc *crtc = NULL, *stage_crtc = NULL, *boot_fb_crtc = NULL;
+ 	void __iomem *attr_reg, *pal_reg;
++	bool fade_started = false;
+ 	unsigned int i;
+ 	u32 ch_base;
+ 
+@@ -453,12 +525,32 @@
+ 	 * 0's live EN bit.
+ 	 */
+ 	if (mixer->stage_pending) {
++		stage_crtc = mixer->stage_crtc;
++		if (mixer->boot_fb_pending && mixer->stage_video_only &&
++		    sun8i_mixer_route_boot_overlay(mixer)) {
++			if (!mixer->boot_fade_left) {
++				mixer->boot_fade_left = SUN8I_BOOT_FADE_FRAMES;
++				mixer->boot_fb_crtc = stage_crtc;
++				stage_crtc = NULL;
++				fade_started = true;
++				dev_printk(KERN_DEBUG, regmap_get_device(engine->regs),
++					   "Boot UI fade started\n");
++			}
++		} else if (mixer->boot_fade_left) {
++			/* A native UI plane, blank or mode change owns this commit. */
++			mixer->boot_fade_left = 0;
++			dev_printk(KERN_DEBUG, regmap_get_device(engine->regs),
++				   "Boot UI fade superseded\n");
++		}
+ 		sun8i_mixer_stage_flush(mixer);
+ 		mixer->stage_pending = false;
+-		stage_crtc = mixer->stage_crtc;
+ 	}
+ 
+-	if (stage_crtc && mixer->boot_fb_pending) {
++	if (frame_done && mixer->boot_fade_left && !fade_started)
++		sun8i_mixer_step_boot_fade(mixer);
++
++	if (mixer->boot_fb_pending && !mixer->boot_fade_left &&
++	    (stage_crtc || mixer->boot_fb_crtc)) {
+ 		u32 attr, addr;
+ 
+ 		ch_base = DE2_CH_BASE + mixer->cfg->vi_num * DE2_CH_SIZE;
+@@ -471,9 +563,11 @@
+ 		    addr >= mixer->boot_fb_base + mixer->boot_fb_size) {
+ 			/* A different IRQ can flush the journal just before TRI_FINISH. */
+ 			mixer->boot_fb_frames = 2;
+-			mixer->boot_fb_pending = false;
+-			mixer->boot_fb_crtc = stage_crtc;
+-			stage_crtc = NULL;
++			WRITE_ONCE(mixer->boot_fb_pending, false);
++			if (!mixer->boot_fb_crtc) {
++				mixer->boot_fb_crtc = stage_crtc;
++				stage_crtc = NULL;
++			}
+ 		}
+ 	}
+ 
+@@ -631,7 +725,7 @@
+ 	struct drm_plane_state *plane_state;
+ 	struct drm_plane *plane;
+ 	struct sun8i_layer *boot_layer = NULL;
+-	bool visible = false;
++	bool visible = false, yuv_video = false;
+ 	u32 route = 0, pipe_en = 0;
+ 	struct sun8i_chan_rect {
+ 		struct sun8i_layer *layer;
+@@ -666,7 +760,7 @@
+ 
+ 		enable = plane_state->crtc && plane_state->visible;
+ 
+-		if (mixer->boot_video && !enable &&
++		if ((mixer->boot_video || READ_ONCE(mixer->boot_fb_pending)) && !enable &&
+ 		    layer->type == SUN8I_LAYER_TYPE_UI && layer->overlay == 0)
+ 			boot_layer = layer;
+ 
+@@ -678,6 +772,8 @@
+ 			continue;
+ 
+ 		visible = true;
++		if (layer->type == SUN8I_LAYER_TYPE_VI && plane_state->fb->format->is_yuv)
++			yuv_video = true;
+ 		c = &chan[layer->channel];
+ 		if (!c->layer) {
+ 			c->layer = layer;
+@@ -697,6 +793,11 @@
+ 	/* The app activates the CRTC before it has a framebuffer to present. */
+ 	if (mixer->boot_video && !visible)
+ 		return;
++	/*
++	 * The build journal also tells palette_arm() that no native UI0
++	 * can accept a new CLUT. Only the IRQ overrides the disable for
++	 * the duration of the firmware fade.
++	 */
+ 	if (boot_layer)
+ 		sun8i_ui_layer_disable(boot_layer);
+ 
+@@ -799,7 +900,7 @@
+ 
+ 	/* Everything this commit journaled lands at the next vblank. */
+ 	if (ui_ovl > 1)
+-		sun8i_mixer_stage_arm(mixer, crtc);
++		sun8i_mixer_stage_arm(mixer, crtc, yuv_video && !chan[1].layer);
+ 
+ 	if (mixer->cfg->de_type != SUN8I_MIXER_DE33)
+ 		regmap_write(engine->regs, SUN8I_MIXER_GLOBAL_DBUFF,
+@@ -1378,7 +1479,8 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&mixer->palette_hw_lock, flags);
+-	mixer->boot_fb_pending = false;
++	WRITE_ONCE(mixer->boot_fb_pending, false);
++	mixer->boot_fade_left = 0;
+ 	mixer->boot_fb_frames = 0;
+ 	boot_fb_crtc = mixer->boot_fb_crtc;
+ 	mixer->boot_fb_crtc = NULL;
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -247,6 +247,8 @@
+ 	size_t boot_fb_size;
+ 	struct work_struct boot_fb_work;
+ 	bool boot_fb_pending;
++	/* TRI_FINISH ticks left while the firmware UI overlays native video. */
++	unsigned int boot_fade_left;
+ 	unsigned int boot_fb_frames;
+ 	struct drm_crtc *boot_fb_crtc;
+ 	struct sunxi_engine		engine;
+@@ -319,6 +321,7 @@
+ 	 */
+ 	struct drm_crtc			*stage_crtc;
+ 	bool				stage_pending;
++	bool				stage_video_only;
+ 	unsigned int			build_n;
+ 	struct sun8i_staged_write	build[SUN8I_MIXER_STAGE_MAX];
+ 	unsigned int			stage_n;

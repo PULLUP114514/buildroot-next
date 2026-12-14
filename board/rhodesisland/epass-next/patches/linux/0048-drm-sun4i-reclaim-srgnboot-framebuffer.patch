@@ -1,0 +1,354 @@
+From: ePass maintainers
+Subject: [PATCH] drm: sun4i: reclaim the srgnboot C8 framebuffer
+
+Wait for the native register journal to land, verify that UI1 has
+stopped using the splash, and allow the DSI pipeline to drain. Retire
+and flush the firmware IOMMU mapping before returning the reserved pages.
+The retired IOVA remains excluded from DMA allocations.
+
+---
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -111,7 +111,7 @@
+ 	 *
+ 	 * This function is optional.
+ 	 */
+-	void (*vblank_quirk)(struct sunxi_engine *engine);
++	void (*vblank_quirk)(struct sunxi_engine *engine, bool frame_done);
+ 
+ 	/**
+ 	 * @mode_set:
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -611,7 +611,8 @@
+ 	return 0;
+ }
+ 
+-static void sun4i_backend_vblank_quirk(struct sunxi_engine *engine)
++static void sun4i_backend_vblank_quirk(struct sunxi_engine *engine,
++				       bool frame_done)
+ {
+ 	struct sun4i_backend *backend = engine_to_sun4i_backend(engine);
+ 	struct sun4i_frontend *frontend = backend->frontend;
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -782,7 +782,8 @@
+ 			   0);
+ 
+ 	if (engine->ops->vblank_quirk)
+-		engine->ops->vblank_quirk(engine);
++		engine->ops->vblank_quirk(engine,
++			status & SUN4I_TCON_GINT0_TCON0_TRI_FINISH_INT);
+ 
+ 	return IRQ_HANDLED;
+ }
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -243,6 +243,12 @@
+ 
+ struct sun8i_mixer {
+ 	bool boot_video;
++	phys_addr_t boot_fb_base;
++	size_t boot_fb_size;
++	struct work_struct boot_fb_work;
++	bool boot_fb_pending;
++	unsigned int boot_fb_frames;
++	struct drm_crtc *boot_fb_crtc;
+ 	struct sunxi_engine		engine;
+ 
+ 	const struct sun8i_mixer_cfg	*cfg;
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -11,7 +11,10 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/mm.h>
++#include <linux/of_reserved_mem.h>
+ #include <linux/platform_data/epass-display.h>
++#include <linux/sunxi-iommu.h>
+ #include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+ #include <linux/module.h>
+@@ -428,15 +431,21 @@
+  * window where a concurrent regmap write to ATTR could be clobbered as
+  * small as possible (the ATTR readback returns the shadow register).
+  */
+-static void sun8i_mixer_vblank_quirk(struct sunxi_engine *engine)
++static void sun8i_mixer_vblank_quirk(struct sunxi_engine *engine, bool frame_done)
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+-	struct drm_crtc *crtc = NULL, *stage_crtc = NULL;
++	struct drm_crtc *crtc = NULL, *stage_crtc = NULL, *boot_fb_crtc = NULL;
+ 	void __iomem *attr_reg, *pal_reg;
+ 	unsigned int i;
+ 	u32 ch_base;
+ 
+ 	spin_lock(&mixer->palette_hw_lock);
++
++	if (frame_done && mixer->boot_fb_frames && !--mixer->boot_fb_frames) {
++		boot_fb_crtc = mixer->boot_fb_crtc;
++		mixer->boot_fb_crtc = NULL;
++		schedule_work(&mixer->boot_fb_work);
++	}
+ 
+ 	/*
+ 	 * The journal goes first: it carries the overlay attributes this
+@@ -449,6 +458,25 @@
+ 		stage_crtc = mixer->stage_crtc;
+ 	}
+ 
++	if (stage_crtc && mixer->boot_fb_pending) {
++		u32 attr, addr;
++
++		ch_base = DE2_CH_BASE + mixer->cfg->vi_num * DE2_CH_SIZE;
++		attr = readl(mixer->palette_regs +
++			     SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ch_base, 0));
++		addr = readl(mixer->palette_regs +
++			     SUN8I_MIXER_CHAN_UI_LAYER_TOP_LADDR(ch_base, 0));
++		if (!(attr & SUN8I_MIXER_CHAN_UI_LAYER_ATTR_EN) ||
++		    addr < mixer->boot_fb_base ||
++		    addr >= mixer->boot_fb_base + mixer->boot_fb_size) {
++			/* A different IRQ can flush the journal just before TRI_FINISH. */
++			mixer->boot_fb_frames = 2;
++			mixer->boot_fb_pending = false;
++			mixer->boot_fb_crtc = stage_crtc;
++			stage_crtc = NULL;
++		}
++	}
++
+ 	if (mixer->palette_pending) {
+ 		/* The UI channels follow the VI ones. */
+ 		ch_base = DE2_CH_BASE + mixer->cfg->vi_num * DE2_CH_SIZE;
+@@ -483,6 +511,8 @@
+ 		drm_crtc_vblank_put(stage_crtc);
+ 	if (crtc)
+ 		drm_crtc_vblank_put(crtc);
++	if (boot_fb_crtc)
++		drm_crtc_vblank_put(boot_fb_crtc);
+ }
+ 
+ /*
+@@ -1054,11 +1084,44 @@
+ 	.write	= sun8i_mixer_palette_write,
+ };
+ 
++static void sun8i_mixer_release_boot_fb(struct work_struct *work)
++{
++	struct sun8i_mixer *mixer = container_of(work, struct sun8i_mixer,
++					       boot_fb_work);
++	struct device *dev = regmap_get_device(mixer->engine.regs);
++	unsigned long first = PHYS_PFN(mixer->boot_fb_base);
++	unsigned long end = first + (mixer->boot_fb_size >> PAGE_SHIFT);
++	struct property *keep;
++	unsigned long pfn;
++	int ret;
++
++	for (pfn = first; pfn < end; pfn++)
++		if (!pfn_valid(pfn) || !PageReserved(pfn_to_page(pfn)))
++			return;
++
++	keep = of_find_property(of_chosen, "srgn,keep-boot-display", NULL);
++	if (keep)
++		of_remove_property(of_chosen, keep);
++
++	ret = sunxi_iommu_retire_premap(dev, mixer->boot_fb_base,
++				       mixer->boot_fb_size);
++	if (ret) {
++		dev_warn(dev, "Keeping boot framebuffer reserved: %d\n", ret);
++		return;
++	}
++
++	for (pfn = first; pfn < end; pfn++)
++		free_reserved_page(pfn_to_page(pfn));
++
++	dev_info(dev, "Reclaimed %zu KiB from the boot framebuffer\n",
++		 mixer->boot_fb_size >> 10);
++}
++
+ static void sun8i_mixer_adopt_boot_palette(struct device *dev,
+ 					  struct sun8i_mixer *mixer)
+ {
+ 	struct device_node *fb, *mem;
+-	struct resource table, reserved;
++	struct resource table, reserved, pixels;
+ 	u8 *colors;
+ 	int i;
+ 
+@@ -1080,6 +1143,20 @@
+ 				mixer->palette[i] = get_unaligned_le32(colors + 4 * i);
+ 			memunmap(colors);
+ 		}
++
++		i = of_property_match_string(fb, "reg-names", "pixels");
++		if (i >= 0 && !of_address_to_resource(fb, i, &pixels) &&
++		    !of_reserved_mem_region_to_resource(fb, 0, &reserved) &&
++		    resource_contains(&reserved, &table) &&
++		    resource_contains(&reserved, &pixels) &&
++		    IS_ALIGNED(reserved.start, PAGE_SIZE) &&
++		    IS_ALIGNED(resource_size(&reserved), PAGE_SIZE) &&
++		    !of_property_read_bool(mem, "no-map") &&
++		    !of_property_read_bool(mem, "reusable")) {
++			mixer->boot_fb_base = reserved.start;
++			mixer->boot_fb_size = resource_size(&reserved);
++			mixer->boot_fb_pending = true;
++		}
+ 	}
+ 	of_node_put(mem);
+ put_fb:
+@@ -1271,6 +1348,7 @@
+ 
+ 	/* Also guards the staged-write journal, palette or not. */
+ 	spin_lock_init(&mixer->palette_hw_lock);
++	INIT_WORK(&mixer->boot_fb_work, sun8i_mixer_release_boot_fb);
+ 
+ 	if (sun8i_mixer_has_palette(mixer)) {
+ 		mutex_init(&mixer->palette_lock);
+@@ -1296,6 +1374,18 @@
+ 				 void *data)
+ {
+ 	struct sun8i_mixer *mixer = dev_get_drvdata(dev);
++	struct drm_crtc *boot_fb_crtc;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mixer->palette_hw_lock, flags);
++	mixer->boot_fb_pending = false;
++	mixer->boot_fb_frames = 0;
++	boot_fb_crtc = mixer->boot_fb_crtc;
++	mixer->boot_fb_crtc = NULL;
++	spin_unlock_irqrestore(&mixer->palette_hw_lock, flags);
++	if (boot_fb_crtc)
++		drm_crtc_vblank_put(boot_fb_crtc);
++	cancel_work_sync(&mixer->boot_fb_work);
+ 
+ 	if (sun8i_mixer_has_palette(mixer)) {
+ 		sysfs_remove_bin_file(&dev->kobj, &sun8i_mixer_palette_attr);
+--- a/drivers/iommu/sunxi-iommu.c
++++ b/drivers/iommu/sunxi-iommu.c
+@@ -24,6 +24,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/clk.h>
+ #include <linux/sizes.h>
++#include <linux/sunxi-iommu.h>
+ #include <linux/device.h>
+ #include <asm/cacheflush.h>
+ #include <linux/pm_runtime.h>
+@@ -116,6 +117,8 @@
+ struct sunxi_iommu_owner *global_iommu_owner;
+ static bool tlb_init_flag;
+ static struct device *dma_dev;
++static phys_addr_t retired_premap_base;
++static size_t retired_premap_size;
+ EXPORT_SYMBOL_GPL(global_iommu_domain);
+ 
+ /* ================================================================== */
+@@ -518,6 +521,12 @@
+ 	s_iova_start = iova_start;
+ 
+ 	mutex_lock(&sunxi_domain->dt_lock);
++
++	if (retired_premap_size && iova < retired_premap_base + retired_premap_size &&
++	    (u64)iova + size > retired_premap_base) {
++		mutex_unlock(&sunxi_domain->dt_lock);
++		return -EBUSY;
++	}
+ 
+ 	if (IOPDE_INDEX(iova_start) == IOPDE_INDEX(iova_end)) {
+ 		dent = iopde_offset(sunxi_domain->pgtable, iova_start);
+@@ -1400,6 +1409,63 @@
+ /* ================================================================== */
+ /* Reserved-memory regions                                             */
+ /* ================================================================== */
++int sunxi_iommu_retire_premap(struct device *dev, phys_addr_t base, size_t size)
++{
++	struct sunxi_iommu_dev *iommu = global_iommu_dev;
++	struct sunxi_iommu_domain *sunxi_domain = global_sunxi_iommu_domain;
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++	struct iommu_iotlb_gather gather;
++	struct iommu_resv_region *region;
++	struct property *premap;
++	unsigned long flags;
++	phys_addr_t addr;
++	u64 range[2];
++	size_t unmapped;
++	int ret;
++
++	if (!iommu || !sunxi_domain || domain != &sunxi_domain->domain)
++		return -ENODEV;
++
++	premap = of_find_property(dev->of_node, "sunxi-iova-premap", NULL);
++	if (!size || !IS_ALIGNED(base | size, SPAGE_SIZE) || !premap ||
++	    premap->length != sizeof(range) ||
++	    of_property_read_u64_array(dev->of_node, premap->name, range, 2) ||
++	    range[0] != base || range[1] != size)
++		return -EINVAL;
++
++	list_for_each_entry(region, &iommu->rsv_list, list)
++		if (region->start == base && region->length == size &&
++		    READ_ONCE(region->type) == IOMMU_RESV_DIRECT)
++			goto found;
++	return -ENOENT;
++
++found:
++	for (addr = base; addr < base + size; addr += SPAGE_SIZE)
++		if (iommu_iova_to_phys(domain, addr) != addr)
++			return -EINVAL;
++
++	mutex_lock(&sunxi_domain->dt_lock);
++	if (retired_premap_size) {
++		mutex_unlock(&sunxi_domain->dt_lock);
++		return -EBUSY;
++	}
++	/* Keep the IOVA excluded from DMA allocations and block stale direct maps. */
++	retired_premap_base = base;
++	retired_premap_size = size;
++	WRITE_ONCE(region->type, IOMMU_RESV_RESERVED);
++	mutex_unlock(&sunxi_domain->dt_lock);
++
++	iommu_iotlb_gather_init(&gather);
++	unmapped = iommu_unmap_fast(domain, base, size, &gather);
++	spin_lock_irqsave(&iommu->iommu_lock, flags);
++	ret = sunxi_tlb_flush(iommu);
++	spin_unlock_irqrestore(&iommu->iommu_lock, flags);
++	if (unmapped != size)
++		return -EIO;
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sunxi_iommu_retire_premap);
++
+ static int sunxi_iommu_check_cmd(struct device *dev, void *data)
+ {
+ 	struct iommu_resv_region *region;
+@@ -1481,7 +1547,7 @@
+ 
+ 	list_for_each_entry(entry, &global_iommu_dev->rsv_list, list) {
+ 		region = iommu_alloc_resv_region(entry->start, entry->length,
+-						 entry->prot, entry->type,
++						 entry->prot, READ_ONCE(entry->type),
+ 						 GFP_KERNEL);
+ 		if (region)
+ 			list_add_tail(&region->list, head);
+--- /dev/null
++++ b/include/linux/sunxi-iommu.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SUNXI_IOMMU_H
++#define _LINUX_SUNXI_IOMMU_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct device;
++
++#if IS_REACHABLE(CONFIG_SUNXI_IOMMU)
++int sunxi_iommu_retire_premap(struct device *dev, phys_addr_t base, size_t size);
++#else
++static inline int sunxi_iommu_retire_premap(struct device *dev,
++					    phys_addr_t base, size_t size)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif

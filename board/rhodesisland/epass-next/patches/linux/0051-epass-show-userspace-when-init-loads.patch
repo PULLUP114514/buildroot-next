@@ -1,0 +1,138 @@
+From: ePass maintainers
+Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
+
+--- a/arch/riscv/kernel/epass-boot-progress.c
++++ b/arch/riscv/kernel/epass-boot-progress.c
+@@ -2,16 +2,53 @@
+ #include <linux/dma-map-ops.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_data/epass-display.h>
++
++static DEFINE_MUTEX(footer_lock);
++static phys_addr_t userspace_footer;
++static u32 footer_bytes;
++static u8 userspace_ink, visible_ink;
++
++static bool reveal_ink(phys_addr_t addr, u32 bytes, u8 pending, u8 visible)
++{
++	u8 *footer = memremap(addr, bytes, MEMREMAP_WB);
++	u32 i;
++
++	if (!footer)
++		return false;
++	for (i = 0; i < bytes; i++)
++		if (footer[i] == pending)
++			footer[i] = visible;
++	arch_sync_dma_for_device(addr, bytes, DMA_TO_DEVICE);
++	memunmap(footer);
++	return true;
++}
++
++void epass_boot_init_loaded(const char *filename)
++{
++	guard(mutex)(&footer_lock);
++	if (!userspace_footer)
++		return;
++	if (reveal_ink(userspace_footer, footer_bytes, userspace_ink, visible_ink))
++		pr_info("ePass boot display: PID 1 loaded %s\n", filename);
++	userspace_footer = 0;
++}
++
++void epass_boot_progress_retire(void)
++{
++	guard(mutex)(&footer_lock);
++	userspace_footer = 0;
++}
++EXPORT_SYMBOL_GPL(epass_boot_progress_retire);
+ 
+ /* Run before the native mixer can replace and reclaim the firmware buffer. */
+ static int __init epass_boot_progress(void)
+ {
+ 	struct resource pixels, reserved;
+-	u32 progress[5];
+-	u8 *footer;
++	u32 progress[5], user_ink;
+ 	int i;
+ 
+ 	if (!epass_keep_boot_display())
+@@ -34,13 +71,14 @@
+ 	    bytes > resource_size(&pixels) - offset ||
+ 	    pending > U8_MAX || visible > U8_MAX || pending == visible)
+ 		return 0;
+-	footer = memremap(pixels.start + offset, bytes, MEMREMAP_WB);
+-	if (footer) {
+-		for (i = 0; i < bytes; i++)
+-			if (footer[i] == pending)
+-				footer[i] = visible;
+-		arch_sync_dma_for_device(pixels.start + offset, bytes, DMA_TO_DEVICE);
+-		memunmap(footer);
++	if (reveal_ink(pixels.start + offset, bytes, pending, visible) &&
++	    !of_property_read_u32(fb, "srgn,userspace-ink", &user_ink) &&
++	    user_ink <= U8_MAX && user_ink != pending && user_ink != visible &&
++	    user_ink != progress[2]) {
++		userspace_footer = pixels.start + offset;
++		footer_bytes = bytes;
++		userspace_ink = user_ink;
++		visible_ink = visible;
+ 	}
+ 	return 0;
+ }
+--- a/include/linux/platform_data/epass-display.h
++++ b/include/linux/platform_data/epass-display.h
+@@ -10,4 +10,12 @@
+ 	       of_property_read_bool(of_chosen, "srgn,keep-boot-display");
+ }
+ 
++#if defined(CONFIG_RISCV) && defined(CONFIG_ARCH_SUNXI)
++void epass_boot_init_loaded(const char *filename);
++void epass_boot_progress_retire(void);
++#else
++static inline void epass_boot_init_loaded(const char *filename) {}
++static inline void epass_boot_progress_retire(void) {}
+ #endif
++
++#endif
+--- a/init/main.c
++++ b/init/main.c
+@@ -100,6 +100,7 @@
+ #include <linux/jump_label.h>
+ #include <linux/kcsan.h>
+ #include <linux/init_syscalls.h>
++#include <linux/platform_data/epass-display.h>
+ #include <linux/stackdepot.h>
+ #include <linux/randomize_kstack.h>
+ #include <linux/pidfs.h>
+@@ -1457,6 +1458,7 @@
+ static int run_init_process(const char *init_filename)
+ {
+ 	const char *const *p;
++	int ret;
+ 
+ 	argv_init[0] = init_filename;
+ 	pr_info("Run %s as init process\n", init_filename);
+@@ -1466,7 +1468,10 @@
+ 	pr_debug("  with environment:\n");
+ 	for (p = envp_init; *p; p++)
+ 		pr_debug("    %s\n", *p);
+-	return kernel_execve(init_filename, argv_init, envp_init);
++	ret = kernel_execve(init_filename, argv_init, envp_init);
++	if (!ret)
++		epass_boot_init_loaded(init_filename);
++	return ret;
+ }
+ 
+ static int try_to_run_init_process(const char *init_filename)
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -1201,6 +1201,8 @@
+ 			return;
+ 
+ 	keep = of_find_property(of_chosen, "srgn,keep-boot-display", NULL);
++	/* Serialize an early native takeover with the one-shot PID 1 update. */
++	epass_boot_progress_retire();
+ 	if (keep)
+ 		of_remove_property(of_chosen, keep);

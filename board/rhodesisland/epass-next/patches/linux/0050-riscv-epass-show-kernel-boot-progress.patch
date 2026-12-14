@@ -1,0 +1,62 @@
+From: ePass maintainers
+Subject: [PATCH] riscv: sunxi: reveal ePass kernel status before DRM takes ownership
+
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -126,5 +126,6 @@
+ obj-$(CONFIG_ACPI)		+= acpi.o
+ obj-$(CONFIG_ACPI_NUMA)	+= acpi_numa.o
+ 
++obj-$(CONFIG_ARCH_SUNXI) += epass-boot-progress.o
+ obj-$(CONFIG_GENERIC_CPU_VULNERABILITIES) += bugs.o
+ obj-$(CONFIG_RISCV_USER_CFI) += usercfi.o
+--- /dev/null
++++ b/arch/riscv/kernel/epass-boot-progress.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/dma-map-ops.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/of_address.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_data/epass-display.h>
++
++/* Run before the native mixer can replace and reclaim the firmware buffer. */
++static int __init epass_boot_progress(void)
++{
++	struct resource pixels, reserved;
++	u32 progress[5];
++	u8 *footer;
++	int i;
++
++	if (!epass_keep_boot_display())
++		return 0;
++	struct device_node *fb __free(device_node) =
++		of_find_node_by_path("/chosen/framebuffer@43a01000");
++	if (!of_device_is_compatible(fb, "rhodesisland,epass-c8-framebuffer") ||
++	    of_property_read_u32_array(fb, "srgn,boot-progress", progress, 5))
++		return 0;
++	i = of_property_match_string(fb, "reg-names", "pixels");
++	if (i < 0 || of_address_to_resource(fb, i, &pixels) ||
++	    of_reserved_mem_region_to_resource(fb, 0, &reserved) ||
++	    !resource_contains(&reserved, &pixels) ||
++	    pixels.start != 0x43a01000 || resource_size(&pixels) != 720 * 1280)
++		return 0;
++
++	u32 offset = progress[0], bytes = progress[1];
++	u32 pending = progress[3], visible = progress[4];
++	if (!bytes || offset > resource_size(&pixels) ||
++	    bytes > resource_size(&pixels) - offset ||
++	    pending > U8_MAX || visible > U8_MAX || pending == visible)
++		return 0;
++	footer = memremap(pixels.start + offset, bytes, MEMREMAP_WB);
++	if (footer) {
++		for (i = 0; i < bytes; i++)
++			if (footer[i] == pending)
++				footer[i] = visible;
++		arch_sync_dma_for_device(pixels.start + offset, bytes, DMA_TO_DEVICE);
++		memunmap(footer);
++	}
++	return 0;
++}
++core_initcall(epass_boot_progress);

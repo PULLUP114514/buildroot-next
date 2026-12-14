@@ -1,0 +1,299 @@
+Subject: [PATCH] iommu: sunxi: preserve shared L2 tables and flush high IOVAs
+
+Separate VE and display allocations can share a 1 MiB directory entry.
+Unmapping a small allocation previously detached every other live mapping
+in that entry. Keep the 1 KiB L2 table for the lifetime of the domain and
+clear only the requested PTEs. Use the IOMMU core's inclusive gather range
+so a single-page unmap also reaches iotlb_sync.
+
+The range invalidation registers are 32 bits wide. In the top directory,
+adding a speculative page-walk guard can make END smaller than START.
+Flush micro-TLBs, macro-TLB and PTW cache in this case, including in the
+already locked fault handler. Poll the full flush with an atomic timeout
+that can expire with local interrupts disabled.
+
+---
+diff --git a/drivers/iommu/sunxi-iommu.c b/drivers/iommu/sunxi-iommu.c
+--- a/drivers/iommu/sunxi-iommu.c
++++ b/drivers/iommu/sunxi-iommu.c
+@@ -20,6 +20,7 @@
+ #include <linux/slab.h>
+ #include <linux/delay.h>
+ #include <linux/iommu.h>
++#include <linux/iopoll.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/clk.h>
+ #include <linux/sizes.h>
+@@ -170,14 +171,15 @@
+ /* ================================================================== */
+ static int sunxi_tlb_flush(struct sunxi_iommu_dev *iommu)
+ {
++	u32 val;
+ 	int ret;
+ 
+ 	sunxi_iommu_write(iommu, IOMMU_TLB_FLUSH_ENABLE_REG,
+ 			  MICRO_TLB_FLUSH_MASK(iommu->quirks->num_micro_tlbs) |
+ 			  PTW_CACHE_FLUSH_BIT |
+ 			  MACRO_TLB_FLUSH_BIT);
+-	ret = sunxi_wait_when(
+-		sunxi_iommu_read(iommu, IOMMU_TLB_FLUSH_ENABLE_REG), 2);
++	ret = readl_poll_timeout_atomic(iommu->base + IOMMU_TLB_FLUSH_ENABLE_REG,
++					val, !val, 1, 2000);
+ 	if (ret)
+ 		dev_err(iommu->dev, "Enable flush all request timed out\n");
+ 
+@@ -279,6 +281,17 @@
+ {
+ 	const struct sunxi_iommu_quirks *q = iommu->quirks;
+ 	bool effective_fix = q->has_prefetch_fix || iommu->prefetch_fixed;
++	unsigned int pad = q->tlb_ivld_range && !q->ptw_ivld_range &&
++			   !effective_fix ? 2 * SPD_SIZE : SPD_SIZE;
++	unsigned long flags;
++
++	/* The prefetch guard can exceed the 32-bit invalidation registers. */
++	if ((u64)iova + size + pad > U32_MAX) {
++		spin_lock_irqsave(&iommu->iommu_lock, flags);
++		sunxi_tlb_flush(iommu);
++		spin_unlock_irqrestore(&iommu->iommu_lock, flags);
++		return;
++	}
+ 
+ 	/* --- TLB invalidation --- */
+ 	if (q->tlb_ivld_range) {
+@@ -421,6 +434,9 @@
+ 	if (!pent)
+ 		return 0;
+ 
++	/* Publish the zeroed table before making its directory entry valid. */
++	dma_sync_single_for_device(dma_dev, virt_to_phys(pent), PT_SIZE,
++				   DMA_TO_DEVICE);
+ 	dma_sync_single_for_cpu(dma_dev, virt_to_phys(sent),
+ 				sizeof(*sent), DMA_TO_DEVICE);
+ 	*sent = __pa(pent) | DENT_VALID;
+@@ -589,164 +605,51 @@
+ 		container_of(domain, struct sunxi_iommu_domain, domain);
+ 	struct sunxi_iommu_dev *iommu = global_iommu_dev;
+ 	const struct sunxi_iommu_quirks *q = iommu->quirks;
+-	bool effective_fix = q->has_prefetch_fix || iommu->prefetch_fixed;
+-	size_t iova_start, iova_end, s_iova_start;
+-	size_t size = pgsize * pgcount;
+-	u32 *dent, *pent;
+-	int i;
+-	int flush_count = 0;
+-
+-	WARN_ON(!sunxi_domain->pgtable);
+-	iova_start = iova & IOMMU_PT_MASK;
+-	iova_end = SPAGE_ALIGN(iova + size) - SPAGE_SIZE;
+-	s_iova_start = iova_start;
+-
+-	gather->start = iova_start;
+-	gather->end = iova_end;
++	size_t size = pgsize * pgcount, unmapped = 0;
+ 
+ 	mutex_lock(&sunxi_domain->dt_lock);
++	while (unmapped < size) {
++		unsigned long addr = iova + unmapped;
++		u32 *dent = iopde_offset(sunxi_domain->pgtable, addr);
++		size_t entries, i;
++		u32 *pent;
+ 
+-	/* V3/V4: bulk TLB invalidation first */
+-	if (q->tlb_ivld_range)
+-		sunxi_tlb_invalid_range(iommu, iova_start, iova_end);
+-
+-	/* V4: also bulk PTW cache invalidation */
+-	if (q->ptw_ivld_range)
+-		sunxi_ptw_cache_invalid_range(iommu, iova_start, iova_end);
+-
+-	/* Case 1: iova_start and iova_end within same PDE */
+-	if (IOPDE_INDEX(iova_start) == IOPDE_INDEX(iova_end)) {
+-		dent = iopde_offset(sunxi_domain->pgtable, iova_start);
+-		if (IS_VALID(*dent)) {
+-			u32 *pent_page = iopte_page(dent);
+-
+-			for (flush_count = 0; iova_start <= iova_end;
+-			     iova_start += SPAGE_SIZE) {
+-				pent = iopte_offset(dent, iova_start);
+-				*pent = 0;
+-				if (!q->tlb_ivld_range)
+-					sunxi_tlb_invalid_addr(iommu,
+-						iova_start,
+-						(u32)IOMMU_PT_MASK);
+-				++flush_count;
+-			}
+-			dma_sync_single_for_device(dma_dev,
+-				virt_to_phys(iopte_offset(dent, s_iova_start)),
+-				flush_count << 2, DMA_TO_DEVICE);
+-
+-			if (!q->ptw_ivld_range)
+-				sunxi_ptw_cache_invalid_addr(iommu,
+-							     s_iova_start);
+-
+-			/* Free the PTE page */
+-			dma_sync_single_for_cpu(dma_dev,
+-				virt_to_phys(dent), sizeof(*dent),
+-				DMA_TO_DEVICE);
+-			*dent = 0;
+-			dma_sync_single_for_device(dma_dev,
+-				virt_to_phys(dent), sizeof(*dent),
+-				DMA_TO_DEVICE);
+-			sunxi_free_iopte(pent_page);
+-		}
+-		goto done;
+-	}
+-
+-	/* Case 2.1: first partial PDE */
+-	dent = iopde_offset(sunxi_domain->pgtable, iova_start);
+-	if (IS_VALID(*dent)) {
+-		for (flush_count = 0;
+-		     iova_start < SPDE_ALIGN(s_iova_start + 1);
+-		     iova_start += SPAGE_SIZE) {
+-			pent = iopte_offset(dent, iova_start);
+-			*pent = 0;
+-			if (!q->tlb_ivld_range)
+-				sunxi_tlb_invalid_addr(iommu, iova_start,
+-						       (u32)IOMMU_PT_MASK);
+-			++flush_count;
+-		}
+-		dma_sync_single_for_device(dma_dev,
+-			virt_to_phys(iopte_offset(dent, s_iova_start)),
+-			flush_count << 2, DMA_TO_DEVICE);
+-
+-		if (!q->ptw_ivld_range)
+-			sunxi_ptw_cache_invalid_addr(iommu, s_iova_start);
+-	}
+-
+-	/* Case 2.2: full PDEs in the middle */
+-	if (IOPDE_INDEX(iova_start) < IOPDE_INDEX(iova_end)) {
+-		for (i = IOPDE_INDEX(iova_start); i < IOPDE_INDEX(iova_end);
+-		     i++, iova_start += SPD_SIZE) {
+-			dent = iopde_offset(sunxi_domain->pgtable, iova_start);
+-			if (!IS_VALID(*dent))
+-				continue;
+-
+-			{
+-				u32 *pent_page = iopte_page(dent);
++		if (!IS_VALID(*dent))
++			break;
++		pent = iopte_offset(dent, addr);
++		entries = min((size - unmapped) >> IOMMU_PT_SHIFT,
++			      NUM_ENTRIES_PTE - IOPTE_INDEX(addr));
++		for (i = 0; i < entries && (pent[i] & SUNXI_PTE_PAGE_VALID); i++)
++			;
++		if (!i)
++			break;
+ 
+-				pent = iopte_offset(dent, iova_start);
+-				dma_sync_single_for_cpu(dma_dev,
+-					virt_to_phys(pent), PT_SIZE,
+-					DMA_TO_DEVICE);
+-				memset(pent, 0, PT_SIZE);
+-				dma_sync_single_for_device(dma_dev,
+-					virt_to_phys(pent), PT_SIZE,
+-					DMA_TO_DEVICE);
+-
+-				if (!q->tlb_ivld_range)
+-					sunxi_tlb_invalid_addr(iommu,
+-						iova_start,
+-						(u32)IOMMU_PD_MASK);
+-
+-				dma_sync_single_for_cpu(dma_dev,
+-					virt_to_phys(dent), sizeof(*dent),
+-					DMA_TO_DEVICE);
+-				*dent = 0;
+-				dma_sync_single_for_device(dma_dev,
+-					virt_to_phys(dent), sizeof(*dent),
+-					DMA_TO_DEVICE);
+-
+-				if (!q->ptw_ivld_range)
+-					sunxi_ptw_cache_invalid_addr(iommu,
+-								     iova_start);
+-				sunxi_free_iopte(pent_page);
+-			}
+-		}
+-	}
++		/*
++		 * Other mappings (and the hardware walker) can still use this
++		 * L2 table. Keep the table attached until domain teardown.
++		 */
++		memset(pent, 0, i * sizeof(*pent));
++		dma_sync_single_for_device(dma_dev, virt_to_phys(pent),
++					   i * sizeof(*pent), DMA_TO_DEVICE);
++		unmapped += i << IOMMU_PT_SHIFT;
++
++		if (!q->tlb_ivld_range) {
++			unsigned long page;
++			size_t n;
+ 
+-	/* Case 2.3: last partial PDE */
+-	s_iova_start = iova_start;
+-	dent = iopde_offset(sunxi_domain->pgtable, iova_start);
+-	if (IS_VALID(*dent)) {
+-		for (flush_count = 0; iova_start <= iova_end;
+-		     iova_start += SPAGE_SIZE) {
+-			pent = iopte_offset(dent, iova_start);
+-			*pent = 0;
+-			if (!q->tlb_ivld_range)
+-				sunxi_tlb_invalid_addr(iommu, iova_start,
+-						       (u32)IOMMU_PT_MASK);
+-			++flush_count;
++			for (n = 0, page = addr; n < i; n++, page += SPAGE_SIZE)
++				sunxi_tlb_invalid_addr(iommu, page, (u32)IOMMU_PT_MASK);
+ 		}
+-		dma_sync_single_for_device(dma_dev,
+-			virt_to_phys(iopte_offset(dent, s_iova_start)),
+-			flush_count << 2, DMA_TO_DEVICE);
+-
+ 		if (!q->ptw_ivld_range)
+-			sunxi_ptw_cache_invalid_addr(iommu, s_iova_start);
++			sunxi_ptw_cache_invalid_addr(iommu, addr);
++		if (i < entries)
++			break;
+ 	}
+-
+-done:
+-	/*
+-	 * V3 without prefetch-valid fix: need extra zap_tlb because the
+-	 * hardware may have prefetched stale entries during bulk-invalidate.
+-	 * V1/V2 already invalidate per-page inline.
+-	 * V4 does range PTW invalidation upfront so this is not needed.
+-	 */
+-	if (q->tlb_ivld_range && !q->ptw_ivld_range && !effective_fix)
+-		sunxi_zap_tlb(iommu, iova, size);
+-
++	if (unmapped)
++		iommu_iotlb_gather_add_range(gather, iova, unmapped);
+ 	mutex_unlock(&sunxi_domain->dt_lock);
+ 
+-	return size;
++	return unmapped;
+ }
+ 
+ /* ================================================================== */
+@@ -757,12 +660,10 @@
+ {
+ 	struct sunxi_iommu_domain *sunxi_domain =
+ 		container_of(domain, struct sunxi_iommu_domain, domain);
+-	unsigned long iova_start = gather->start & IOMMU_PT_MASK;
+-	unsigned long iova_end = SPAGE_ALIGN(gather->end);
+-	size_t size = iova_end - iova_start;
+ 
+ 	mutex_lock(&sunxi_domain->dt_lock);
+-	sunxi_zap_tlb(global_iommu_dev, iova_start, size);
++	sunxi_zap_tlb(global_iommu_dev, gather->start,
++		      gather->end - gather->start + 1);
+ 	mutex_unlock(&sunxi_domain->dt_lock);
+ }
+ 
+@@ -1046,6 +947,11 @@
+ {
+ 	const struct sunxi_iommu_quirks *q = iommu->quirks;
+ 
++	if ((u64)fault_addr + 2 * SPD_SIZE > U32_MAX) {
++		sunxi_tlb_flush(iommu);
++		return;
++	}
++
+ 	if (q->tlb_ivld_range) {
+ 		/* Range-based TLB invalidation */
+ 		sunxi_iommu_write(iommu, IOMMU_TLB_IVLD_START_ADDR_REG,

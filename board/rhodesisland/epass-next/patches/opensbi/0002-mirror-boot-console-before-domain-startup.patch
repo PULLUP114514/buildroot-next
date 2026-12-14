@@ -1,0 +1,198 @@
+Subject: [PATCH] Mirror cold boot output in the ePass C8 log window
+
+--- /dev/null
++++ b/platform/generic/boot-console.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-or-later */
++#ifndef EPASS_BOOT_CONSOLE_H
++#define EPASS_BOOT_CONSOLE_H
++
++#define BOOT_LOG_ADDR 0x43a00000UL
++#define BOOT_LOG_PIXELS 0x43a01000UL
++#define BOOT_LOG_STRIDE 720
++#define BOOT_LOG_TOP 78
++#define BOOT_LOG_HEIGHT 22
++#define BOOT_LOG_ROWS 51
++#define BOOT_LOG_COLS 56
++#define BOOT_LOG_LINE (BOOT_LOG_HEIGHT * BOOT_LOG_STRIDE)
++
++/* srgn,boot-console-v1 identifies this layout in the reserved C8 allocation. */
++struct boot_console {
++    unsigned char row, col, fg, bg, carriage_return;
++    unsigned char glyph[94][5];
++};
++
++static inline int boot_console_valid(const struct boot_console *con)
++{
++    return (con->row < BOOT_LOG_ROWS || (con->row == BOOT_LOG_ROWS && !con->col)) &&
++           con->col <= BOOT_LOG_COLS &&
++           con->fg != con->bg;
++}
++
++/* Return the first touched text row, or BOOT_LOG_ROWS for a cursor-only move. */
++static inline unsigned boot_console_put(struct boot_console *con,
++                                        unsigned char *pixels, unsigned char ch)
++{
++    unsigned first = BOOT_LOG_ROWS;
++    if (ch == '\r') {
++        con->carriage_return = 1;
++        return first;
++    }
++    if (ch != '\n' && ch != '\t' && (ch < ' ' || ch > '~'))
++        return first;
++    if (con->carriage_return && ch != '\n')
++        con->col = 0;
++    con->carriage_return = 0;
++    if (ch != '\n' && con->col == BOOT_LOG_COLS) {
++        con->col = 0;
++        ++con->row;
++    }
++    pixels += BOOT_LOG_TOP * BOOT_LOG_STRIDE;
++    if (con->row == BOOT_LOG_ROWS) {
++        BOOT_LOG_MOVE(pixels, pixels + BOOT_LOG_LINE, (BOOT_LOG_ROWS - 1) * BOOT_LOG_LINE);
++        --con->row;
++        first = 0;
++    } else {
++        first = con->row;
++    }
++    unsigned char *line = pixels + con->row * BOOT_LOG_LINE;
++    if (!con->col)
++        BOOT_LOG_FILL(line, con->bg, BOOT_LOG_LINE);
++    if (ch == '\n') {
++        ++con->row;
++        con->col = 0;
++        return first;
++    }
++    if (ch == '\t') {
++        con->col = (con->col + 8) & ~7u;
++        return first;
++    }
++    line += 24 + 12 * con->col++;
++    if (ch != ' ') {
++        const unsigned char *glyph = con->glyph[ch - '!'];
++        for (unsigned y = 0; y < 14; ++y) {
++            for (unsigned x = 0; x < 5; ++x)
++                if (glyph[x] & (1u << (y / 2)))
++                    line[2 * x] = line[2 * x + 1] = con->fg;
++            line += BOOT_LOG_STRIDE;
++        }
++    }
++    return first;
++}
++#endif
+--- a/platform/generic/platform.c
++++ b/platform/generic/platform.c
+@@ -9,6 +9,7 @@
+ 
+ #include <libfdt.h>
+ #include <platform_override.h>
++#include <sbi/sbi_console.h>
+ #include <sbi/riscv_asm.h>
+ #include <sbi/sbi_bitops.h>
+ #include <sbi/sbi_hartmask.h>
+@@ -29,6 +30,9 @@
+ #include <sbi_utils/serial/fdt_serial.h>
+ #include <sbi_utils/serial/semihosting.h>
+ #include <sbi_utils/timer/fdt_timer.h>
++#define BOOT_LOG_MOVE sbi_memmove
++#define BOOT_LOG_FILL sbi_memset
++#include "boot-console.h"
+ 
+ /* List of platform override modules generated at compile time */
+ extern const struct fdt_driver *const platform_override_modules[];
+@@ -215,6 +219,40 @@
+ 	return 0;
+ }
+ 
++static void epass_boot_write(const char *str, unsigned long len)
++{
++	for (unsigned long i = 0; i < len; i++)
++		boot_console_put((void *)BOOT_LOG_ADDR, (void *)BOOT_LOG_PIXELS, str[i]);
++	asm volatile(".long 0x0030000b\n.long 0x01a0000b" ::: "memory");
++}
++
++static void epass_boot_console_init(const void *fdt)
++{
++	int fb, mem, len;
++	const fdt32_t *prop;
++	u64 base, size;
++
++	if (fdt_node_check_compatible(fdt, 0, "rhodesisland,epass-next"))
++		return;
++	fb = fdt_path_offset(fdt, "/chosen/framebuffer@43a01000");
++	if (fb < 0 || fdt_node_check_compatible(fdt, fb, "rhodesisland,epass-c8-framebuffer"))
++		return;
++	prop = fdt_getprop(fdt, fb, "srgn,boot-console-v1", &len);
++	if (!prop || len != 4 || fdt32_to_cpu(*prop) != BOOT_LOG_ADDR)
++		return;
++	prop = fdt_getprop(fdt, fb, "memory-region", &len);
++	if (!prop || len != 4)
++		return;
++	mem = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(*prop));
++	if (mem < 0 || fdt_get_node_addr_size(fdt, mem, 0, &base, &size) ||
++	    base != BOOT_LOG_ADDR || size != 0xe2000 ||
++	    fdt_get_node_addr_size_by_name(fdt, fb, "pixels", &base, &size) ||
++	    base != BOOT_LOG_PIXELS || size != 720 * 1280 ||
++	    !boot_console_valid((const void *)BOOT_LOG_ADDR))
++		return;
++	sbi_console_set_boot_mirror(epass_boot_write);
++}
++
+ int generic_early_init(bool cold_boot)
+ {
+ 	const void *fdt = fdt_get_address();
+@@ -228,6 +266,7 @@
+ 		if (rc)
+ 			return rc;
+ 
++		epass_boot_console_init(fdt);
+ 		fdt_driver_init_all(fdt, fdt_early_drivers);
+ 	}
+ 
+--- a/include/sbi/sbi_console.h
++++ b/include/sbi/sbi_console.h
+@@ -33,6 +33,7 @@
+ int sbi_getc(void);
+ 
+ void sbi_putc(char ch);
++void sbi_console_set_boot_mirror(void (*write)(const char *, unsigned long));
+ 
+ void sbi_puts(const char *str);
+ 
+--- a/lib/sbi/sbi_console.c
++++ b/lib/sbi/sbi_console.c
+@@ -18,6 +18,12 @@
+ #define CONSOLE_TBUF_MAX 256
+ 
+ static const struct sbi_console_device *console_dev = NULL;
++static void (*boot_mirror)(const char *, unsigned long);
++
++void sbi_console_set_boot_mirror(void (*write)(const char *, unsigned long))
++{
++	boot_mirror = write;
++}
+ static char console_tbuf[CONSOLE_TBUF_MAX];
+ static u32 console_tbuf_len;
+ static spinlock_t console_out_lock	       = SPIN_LOCK_INITIALIZER;
+@@ -77,6 +83,8 @@
+ 
+ 	while (p < len)
+ 		p += nputs(&str[p], len - p);
++	if (boot_mirror)
++		boot_mirror(str, len);
+ }
+ 
+ void sbi_putc(char ch)
+--- a/lib/sbi/sbi_init.c
++++ b/lib/sbi/sbi_init.c
+@@ -416,6 +416,9 @@
+ 
+ 	run_all_tests();
+ 
++	/* Domain startup can enter S-mode. Runtime ecalls must never draw here. */
++	sbi_console_set_boot_mirror(NULL);
++
+ 	/*
+ 	 * Note: Startup domains after all initialization are done
+ 	 * otherwise boot HART of non-root domain can crash.
+

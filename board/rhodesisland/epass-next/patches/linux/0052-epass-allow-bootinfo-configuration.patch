@@ -1,0 +1,13 @@
+Subject: [PATCH] power: epass-bmc: allow bootinfo configuration over root control
+
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -399,7 +399,7 @@ static ssize_t bmc_control_store(struct device *dev, struct device_attribute *attr,
+ 	    strcmp(command, "file-bench") && strcmp(command, "file-bench-cancel") &&
+ 	    strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
+ 	    strncmp(command, "date ", 5) && strncmp(command, "time ", 5) &&
+-	    strncmp(command, "time-policy ", 12) &&
++	    strncmp(command, "time-policy ", 12) && strncmp(command, "bootinfo-set ", 13) &&
+ 	    strncmp(command, "wifi-sta ", 9))
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);

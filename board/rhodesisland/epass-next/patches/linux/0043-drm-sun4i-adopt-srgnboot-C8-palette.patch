@@ -1,0 +1,65 @@
+From: ePass firmware <firmware@localhost>
+Subject: [PATCH] drm: sun4i: adopt the firmware C8 palette on D1
+
+The D1 DE2 UI CLUT has no readback. Seed the native driver's shadow from
+srgnboot's reserved ARGB8888 table. Defer hardware writes to the normal
+vblank commit so the firmware's indexed scanout retains its colors.
+
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -16,6 +16,7 @@
+ #include <linux/unaligned.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/of_device.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
+@@ -1053,6 +1054,38 @@
+ 	.write	= sun8i_mixer_palette_write,
+ };
+ 
++static void sun8i_mixer_adopt_boot_palette(struct device *dev,
++					  struct sun8i_mixer *mixer)
++{
++	struct device_node *fb, *mem;
++	struct resource table, reserved;
++	u8 *colors;
++	int i;
++
++	fb = of_parse_phandle(dev->of_node, "srgn,boot-framebuffer", 0);
++	if (!fb)
++		return;
++	if (!of_device_is_compatible(fb, "rhodesisland,epass-c8-framebuffer"))
++		goto put_fb;
++	mem = of_parse_phandle(fb, "memory-region", 0);
++	i = of_property_match_string(fb, "reg-names", "palette");
++	if (i >= 0 && mem && !of_address_to_resource(fb, i, &table) &&
++	    !of_address_to_resource(mem, 0, &reserved) &&
++	    resource_size(&table) == sizeof(mixer->palette) &&
++	    resource_contains(&reserved, &table)) {
++		/* The CLUT is write-only. Seed the software copy without disturbing scanout. */
++		colors = memremap(table.start, resource_size(&table), MEMREMAP_WB);
++		if (colors) {
++			for (i = 0; i < ARRAY_SIZE(mixer->palette); i++)
++				mixer->palette[i] = get_unaligned_le32(colors + 4 * i);
++			memunmap(colors);
++		}
++	}
++	of_node_put(mem);
++put_fb:
++	of_node_put(fb);
++}
++
+ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 			      void *data)
+ {
+@@ -1241,6 +1274,8 @@
+ 
+ 	if (sun8i_mixer_has_palette(mixer)) {
+ 		mutex_init(&mixer->palette_lock);
++		if (mixer->boot_video)
++			sun8i_mixer_adopt_boot_palette(dev, mixer);
+ 		INIT_DELAYED_WORK(&mixer->palette_work,
+ 				  sun8i_mixer_palette_work);
+ 		if (sysfs_create_bin_file(&dev->kobj,

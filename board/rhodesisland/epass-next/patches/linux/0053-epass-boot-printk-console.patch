@@ -1,0 +1,213 @@
+Subject: [PATCH] Continue the ePass boot console until native scanout
+
+--- /dev/null
++++ b/arch/riscv/kernel/boot-console.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-or-later */
++#ifndef EPASS_BOOT_CONSOLE_H
++#define EPASS_BOOT_CONSOLE_H
++
++#define BOOT_LOG_ADDR 0x43a00000UL
++#define BOOT_LOG_PIXELS 0x43a01000UL
++#define BOOT_LOG_STRIDE 720
++#define BOOT_LOG_TOP 78
++#define BOOT_LOG_HEIGHT 22
++#define BOOT_LOG_ROWS 51
++#define BOOT_LOG_COLS 56
++#define BOOT_LOG_LINE (BOOT_LOG_HEIGHT * BOOT_LOG_STRIDE)
++
++/* srgn,boot-console-v1 identifies this layout in the reserved C8 allocation. */
++struct boot_console {
++    unsigned char row, col, fg, bg, carriage_return;
++    unsigned char glyph[94][5];
++};
++
++static inline int boot_console_valid(const struct boot_console *con)
++{
++    return (con->row < BOOT_LOG_ROWS || (con->row == BOOT_LOG_ROWS && !con->col)) &&
++           con->col <= BOOT_LOG_COLS &&
++           con->fg != con->bg;
++}
++
++/* Return the first touched text row, or BOOT_LOG_ROWS for a cursor-only move. */
++static inline unsigned boot_console_put(struct boot_console *con,
++                                        unsigned char *pixels, unsigned char ch)
++{
++    unsigned first = BOOT_LOG_ROWS;
++    if (ch == '\r') {
++        con->carriage_return = 1;
++        return first;
++    }
++    if (ch != '\n' && ch != '\t' && (ch < ' ' || ch > '~'))
++        return first;
++    if (con->carriage_return && ch != '\n')
++        con->col = 0;
++    con->carriage_return = 0;
++    if (ch != '\n' && con->col == BOOT_LOG_COLS) {
++        con->col = 0;
++        ++con->row;
++    }
++    pixels += BOOT_LOG_TOP * BOOT_LOG_STRIDE;
++    if (con->row == BOOT_LOG_ROWS) {
++        BOOT_LOG_MOVE(pixels, pixels + BOOT_LOG_LINE, (BOOT_LOG_ROWS - 1) * BOOT_LOG_LINE);
++        --con->row;
++        first = 0;
++    } else {
++        first = con->row;
++    }
++    unsigned char *line = pixels + con->row * BOOT_LOG_LINE;
++    if (!con->col)
++        BOOT_LOG_FILL(line, con->bg, BOOT_LOG_LINE);
++    if (ch == '\n') {
++        ++con->row;
++        con->col = 0;
++        return first;
++    }
++    if (ch == '\t') {
++        con->col = (con->col + 8) & ~7u;
++        return first;
++    }
++    line += 24 + 12 * con->col++;
++    if (ch != ' ') {
++        const unsigned char *glyph = con->glyph[ch - '!'];
++        for (unsigned y = 0; y < 14; ++y) {
++            for (unsigned x = 0; x < 5; ++x)
++                if (glyph[x] & (1u << (y / 2)))
++                    line[2 * x] = line[2 * x + 1] = con->fg;
++            line += BOOT_LOG_STRIDE;
++        }
++    }
++    return first;
++}
++#endif
+--- a/arch/riscv/kernel/epass-boot-progress.c
++++ b/arch/riscv/kernel/epass-boot-progress.c
+@@ -1,16 +1,58 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/dma-map-ops.h>
++#include <linux/console.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_data/epass-display.h>
++#define BOOT_LOG_MOVE memmove
++#define BOOT_LOG_FILL memset
++#include "boot-console.h"
+ 
+ static DEFINE_MUTEX(footer_lock);
+ static phys_addr_t userspace_footer;
+ static u32 footer_bytes;
+ static u8 userspace_ink, visible_ink;
++static struct boot_console *log_state;
++
++static void epass_log_write(struct console *con, const char *s, unsigned int len)
++{
++	u8 *pixels = (u8 *)log_state + (BOOT_LOG_PIXELS - BOOT_LOG_ADDR);
++	unsigned int first = BOOT_LOG_ROWS, end = 0;
++
++	for (unsigned int i = 0; i < len; i++) {
++		unsigned int row = boot_console_put(log_state, pixels, s[i]);
++
++		if (row < BOOT_LOG_ROWS) {
++			first = min(first, row);
++			end = max(end, min_t(unsigned int, log_state->row + 1, BOOT_LOG_ROWS));
++		}
++	}
++	if (first < end)
++		arch_sync_dma_for_device(BOOT_LOG_PIXELS + BOOT_LOG_TOP * BOOT_LOG_STRIDE +
++					 first * BOOT_LOG_LINE, (end - first) * BOOT_LOG_LINE,
++					 DMA_TO_DEVICE);
++}
++
++static struct console epass_log_console = {
++	.name = "epasslog",
++	.write = epass_log_write,
++	.flags = CON_ENABLED | CON_PRINTBUFFER,
++	.index = -1,
++};
++
++void epass_boot_console_stop(void)
++{
++	guard(mutex)(&footer_lock);
++	if (log_state) {
++		unregister_console(&epass_log_console);
++		memunmap(log_state);
++		log_state = NULL;
++	}
++}
++EXPORT_SYMBOL_GPL(epass_boot_console_stop);
+ 
+ static bool reveal_ink(phys_addr_t addr, u32 bytes, u8 pending, u8 visible)
+ {
+@@ -39,6 +81,7 @@
+ 
+ void epass_boot_progress_retire(void)
+ {
++	epass_boot_console_stop();
+ 	guard(mutex)(&footer_lock);
+ 	userspace_footer = 0;
+ }
+@@ -48,7 +91,7 @@
+ static int __init epass_boot_progress(void)
+ {
+ 	struct resource pixels, reserved;
+-	u32 progress[5], user_ink;
++	u32 progress[5], user_ink, console_addr;
+ 	int i;
+ 
+ 	if (!epass_keep_boot_display())
+@@ -71,6 +114,17 @@
+ 	    bytes > resource_size(&pixels) - offset ||
+ 	    pending > U8_MAX || visible > U8_MAX || pending == visible)
+ 		return 0;
++	if (!of_property_read_u32(fb, "srgn,boot-console-v1", &console_addr) &&
++	    console_addr == BOOT_LOG_ADDR && reserved.start == BOOT_LOG_ADDR &&
++	    resource_size(&reserved) == 0xe2000) {
++		log_state = memremap(reserved.start, resource_size(&reserved), MEMREMAP_WB);
++		if (log_state && boot_console_valid(log_state))
++			register_console(&epass_log_console);
++		else if (log_state) {
++			memunmap(log_state);
++			log_state = NULL;
++		}
++	}
+ 	if (reveal_ink(pixels.start + offset, bytes, pending, visible) &&
+ 	    !of_property_read_u32(fb, "srgn,userspace-ink", &user_ink) &&
+ 	    user_ink <= U8_MAX && user_ink != pending && user_ink != visible &&
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -793,6 +793,8 @@
+ 	/* The app activates the CRTC before it has a framebuffer to present. */
+ 	if (mixer->boot_video && !visible)
+ 		return;
++	if (mixer->boot_video)
++		epass_boot_console_stop();
+ 	/*
+ 	 * The build journal also tells palette_arm() that no native UI0
+ 	 * can accept a new CLUT. Only the IRQ overrides the disable for
+@@ -1480,6 +1482,8 @@
+ 	struct drm_crtc *boot_fb_crtc;
+ 	unsigned long flags;
+ 
++	if (mixer->boot_video)
++		epass_boot_console_stop();
+ 	spin_lock_irqsave(&mixer->palette_hw_lock, flags);
+ 	WRITE_ONCE(mixer->boot_fb_pending, false);
+ 	mixer->boot_fade_left = 0;
+--- a/include/linux/platform_data/epass-display.h
++++ b/include/linux/platform_data/epass-display.h
+@@ -13,9 +13,11 @@
+ #if defined(CONFIG_RISCV) && defined(CONFIG_ARCH_SUNXI)
+ void epass_boot_init_loaded(const char *filename);
+ void epass_boot_progress_retire(void);
++void epass_boot_console_stop(void);
+ #else
+ static inline void epass_boot_init_loaded(const char *filename) {}
+ static inline void epass_boot_progress_retire(void) {}
++static inline void epass_boot_console_stop(void) {}
+ #endif
+ 
+ #endif
+
