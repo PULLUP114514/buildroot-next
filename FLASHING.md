@@ -18,7 +18,7 @@ R0.5 通过 ESP 应用内嵌的 `srgnboot` 启动 Linux。USB 刷机使用
 - `epntool flash --factory --dry-run` 预检三芯片出厂重置。移除 `--dry-run` 后，
   D1s NAND 执行 scrub 并重装系统，ESP NOR 和 CH32 主 Flash 全片擦除后重写。
   工位可用 `--bridge-bin /路径/bridge-srgncity.bin` 选用发布页提供的独立桥镜像。
-  如果 OpenOCD 打印桥版本后无法连接 CH32，先确认使用了修正 SWIO 时序的桥镜像。
+  如果 OpenOCD 无法连接 CH32，或识别后报调试模块版本错误，先确认使用了修正 SWIO 时序的桥镜像。
 
 命令在 Buildroot 根目录执行。更多选项见 [epntool 使用说明](package/epntool/README.md)
 和 [底层维护工具](flasher/README.md)。
