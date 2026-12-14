@@ -29,13 +29,16 @@ def bmc_source(package):
 def generate(images, config):
     enabled = 'BR2_PACKAGE_CH32_TOUCH_FIRMWARE=y' in config.splitlines()
     result = {'schema_version': 1, 'board': 'epass-next', 'artifacts': {},
-              'default_ota_targets': ['boot', 'rootfs'], 'optional_ota_targets': ['uboot']}
-    for name, target in (('sunxi-spl.bin', None), ('u-boot.itb', 'uboot'),
+              'default_ota_targets': ['boot', 'rootfs'], 'optional_ota_targets': ['opensbi']}
+    for name, target in (('srgnboot.bin', None), ('u-boot.itb', None), ('opensbi.itb', 'opensbi'),
                          ('boot.itb', 'boot'), ('rootfs.ubi', 'rootfs')):
         path = images / name
         if path.is_file():
             result['artifacts'][name] = {'bytes': path.stat().st_size,
                                           'sha256': digest(path), 'ota_target': target}
+    logo = images / 'boot-logo.c8.gz'
+    result['artifacts'][logo.name] = {'bytes': logo.stat().st_size, 'sha256': digest(logo),
+                                      'usb_target': 'boot_logo', 'ota_target': None}
     if enabled:
         package = Path(__file__).resolve().parents[4] / 'package/ch32-touch-firmware'
         spec = importlib.util.spec_from_file_location('touch_manifest', package / 'manifest.py')
@@ -47,27 +50,27 @@ def generate(images, config):
             raise ValueError('stale or incompatible touch Git provenance; rebuild ch32-touch-firmware')
         binary = images / 'ch32-touch.bin'
         if (touch['file'] != binary.name or touch['bytes'] != binary.stat().st_size or
-                touch['sha256'] != digest(binary) or touch['ota_target'] != 'touch' or
-                touch['wire_target'] != 6 or touch['protocol_version'] != wire['TOUCH_PROTOCOL_VERSION'] or
+                touch['sha256'] != digest(binary) or touch['ota_target'] is not None or
+                touch['parent'] != 'bmc' or touch['protocol_version'] != wire['TOUCH_PROTOCOL_VERSION'] or
                 touch.get('frame_size') != wire['TOUCH_FRAME_SIZE'] or
                 touch.get('i2c_address') != wire['TOUCH_I2C_ADDRESS'] or
                 touch.get('protocol_definitions') != wire or
                 not 0 < touch['bytes'] <= 63488 or touch['bytes'] % 4):
             raise ValueError('stale or incompatible touch image; rebuild ch32-touch-firmware')
-        touch['requires_explicit_selection'] = True
-        result['artifacts'][binary.name] = touch
-        result['optional_ota_targets'].append('touch')
+        result['touch_firmware'] = touch
     if 'BR2_PACKAGE_EPASS_BMC_FIRMWARE=y' in config.splitlines():
         package = Path(__file__).resolve().parents[4] / 'package/epass-bmc-firmware'
         esp = json.loads((images / 'esp/manifest.json').read_text())
         if any(esp.get(key) != value for key, value in bmc_source(package).items()):
             raise ValueError('stale or incompatible ESP Git provenance; rebuild epass-bmc-firmware')
+        if enabled and esp.get('touch_sha256') != touch['sha256']:
+            raise ValueError('BMC contains stale touch firmware')
         required_esp = {'epass_bmc.bin', 'bootloader.bin', 'partition-table.bin',
-                        'ota_data_initial.bin', 'd1s_spl.bin', 'flash_args.json'}
+                        'ota_data_initial.bin', 'flash_args.json'}
         if set(esp['artifacts']) != required_esp:
             raise ValueError('incomplete ESP artifact manifest')
         if (esp['ota_target'] != 'bmc' or esp['wire_target'] != 7 or
-                esp['ota_file'] != 'epass_bmc.bin' or
+                esp['ota_file'] != 'epass_bmc.bin' or esp.get('srgnboot_sha256') != digest(images / 'srgnboot.bin') or
                 esp['sdk_lock_sha256'] != digest(package.parent / 'esp-idf/esp-idf.hash')):
             raise ValueError('stale or incompatible ESP firmware; rebuild epass-bmc-firmware')
         for name, artifact in esp['artifacts'].items():
@@ -85,6 +88,19 @@ def generate(images, config):
         match = re.search(rf'^{key}="([^"]+)"$', config, re.MULTILINE)
         if match:
             result[name] = match[1]
+    packages = images / 'packages'
+    if "BR2_PACKAGE_EPASS_PACKAGES=y" in config.splitlines():
+        catalog = json.loads((packages / 'packages.json').read_text())
+        if catalog.get('schema') != 3 or catalog.get('platform') != 'srgncity' or catalog.get('arch') != 'riscv64':
+            raise ValueError('wrong package catalog for srgncity')
+        result['platform'] = catalog['platform']
+        for item in [catalog['platform_package'], *catalog['items']]:
+            if (Path(item['file']).name != item['file'] or not item['file'].endswith('.eppk') or
+                    digest(packages / item['file']) != item['sha256']):
+                raise ValueError('stale EPPK payload')
+        result['packages'] = {'catalog': 'packages/packages.json', 'sha256': digest(packages / 'packages.json'),
+                              'abi': catalog['abi'],
+                              'rootfs_id': (packages / 'rootfs-id').read_text().strip()}
     return result
 
 

@@ -15,7 +15,8 @@
 #include "sun20i-d1s.dtsi"
 
 / {
-	model = "Arknights ePass Next (D1s)";
+	model = "ArkEPassNext";
+	srgn,platform = "srgncity";
 	compatible = "rhodesisland,epass-next", "allwinner,sun20i-d1s";
 
 	aliases {
@@ -35,6 +36,19 @@
 
 	chosen {
 		stdout-path = "serial3:115200n8";
+	};
+
+	/* The board may have no readable NAND when DFU starts. */
+	maintenance-panel {
+		reset-gpios = <&pio 6 12 GPIO_ACTIVE_LOW>;
+#include "boe_035.dtsi"
+	};
+
+	backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 5 50000 0>;
+		brightness-levels = <0 4 8 16 32 64 128 196 220 255>;
+		default-brightness-level = <5>;
 	};
 
 	/*
@@ -59,6 +73,13 @@
 	};
 
 	soc {
+		pwm: pwm@2000c00 {
+			compatible = "allwinner,sun20i-d1-pwm";
+			reg = <0x2000c00 0x400>;
+			#pwm-cells = <3>;
+			status = "disabled";
+		};
+
 		/*
 		 * The C906 CLINT is M-mode only, so nothing in U-Boot or Linux
 		 * ever touches it and the upstream dtsi does not describe it.
@@ -153,17 +174,12 @@
 			};
 
 			partition@40000 {
-				label = "uboot";
+				label = "opensbi";
 				reg = <0x40000 0x100000>;	/* 1M */
 				read-only;
 			};
 
 			partition@140000 {
-				label = "bootenv";
-				reg = <0x140000 0x20000>;	/* 128K */
-			};
-
-			partition@160000 {
 				/*
 				 * One partition holding two FITs, the way the
 				 * F1C boards do it and the way the flasher
@@ -173,17 +189,17 @@
 				 * one image to hand the flasher.
 				 */
 				label = "boot";
-				reg = <0x160000 0xa00000>;	/* 10M */
+				reg = <0x140000 0xa00000>;	/* 10M */
 			};
 
-			partition@b60000 {
+			partition@b40000 {
 				label = "rootfs";
-				reg = <0xb60000 0x1c00000>;	/* 28M */
+				reg = <0xb40000 0x1c00000>;	/* 28M */
 			};
 
-			partition@2760000 {
+			partition@2740000 {
 				label = "data";
-				reg = <0x2760000 0x58a0000>;	/* 88.6M */
+				reg = <0x2740000 0x58c0000>;	/* 88.75M */
 			};
 		};
 	};

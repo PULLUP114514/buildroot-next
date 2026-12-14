@@ -2,9 +2,7 @@
 /*
  * Copyright (C) 2025 Lukas Schmid <lukas.schmid@netcube.li>
  *
- * Common layer for every ePass Next revision. What varies between boards --
- * key GPIOs, the backlight PWM channel, the panel reset line -- lives in
- * base/devicetree-<rev>.dts instead, and the panel itself in screen/.
+ * Platform wiring and the associated panel live in devicetree-<platform>.dts.
  *
  * The mainboard uses EA3036 fixed rails, including 1.8V DDR2 supply.
  */
@@ -26,10 +24,7 @@
 
 	chosen {
 		stdout-path = "serial3:115200n8";
-		/*
-		 * this bootargs will not work. change bootargs in uboot env!
-		 */
-		bootargs = "i luv mostima, and paparus maybe?";
+		bootargs = "earlycon=sbi console=ttyS3,115200n8 clk_ignore_unused pd_ignore_unused cma=0 panic=0 rootwait ro root=ubi0:rootfs rootfstype=ubifs ubi.mtd=rootfs ubi.mtd=data,0,0,1,1 ubi.fm_autoconvert=1 init=/preinit";
 	};
 
 	memory@40000000 {
@@ -394,19 +389,12 @@
 			};
 
 			partition@40000 {
-				label = "uboot";
-				/* u-boot.itb: OpenSBI fw_dynamic + U-Boot */
+				label = "opensbi";
 				reg = <0x40000 0x100000>;	/* 1M */
 				read-only;
 			};
 
 			partition@140000 {
-				/* one erase block, holding env.txt */
-				label = "bootenv";
-				reg = <0x140000 0x20000>;	/* 128K */
-			};
-
-			partition@160000 {
 				/*
 				 * One partition holding two FITs, the way the
 				 * F1C boards do it and the way the flasher
@@ -416,19 +404,19 @@
 				 * one image to hand the flasher.
 				 */
 				label = "boot";
-				reg = <0x160000 0xa00000>;	/* 10M */
+				reg = <0x140000 0xa00000>;	/* 10M */
 			};
 
-			partition@b60000 {
+			partition@b40000 {
 				/* ubi0, one 24M volume: the read-only system */
 				label = "rootfs";
-				reg = <0xb60000 0x1c00000>;	/* 28M */
+				reg = <0xb40000 0x1c00000>;	/* 28M */
 			};
 
-			partition@2760000 {
+			partition@2740000 {
 				/* ubi1, rootfs_data: overlay upper + work */
 				label = "data";
-				reg = <0x2760000 0x58a0000>;	/* 88.6M */
+				reg = <0x2740000 0x58c0000>;	/* 88.75M */
 			};
 		};
 	};

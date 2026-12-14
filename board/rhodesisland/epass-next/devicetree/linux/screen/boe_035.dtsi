@@ -1,34 +1,8 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
-/*
- * Screen overlay: BOE panel driven by a Sitronix ST7703, 720x1280 MIPI DSI,
- * 3 lanes. The prev-generation boards carry the same panel and call it
- * boe_035, so it keeps that name here -- the tooling above matches on it.
- *
- * Selected by the "screen" key in the bootenv partition; U-Boot pulls
- * fdt-screen-<screen> out of dtbs.itb and applies it over the base tree.
- *
- * The base revision tree already declared panel@0 with its reset line and its
- * supplies, because those are board wiring. All this adds is which panel is
- * on the other end.
+/* Shared by the srgncity Linux tree and the standalone maintenance FIT.
+ * Timing: pclk_khz hact hfp hslen hbp vact vfp vslen vbp.
+ * Keep the kernel's panel-sitronix-st7703 epassnext entry in sync.
  */
-/dts-v1/;
-/plugin/;
-
-&panel {
-	compatible = "rhodesisland,epassnext-panel";
-	backlight = <&backlight>;
-	rotation = <0>;
-
-	/*
-	 * What U-Boot's srgn_splash needs to light this panel before Linux:
-	 * the video mode and the ST7703 DCS bring-up, kept next to the
-	 * compatible so a different screen overlay carries its own numbers.
-	 * The kernel driver ignores these; it has the same tables compiled in
-	 * (drivers/gpu/drm/panel/panel-sitronix-st7703.c, epassnext entry) --
-	 * if one changes, change both.
-	 *
-	 * timing: pclk_khz hact hfp hslen hbp vact vfp vslen vbp
-	 */
 	srgn,panel-timing = <64000 720 45 4 45 1280 30 8 20>;
 	srgn,dsi-lanes = <3>;
 
@@ -74,4 +48,3 @@
 		78 01 11
 		14 01 29
 	];
-};

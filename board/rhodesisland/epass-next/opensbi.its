@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/dts-v1/;
+
+/ {
+	description = "ePass Next OpenSBI";
+	#address-cells = <1>;
+	images {
+		opensbi {
+			description = "OpenSBI fw_dynamic";
+			data = /incbin/("fw_dynamic.bin");
+			type = "firmware";
+			os = "opensbi";
+			arch = "riscv";
+			compression = "none";
+			load = <0x40000000>;
+			entry = <0x40000000>;
+			hash { algo = "crc32"; };
+		};
+	};
+	configurations {
+		default = "normal";
+		normal { description = "Falcon"; firmware = "opensbi"; };
+	};
+};

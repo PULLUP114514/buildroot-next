@@ -4,12 +4,11 @@
 # Layout must match the partition tables in BOTH sun20i-d1s-epass-next.dts
 # files (Linux and U-Boot); nothing checks that they agree.
 #
-#   0x0000000  boot0    256K  SPL (eGON header, loaded by the BROM)
-#   0x0040000  uboot      1M  u-boot.itb (OpenSBI fw_dynamic + U-Boot proper)
-#   0x0140000  bootenv  128K  one erase block, env.txt
-#   0x0160000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
-#   0x0B60000  rootfs    28M  ubi0, one 24M read-only volume (overlay lower)
-#   0x2760000  data    88.6M  ubi1, rootfs_data (overlay upper + work)
+#   0x0000000  boot0    256K  reserved; BROM reads srgnboot from the BMC
+#   0x0040000  opensbi    1M  opensbi.itb (OpenSBI fw_dynamic)
+#   0x0140000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
+#   0x0B40000  rootfs    28M  ubi0, one 24M read-only volume (overlay lower)
+#   0x2740000  data    88.75M  ubi1, rootfs_data (overlay upper + work)
 #
 # data is left erased on purpose: preinit builds its UBI device and volume on
 # first boot, which is what lets a full reflash keep the user's data.
@@ -21,16 +20,14 @@ BINARIES_DIR="${BINARIES_DIR:-$1}"
 cmp "${BUILD_DIR}/linux-7.1.6/drivers/input/misc/ch32_touch_protocol.h" \
 	"${BOARD_DIR}/src/touch_protocol.h"
 
-SPL_OFF=$((0x0))
-UBOOT_OFF=$((0x40000))
-BOOTENV_OFF=$((0x140000))
-BOOT_OFF=$((0x160000))
+OPENSBI_OFF=$((0x40000))
+BOOT_OFF=$((0x140000))
 # dtbs.itb sits at the front of the boot partition in a slot of its own, and
 # kernel.itb follows it. Same arrangement as the prev-generation boards, which
 # is what the flasher already knows how to produce.
 DTBS_SLOT=$((0x100000))
-ROOTFS_OFF=$((0xb60000))
-DATA_OFF=$((0x2760000))
+ROOTFS_OFF=$((0xb40000))
+DATA_OFF=$((0x2740000))
 FLASH_SIZE=$((128 * 1024 * 1024))
 
 need() {
@@ -40,9 +37,14 @@ need() {
 	fi
 }
 
-need "${BINARIES_DIR}/sunxi-spl.bin"
+need "${BINARIES_DIR}/srgnboot.bin"
+need "${BINARIES_DIR}/fw_dynamic.bin"
 need "${BINARIES_DIR}/u-boot.itb"
 need "${BINARIES_DIR}/Image"
+
+python3 "${BOARD_DIR}/scripts/srgnlogo.py" encode --rgb565 \
+	"${BOARD_DIR}/logo/boot-logo-480.rgb565.gz" "${BINARIES_DIR}/boot-logo.c8.gz.tmp"
+mv -f "${BINARIES_DIR}/boot-logo.c8.gz.tmp" "${BINARIES_DIR}/boot-logo.c8.gz"
 
 DTB="${BINARIES_DIR}/sun20i-d1s-epass-next.dtb"
 need "$DTB"
@@ -64,6 +66,10 @@ fits() {
 # straight to DRAM.
 MKIMAGE="${HOST_DIR}/bin/mkimage"
 [ -x "$MKIMAGE" ] || MKIMAGE=mkimage
+cp "${BOARD_DIR}/opensbi.its" "${BINARIES_DIR}/opensbi.its"
+(cd "$BINARIES_DIR" && PATH="${HOST_DIR}/bin:$PATH" \
+	"$MKIMAGE" -f opensbi.its opensbi.itb > /dev/null)
+rm -f "${BINARIES_DIR}/opensbi.its"
 gzip -9 -c "${BINARIES_DIR}/Image" > "${BINARIES_DIR}/Image.gz"
 # dtc resolves /incbin/ against the directory holding the .its, so the .its
 # has to sit next to its payloads. mkimage shells out to dtc by name, hence
@@ -74,10 +80,7 @@ cp "${BOARD_DIR}/kernel.its" "${BINARIES_DIR}/kernel.its"
 rm -f "${BINARIES_DIR}/Image.gz" "${BINARIES_DIR}/kernel.its"
 echo "post-image: kernel.itb $(stat -c %s "${BINARIES_DIR}/kernel.itb") bytes (Image was $(stat -c %s "${BINARIES_DIR}/Image"))"
 
-# The device tree bundle: one base per revision, overlays per screen and
-# option. Built here rather than by the kernel because dtc needs -@ for the
-# overlays to resolve, and because it tracks the board directory, not the
-# kernel tree.
+# Keep DT symbols for the framebuffer handoff applied by srgnboot.
 BINARIES_DIR="$BINARIES_DIR" BUILD_DIR="$BUILD_DIR" HOST_DIR="$HOST_DIR" \
 	sh "${BOARD_DIR}/scripts/mkdt.sh"
 
@@ -94,14 +97,11 @@ dd if="${BINARIES_DIR}/dtbs.itb" of="$BOOTIMG" conv=notrunc status=none
 cat "${BINARIES_DIR}/kernel.itb" >> "$BOOTIMG"
 echo "post-image: boot.itb $(stat -c %s "$BOOTIMG") bytes"
 
-fits "${BINARIES_DIR}/sunxi-spl.bin" boot0 $((UBOOT_OFF - SPL_OFF))
-fits "${BINARIES_DIR}/u-boot.itb"    uboot $((BOOTENV_OFF - UBOOT_OFF))
+fits "${BINARIES_DIR}/srgnboot.bin" "BROM image" $((128 * 1024))
+fits "${BINARIES_DIR}/opensbi.itb" opensbi $((BOOT_OFF - OPENSBI_OFF))
 fits "$BOOTIMG"                      boot  $((ROOTFS_OFF - BOOT_OFF))
 
-# The identity blob, copied out so flash.py and flash.sh can write it.
-ENVTXT="${BINARIES_DIR}/env.txt"
-cp "${BOARD_DIR}/env.txt" "$ENVTXT"
-fits "$ENVTXT" bootenv $((BOOT_OFF - BOOTENV_OFF))
+rm -f "${BINARIES_DIR}/env.txt"
 
 if [ -f "${BINARIES_DIR}/rootfs.ubi" ]; then
 	fits "${BINARIES_DIR}/rootfs.ubi" rootfs $((DATA_OFF - ROOTFS_OFF))
@@ -109,30 +109,17 @@ else
 	echo "post-image: no rootfs.ubi built" >&2
 fi
 
-# What flash.py needs to run U-Boot out of DRAM over FEL. u-boot.itb is the
-# form the SPL loads; FEL has no SPL to do that, so the pieces go in
-# separately. U-Boot with CONFIG_OF_SEPARATE finds its dtb appended to its own
-# image, hence the concatenation -- but OpenSBI is handed the tree by address,
-# so it needs a copy of its own as well.
-UBDIR=$(echo "${BUILD_DIR}"/uboot-*/ | head -1)
-python3 "${BOARD_DIR}/scripts/check-spl-layout.py" "$UBDIR"
-if [ -f "${UBDIR}/u-boot-nodtb.bin" ] && [ -f "${UBDIR}/u-boot.dtb" ]; then
-	cat "${UBDIR}/u-boot-nodtb.bin" "${UBDIR}/u-boot.dtb" \
-		> "${BINARIES_DIR}/u-boot-fel.bin"
-	cp "${UBDIR}/u-boot.dtb" "${BINARIES_DIR}/u-boot.dtb"
-	echo "post-image: u-boot-fel.bin $(stat -c %s "${BINARIES_DIR}/u-boot-fel.bin") bytes"
-else
-	echo "post-image: no u-boot-nodtb.bin, FEL flashing will not work" >&2
-fi
+rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINARIES_DIR}/u-boot.dtb" "${BINARIES_DIR}/sunxi-spl.bin"
 
 # xfel's direct NAND commands address SPI0, while the physical NAND is on
 # SPI1. Use the board's FEL-to-U-Boot/DFU path for both normal and full erase.
 FLASHER_DIR="${BOARD_DIR}/../../../flasher"
 mkdir -p "${BINARIES_DIR}/flasher"
-for file in flash.py flash_esp.py ota.py bmc_ota.py esp_ota.py wch-uopbridge.cfg README.md; do
+for file in flash.py flash_esp.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do
 	need "${FLASHER_DIR}/${file}"
 	cp "${FLASHER_DIR}/${file}" "${BINARIES_DIR}/flasher/${file}"
 done
+cp "${BOARD_DIR}/scripts/srgnlogo.py" "${BINARIES_DIR}/flasher/srgnlogo.py"
 cp "${BOARD_DIR}/../../../flash.py" "${BINARIES_DIR}/flash.py"
 # Remove obsolete generated copies so old entry points cannot diverge.
 rm -f "${BINARIES_DIR}/flash_esp.py" "${BINARIES_DIR}/bmc_ota.py"
@@ -163,3 +150,4 @@ chmod +x "${BINARIES_DIR}/ota.sh"
 
 python3 "${BOARD_DIR}/scripts/release-manifest.py" \
 	--images "$BINARIES_DIR" --config "$BR2_CONFIG"
+rm -f "$BINARIES_DIR/release-manifest.sig"

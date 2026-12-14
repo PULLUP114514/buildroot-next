@@ -1,5 +1,5 @@
 /*
- * FIT holding a gzipped kernel and the board dtb.
+ * FIT holding a gzipped kernel.
  *
  * RISC-V has no self-decompressing image and U-Boot's booti will not take a
  * compressed one, so compression has to come from the container: bootm
@@ -9,16 +9,12 @@
  * load/entry sit at 0x40200000, the same place the FEL path pushes a raw
  * Image to, which keeps one address to remember rather than two.
  *
- * No dtb here: the device trees live in their own bundle (dtbs.itb, built by
- * mkdt.sh) because which one to use depends on the board revision and panel
- * recorded in the bootenv partition, and U-Boot has to layer overlays over it
- * before booting. Both FITs share the boot partition -- dtbs in a 1M slot at
- * the front, this one right after.
+ * The platform DT FIT occupies the first 1 MiB of boot, before the kernel.
  */
 /dts-v1/;
 
 / {
-	description = "Arknights ePass Next (D1s)";
+	description = "ArkEPassNext srgncity";
 	#address-cells = <1>;
 
 	images {

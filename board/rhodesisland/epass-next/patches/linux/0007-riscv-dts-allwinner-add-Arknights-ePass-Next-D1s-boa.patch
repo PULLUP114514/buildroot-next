@@ -44,10 +44,10 @@ index 1c91be38e..538b8e1b0 100644
  dtb-$(CONFIG_ARCH_SUNXI) += sun20i-d1s-mangopi-mq.dtb
 diff --git a/arch/riscv/boot/dts/allwinner/sun20i-d1s-epass-next.dts b/arch/riscv/boot/dts/allwinner/sun20i-d1s-epass-next.dts
 new file mode 100644
-index 000000000..697dcbd8e
+index 000000000..cfd65ea4d
 --- /dev/null
 +++ b/arch/riscv/boot/dts/allwinner/sun20i-d1s-epass-next.dts
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,540 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Copyright (C) 2025 Lukas Schmid <lukas.schmid@netcube.li>
@@ -66,7 +66,8 @@ index 000000000..697dcbd8e
 +#include <dt-bindings/reset/sun20i-d1-ccu.h>
 +
 +/ {
-+	model = "Arknights ePass Next R0.5 (D1s)";
++	model = "ArkEPassNext";
++	srgn,platform = "srgncity";
 +	compatible = "rhodesisland,epass-next", "allwinner,sun20i-d1s";
 +
 +	aliases {
@@ -485,19 +486,13 @@ index 000000000..697dcbd8e
 +			};
 +
 +			partition@40000 {
-+				label = "uboot";
++				label = "opensbi";
 +				/* u-boot.itb: OpenSBI fw_dynamic + U-Boot */
 +				reg = <0x40000 0x100000>;	/* 1M */
 +				read-only;
 +			};
 +
 +			partition@140000 {
-+				/* one erase block, holding env.txt */
-+				label = "bootenv";
-+				reg = <0x140000 0x20000>;	/* 128K */
-+			};
-+
-+			partition@160000 {
 +				/*
 +				 * One partition holding two FITs, the way the
 +				 * F1C boards do it and the way the flasher
@@ -507,19 +502,19 @@ index 000000000..697dcbd8e
 +				 * one image to hand the flasher.
 +				 */
 +				label = "boot";
-+				reg = <0x160000 0xa00000>;	/* 10M */
++				reg = <0x140000 0xa00000>;	/* 10M */
 +			};
 +
-+			partition@b60000 {
++			partition@b40000 {
 +				/* ubi0, one 24M volume: the read-only system */
 +				label = "rootfs";
-+				reg = <0xb60000 0x1c00000>;	/* 28M */
++				reg = <0xb40000 0x1c00000>;	/* 28M */
 +			};
 +
-+			partition@2760000 {
++			partition@2740000 {
 +				/* ubi1, rootfs_data: overlay upper + work */
 +				label = "data";
-+				reg = <0x2760000 0x58a0000>;	/* 88.6M */
++				reg = <0x2740000 0x58c0000>;	/* 88.75M */
 +			};
 +		};
 +	};

@@ -4,7 +4,8 @@
 #include "epass-next.dtsi"
 
 / {
-	model = "Arknights ePass Next R0.5 (D1s)";
+	model = "ArkEPassNext";
+	srgn,platform = "srgncity";
 
 	keys {
 		compatible = "gpio-keys";
@@ -28,22 +29,31 @@
 
 &dsi {
 	panel: panel@0 {
+		compatible = "rhodesisland,epassnext-panel";
+		backlight = <&backlight>;
+		rotation = <0>;
 		reg = <0>;
 		reset-gpios = <&pio 6 12 GPIO_ACTIVE_LOW>;
 		iovcc-supply = <&reg_vcc3v3>;
 		vcc-supply = <&reg_vcc3v3>;
+#include "../screen/boe_035.dtsi"
 	};
 };
 
 &spi0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&spi0_pins>;
+	/* An even legacy divider can then generate both 24 and 32 MHz. */
+	assigned-clocks = <&ccu CLK_SPI0>;
+	assigned-clock-parents = <&ccu CLK_PLL_AUDIO1_DIV2>;
+	assigned-clock-rates = <192000000>;
 	status = "okay";
 
 	bmc@0 {
 		compatible = "epass,bmc";
+		backlight = <&backlight>;
 		reg = <0>;
-		spi-max-frequency = <6000000>;
+		spi-max-frequency = <32000000>;
 	};
 };
 

@@ -6,7 +6,7 @@
 #     "numpy",
 # ]
 # ///
-"""从任意图片生成 boot splash logo(RGB565 LE raw + gzip,供 kernel.its 打包)。
+"""将任意图片制成 RGB565 LE + gzip 的离线素材。
 
 用法:
     uv run mklogo.py logo.png                  # 生成所有屏幕的 logo 到 ../logo/
@@ -14,8 +14,9 @@
     uv run mklogo.py logo.png -o /tmp/out      # 指定输出目录
     uv run mklogo.py logo.png --preview        # 顺便输出 PNG 预览
 
-图片按等比缩放放进可视区,黑边 letterbox。改完记得重新跑 buildroot 的
-make(post-image 会把 logo 打进 boot.itb),然后 DFU 刷 boot 分区。
+图片按等比缩放放进可视区，空白处为黑色。设置 ePass R0.5 的 BMC 启动图可
+直接执行 epntool logo set logo.png；已有的 256 色以内 RGB565 素材可用
+epntool logo encode --rgb565 原图.rgb565.gz logo.c8.gz 转码。
 """
 
 import argparse
@@ -97,14 +98,6 @@ def main() -> int:
         print(f"{out}  scanout {sw}x{sh}, visible {vw}x{vh}, "
               f"{gz_size} bytes gz ({gz_size / len(raw) * 100:.1f}% of raw)",
               flush=True)
-
-        # dtbs.itb 整个只有 1MiB 的 slot,而照片类图像截成 RGB565 后低位近似随机,
-        # gzip 压不动 —— 一份 720x1280 就能顶掉整个 slot,构建会在 buildimage.sh
-        # 的大小检查那里失败。早说一声比让人去猜 mkimage 报错好。
-        if gz_size > len(raw) // 2:
-            print("  警告: 几乎没压动。dtbs slot 只有 1 MiB, 这张图装不进去。\n"
-                  "  换成纯色块/少细节的图, 或者把图缩小放在黑底中间。",
-                  file=sys.stderr)
 
         if args.preview:
             frame.save(args.outdir / f"logo-{name}.preview.png")
