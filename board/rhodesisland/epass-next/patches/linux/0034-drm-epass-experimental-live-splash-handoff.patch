@@ -6,159 +6,60 @@ D-PHY and panel when the loader marks a live, identity-mapped splash.
 Keep the splash during an empty modeset and retire the firmware overlay
 with the first native plane commit at vblank. The loader leaves the
 firmware memory reserved while its direct mapping remains installed.
-
---- /dev/null
-+++ b/include/linux/platform_data/epass-display.h
-@@ -0,0 +1,13 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _LINUX_PLATFORM_DATA_EPASS_DISPLAY_H
-+#define _LINUX_PLATFORM_DATA_EPASS_DISPLAY_H
-+
-+#include <linux/of.h>
-+
-+static inline bool epass_keep_boot_display(void)
-+{
-+	return of_machine_is_compatible("rhodesisland,epass-next") &&
-+	       of_property_read_bool(of_chosen, "srgn,keep-boot-display");
-+}
-+
-+#endif
---- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
-+++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
-@@ -11,6 +11,7 @@
- #include <linux/delay.h>
- #include <linux/dma-mapping.h>
- #include <linux/io.h>
-+#include <linux/platform_data/epass-display.h>
- #include <linux/sysfs.h>
- #include <linux/unaligned.h>
+---
+diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7703.c b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+index ae62b2896..9b11136c4 100644
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+@@ -13,6 +13,7 @@
+ #include <linux/media-bus-format.h>
  #include <linux/module.h>
-@@ -598,6 +599,8 @@
- 	int ui_ovl = max(mixer->cfg->lay_cfg.ui_ovl_num, 1);
- 	struct drm_plane_state *plane_state;
- 	struct drm_plane *plane;
-+	struct sun8i_layer *boot_layer = NULL;
-+	bool visible = false;
- 	u32 route = 0, pipe_en = 0;
- 	struct sun8i_chan_rect {
- 		struct sun8i_layer *layer;
-@@ -632,6 +635,10 @@
+ #include <linux/of.h>
++#include <linux/platform_data/epass-display.h>
+ #include <linux/regulator/consumer.h>
  
- 		enable = plane_state->crtc && plane_state->visible;
+ #include <video/display_timing.h>
+@@ -54,6 +55,7 @@
+ #define ST7703_CMD_UNKNOWN_EF	 0xEF
  
-+		if (mixer->boot_video && !enable &&
-+		    layer->type == SUN8I_LAYER_TYPE_UI && layer->overlay == 0)
-+			boot_layer = layer;
-+
- 		DRM_DEBUG_DRIVER("  plane %d: chan=%d ovl=%d en=%d dst=" DRM_RECT_FMT "\n",
- 				 plane->base.id, layer->channel, layer->overlay,
- 				 enable, DRM_RECT_ARG(&plane_state->dst));
-@@ -639,6 +646,7 @@
- 		if (!enable)
- 			continue;
- 
-+		visible = true;
- 		c = &chan[layer->channel];
- 		if (!c->layer) {
- 			c->layer = layer;
-@@ -655,6 +663,12 @@
- 		}
- 	}
- 
-+	/* The app activates the CRTC before it has a framebuffer to present. */
-+	if (mixer->boot_video && !visible)
-+		return;
-+	if (boot_layer)
-+		sun8i_ui_layer_disable(boot_layer);
-+
- 	/* Place each overlay inside its channel's window. */
- 	if (ui_ovl > 1) {
- 		drm_for_each_plane(plane, state->dev) {
-@@ -750,6 +764,8 @@
- 		mutex_unlock(&mixer->palette_lock);
- 	}
- 
-+	mixer->boot_video = false;
-+
- 	/* Everything this commit journaled lands at the next vblank. */
- 	if (ui_ovl > 1)
- 		sun8i_mixer_stage_arm(mixer, crtc);
-@@ -1141,10 +1157,14 @@
- 		return PTR_ERR(mixer->reset);
- 	}
- 
--	if (of_device_is_compatible(dev->of_node,
-+	mixer->boot_video = epass_keep_boot_display() &&
-+		of_device_is_compatible(dev->of_node, "allwinner,sun20i-d1-de2-mixer-0");
-+
-+	if (!mixer->boot_video &&
-+	    (of_device_is_compatible(dev->of_node,
- 				    "allwinner,sun20i-d1-de2-mixer-0") ||
- 	    of_device_is_compatible(dev->of_node,
--				    "allwinner,sun20i-d1-de2-mixer-1")) {
-+				    "allwinner,sun20i-d1-de2-mixer-1"))) {
- 		/* Stop firmware DMA before simpledrm releases its framebuffer. */
- 		ret = reset_control_assert(mixer->reset);
- 		if (ret)
-@@ -1178,7 +1198,7 @@
- 	 * reason for the mixer to be functional. Make sure it's the
- 	 * case.
- 	 */
--	if (mixer->cfg->mod_rate)
-+	if (!mixer->boot_video && mixer->cfg->mod_rate)
- 		clk_set_rate(mixer->mod_clk, mixer->cfg->mod_rate);
- 
- 	clk_prepare_enable(mixer->mod_clk);
-@@ -1200,7 +1220,7 @@
- 		regmap_write(mixer->engine.regs, SUN50I_MIXER_FMT_EN, 0);
- 		regmap_write(mixer->engine.regs, SUN50I_MIXER_CDC0_EN, 0);
- 		regmap_write(mixer->engine.regs, SUN50I_MIXER_CDC1_EN, 0);
--	} else if (mixer->cfg->de_type == SUN8I_MIXER_DE2) {
-+	} else if (mixer->cfg->de_type == SUN8I_MIXER_DE2 && !mixer->boot_video) {
- 		for (i = 0; i < DE2_MIXER_UNIT_SIZE; i += 4)
- 			regmap_write(mixer->engine.regs, i, 0);
- 
-@@ -1213,7 +1233,8 @@
- 		regmap_write(mixer->engine.regs, SUN8I_MIXER_DCSC_EN, 0);
- 	}
- 
--	sun8i_mixer_init(mixer);
-+	if (!mixer->boot_video)
-+		sun8i_mixer_init(mixer);
- 
- 	/* Also guards the staged-write journal, palette or not. */
- 	spin_lock_init(&mixer->palette_hw_lock);
---- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
-+++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
-@@ -242,6 +242,7 @@
- };
- 
- struct sun8i_mixer {
+ struct st7703 {
 +	bool boot_video;
- 	struct sunxi_engine		engine;
+ 	struct device *dev;
+ 	struct drm_panel panel;
+ 	struct gpio_desc *reset_gpio;
+@@ -1044,7 +1046,8 @@ static int st7703_prepare(struct drm_panel *panel)
+ 	int ret;
  
- 	const struct sun8i_mixer_cfg	*cfg;
---- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
-+++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
-@@ -41,7 +41,7 @@
- 		regmap_write(layer->regs, offset, value);
- }
+ 	dev_dbg(ctx->dev, "Resetting the panel\n");
+-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	if (!ctx->boot_video)
++		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
  
--static void sun8i_ui_layer_disable(struct sun8i_layer *layer)
-+void sun8i_ui_layer_disable(struct sun8i_layer *layer)
- {
- 	u32 ch_base = sun8i_channel_base(layer);
+ 	ret = regulator_enable(ctx->iovcc);
+ 	if (ret < 0) {
+@@ -1059,6 +1062,11 @@ static int st7703_prepare(struct drm_panel *panel)
+ 		return ret;
+ 	}
  
---- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.h
-+++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.h
-@@ -62,6 +62,7 @@
- struct sun8i_mixer;
- struct sun8i_layer;
++	if (ctx->boot_video) {
++		ctx->boot_video = false;
++		return 0;
++	}
++
+ 	/* Give power supplies time to stabilize before deasserting reset. */
+ 	usleep_range(10000, 20000);
  
-+void sun8i_ui_layer_disable(struct sun8i_layer *layer);
- void sun8i_ui_layer_set_coord(struct sun8i_layer *layer, int x, int y);
- void sun8i_ui_layer_set_ovl_size(struct sun8i_layer *layer, int w, int h);
+@@ -1186,6 +1194,8 @@ static int st7703_probe(struct mipi_dsi_device *dsi)
  
+ 	ctx->dev = dev;
+ 	ctx->desc = of_device_get_match_data(dev);
++	ctx->boot_video = ctx->desc == &epassnext_panel_desc &&
++			  epass_keep_boot_display();
+ 
+ 	dsi->mode_flags = ctx->desc->mode_flags;
+ 	dsi->format = ctx->desc->format;
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index bf405a2aa..cef4542a8 100644
 --- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
 +++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
 @@ -12,6 +12,7 @@
@@ -169,7 +70,7 @@ firmware memory reserved while its direct mapping remains installed.
  #include <linux/platform_device.h>
  #include <linux/regmap.h>
  #include <linux/reset.h>
-@@ -713,6 +714,11 @@
+@@ -713,6 +714,11 @@ void sun4i_tcon_mode_set(struct sun4i_tcon *tcon,
  			 const struct drm_encoder *encoder,
  			 const struct drm_display_mode *mode)
  {
@@ -181,7 +82,7 @@ firmware memory reserved while its direct mapping remains installed.
  	switch (encoder->encoder_type) {
  	case DRM_MODE_ENCODER_DSI:
  		/* DSI is tied to special case of CPU interface */
-@@ -853,11 +859,13 @@
+@@ -855,11 +861,13 @@ static int sun4i_tcon_init_regmap(struct device *dev,
  		return PTR_ERR(tcon->regs);
  	}
  
@@ -197,7 +98,7 @@ firmware memory reserved while its direct mapping remains installed.
  	/* Disable IO lines and set them to tristate */
  	regmap_write(tcon->regs, SUN4I_TCON0_IO_TRI_REG, ~0);
  	regmap_write(tcon->regs, SUN4I_TCON1_IO_TRI_REG, ~0);
-@@ -1132,6 +1140,7 @@
+@@ -1135,6 +1143,7 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
  	tcon->dev = dev;
  	tcon->id = engine->id;
  	tcon->quirks = of_device_get_match_data(dev);
@@ -205,7 +106,7 @@ firmware memory reserved while its direct mapping remains installed.
  
  	tcon->lcd_rst = devm_reset_control_get(dev, "lcd");
  	if (IS_ERR(tcon->lcd_rst)) {
-@@ -1154,7 +1163,8 @@
+@@ -1157,7 +1166,8 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
  	}
  
  	/* Make sure our TCON is reset */
@@ -215,9 +116,11 @@ firmware memory reserved while its direct mapping remains installed.
  	if (ret) {
  		dev_err(dev, "Couldn't deassert our reset line\n");
  		return ret;
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.h b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+index fa23aa23f..65759aba1 100644
 --- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
 +++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
-@@ -253,6 +253,7 @@
+@@ -253,6 +253,7 @@ struct sun4i_tcon_quirks {
  };
  
  struct sun4i_tcon {
@@ -225,29 +128,8 @@ firmware memory reserved while its direct mapping remains installed.
  	struct device			*dev;
  	struct drm_device		*drm;
  	struct regmap			*regs;
---- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
-+++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
-@@ -10,6 +10,7 @@
- #include <linux/of.h>
- #include <linux/of_graph.h>
- #include <linux/platform_device.h>
-+#include <linux/platform_data/epass-display.h>
- 
- #include <dt-bindings/clock/sun8i-tcon-top.h>
- 
-@@ -190,8 +191,10 @@
- 	 * T113/D1 needs the mixer->TCON routing selected here; leaving this at
- 	 * 0 produces a tinted image. (John Watts, 2024-06-29)
- 	 */
--	writel(0x20, regs + TCON_TOP_PORT_SEL_REG);
--	writel(0, regs + TCON_TOP_GATE_SRC_REG);
-+	if (!epass_keep_boot_display()) {
-+		writel(0x20, regs + TCON_TOP_PORT_SEL_REG);
-+		writel(0, regs + TCON_TOP_GATE_SRC_REG);
-+	}
- 
- 	/*
- 	 * TCON TOP has two muxes, which select parent clock for each TCON TV
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+index 2e92b8c8a..3120949c8 100644
 --- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
 +++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
 @@ -15,6 +15,7 @@
@@ -258,7 +140,7 @@ firmware memory reserved while its direct mapping remains installed.
  #include <linux/platform_device.h>
  #include <linux/regmap.h>
  #include <linux/regulator/consumer.h>
-@@ -742,6 +743,41 @@
+@@ -742,6 +743,41 @@ static int sun6i_dsi_reset_boot_state(struct sun6i_dsi *dsi)
  	return ret;
  }
  
@@ -300,7 +182,7 @@ firmware memory reserved while its direct mapping remains installed.
  static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
  {
  	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
-@@ -756,6 +792,16 @@
+@@ -756,6 +792,16 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
  
  	DRM_DEBUG_DRIVER("Enabling DSI output\n");
  
@@ -317,8 +199,8 @@ firmware memory reserved while its direct mapping remains installed.
  	if (epass_panel && dsi->panel)
  		backlight_disable(dsi->panel->backlight);
  
-@@ -889,7 +935,36 @@
- 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+@@ -893,7 +939,36 @@ static const struct drm_encoder_funcs sun6i_dsi_enc_funcs = {
+ 	.destroy = drm_encoder_cleanup,
  };
  
 +static int sun6i_dsi_encoder_atomic_check(struct drm_encoder *encoder,
@@ -354,7 +236,7 @@ firmware memory reserved while its direct mapping remains installed.
  	.disable	= sun6i_dsi_encoder_disable,
  	.enable		= sun6i_dsi_encoder_enable,
  };
-@@ -1166,6 +1241,7 @@
+@@ -1174,6 +1249,7 @@ static int sun6i_dsi_probe(struct platform_device *pdev)
  	dsi->host.ops = &sun6i_dsi_host_ops;
  	dsi->host.dev = dev;
  	dsi->variant = variant;
@@ -362,9 +244,11 @@ firmware memory reserved while its direct mapping remains installed.
  
  	base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(base)) {
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
+index f1ddefe0f..c340d8e47 100644
 --- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
 +++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,7 @@ struct sun6i_dsi {
  	struct mipi_dsi_device	*device;
  	struct drm_device	*drm;
  	struct drm_panel	*panel;
@@ -372,6 +256,177 @@ firmware memory reserved while its direct mapping remains installed.
  
  	const struct sun6i_dsi_variant *variant;
  };
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index a2ac5a0ff..e68211bfe 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -11,6 +11,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/platform_data/epass-display.h>
+ #include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+ #include <linux/module.h>
+@@ -598,6 +599,8 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 	int ui_ovl = max(mixer->cfg->lay_cfg.ui_ovl_num, 1);
+ 	struct drm_plane_state *plane_state;
+ 	struct drm_plane *plane;
++	struct sun8i_layer *boot_layer = NULL;
++	bool visible = false;
+ 	u32 route = 0, pipe_en = 0;
+ 	struct sun8i_chan_rect {
+ 		struct sun8i_layer *layer;
+@@ -632,6 +635,10 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 
+ 		enable = plane_state->crtc && plane_state->visible;
+ 
++		if (mixer->boot_video && !enable &&
++		    layer->type == SUN8I_LAYER_TYPE_UI && layer->overlay == 0)
++			boot_layer = layer;
++
+ 		DRM_DEBUG_DRIVER("  plane %d: chan=%d ovl=%d en=%d dst=" DRM_RECT_FMT "\n",
+ 				 plane->base.id, layer->channel, layer->overlay,
+ 				 enable, DRM_RECT_ARG(&plane_state->dst));
+@@ -639,6 +646,7 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 		if (!enable)
+ 			continue;
+ 
++		visible = true;
+ 		c = &chan[layer->channel];
+ 		if (!c->layer) {
+ 			c->layer = layer;
+@@ -655,6 +663,12 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 		}
+ 	}
+ 
++	/* The app activates the CRTC before it has a framebuffer to present. */
++	if (mixer->boot_video && !visible)
++		return;
++	if (boot_layer)
++		sun8i_ui_layer_disable(boot_layer);
++
+ 	/* Place each overlay inside its channel's window. */
+ 	if (ui_ovl > 1) {
+ 		drm_for_each_plane(plane, state->dev) {
+@@ -750,6 +764,8 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 		mutex_unlock(&mixer->palette_lock);
+ 	}
+ 
++	mixer->boot_video = false;
++
+ 	/* Everything this commit journaled lands at the next vblank. */
+ 	if (ui_ovl > 1)
+ 		sun8i_mixer_stage_arm(mixer, crtc);
+@@ -1141,10 +1157,14 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		return PTR_ERR(mixer->reset);
+ 	}
+ 
+-	if (of_device_is_compatible(dev->of_node,
++	mixer->boot_video = epass_keep_boot_display() &&
++		of_device_is_compatible(dev->of_node, "allwinner,sun20i-d1-de2-mixer-0");
++
++	if (!mixer->boot_video &&
++	    (of_device_is_compatible(dev->of_node,
+ 				    "allwinner,sun20i-d1-de2-mixer-0") ||
+ 	    of_device_is_compatible(dev->of_node,
+-				    "allwinner,sun20i-d1-de2-mixer-1")) {
++				    "allwinner,sun20i-d1-de2-mixer-1"))) {
+ 		/* Stop firmware DMA before simpledrm releases its framebuffer. */
+ 		ret = reset_control_assert(mixer->reset);
+ 		if (ret)
+@@ -1178,7 +1198,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	 * reason for the mixer to be functional. Make sure it's the
+ 	 * case.
+ 	 */
+-	if (mixer->cfg->mod_rate)
++	if (!mixer->boot_video && mixer->cfg->mod_rate)
+ 		clk_set_rate(mixer->mod_clk, mixer->cfg->mod_rate);
+ 
+ 	clk_prepare_enable(mixer->mod_clk);
+@@ -1200,7 +1220,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		regmap_write(mixer->engine.regs, SUN50I_MIXER_FMT_EN, 0);
+ 		regmap_write(mixer->engine.regs, SUN50I_MIXER_CDC0_EN, 0);
+ 		regmap_write(mixer->engine.regs, SUN50I_MIXER_CDC1_EN, 0);
+-	} else if (mixer->cfg->de_type == SUN8I_MIXER_DE2) {
++	} else if (mixer->cfg->de_type == SUN8I_MIXER_DE2 && !mixer->boot_video) {
+ 		for (i = 0; i < DE2_MIXER_UNIT_SIZE; i += 4)
+ 			regmap_write(mixer->engine.regs, i, 0);
+ 
+@@ -1213,7 +1233,8 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 		regmap_write(mixer->engine.regs, SUN8I_MIXER_DCSC_EN, 0);
+ 	}
+ 
+-	sun8i_mixer_init(mixer);
++	if (!mixer->boot_video)
++		sun8i_mixer_init(mixer);
+ 
+ 	/* Also guards the staged-write journal, palette or not. */
+ 	spin_lock_init(&mixer->palette_hw_lock);
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index f26537715..289f985b9 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -242,6 +242,7 @@ struct sun8i_staged_write {
+ };
+ 
+ struct sun8i_mixer {
++	bool boot_video;
+ 	struct sunxi_engine		engine;
+ 
+ 	const struct sun8i_mixer_cfg	*cfg;
+diff --git a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+index f0aeb9a45..e13392d1b 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
++++ b/drivers/gpu/drm/sun4i/sun8i_tcon_top.c
+@@ -10,6 +10,7 @@
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
++#include <linux/platform_data/epass-display.h>
+ 
+ #include <dt-bindings/clock/sun8i-tcon-top.h>
+ 
+@@ -233,8 +234,10 @@ static int sun8i_tcon_top_setup(struct platform_device *pdev)
+ 		goto err_assert_reset;
+ 	}
+ 
+-	writel(0, regs + TCON_TOP_PORT_SEL_REG);
+-	writel(0, regs + TCON_TOP_GATE_SRC_REG);
++	if (!epass_keep_boot_display()) {
++		writel(0, regs + TCON_TOP_PORT_SEL_REG);
++		writel(0, regs + TCON_TOP_GATE_SRC_REG);
++	}
+ 
+ 	/*
+ 	 * TCON TOP has two muxes, which select parent clock for each TCON TV
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+index c6889aab1..6bf688d80 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -41,7 +41,7 @@ static void sun8i_ui_layer_write(struct sun8i_layer *layer, u32 offset,
+ 		regmap_write(layer->regs, offset, value);
+ }
+ 
+-static void sun8i_ui_layer_disable(struct sun8i_layer *layer)
++void sun8i_ui_layer_disable(struct sun8i_layer *layer)
+ {
+ 	u32 ch_base = sun8i_channel_base(layer);
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.h b/drivers/gpu/drm/sun4i/sun8i_ui_layer.h
+index 2ed33afa2..d1e095355 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.h
+@@ -62,6 +62,7 @@
+ struct sun8i_mixer;
+ struct sun8i_layer;
+ 
++void sun8i_ui_layer_disable(struct sun8i_layer *layer);
+ void sun8i_ui_layer_set_coord(struct sun8i_layer *layer, int x, int y);
+ void sun8i_ui_layer_set_ovl_size(struct sun8i_layer *layer, int w, int h);
+ 
+diff --git a/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c b/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
+index 36eab9527..55e5e3d62 100644
 --- a/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
 +++ b/drivers/phy/allwinner/phy-sun6i-mipi-dphy.c
 @@ -11,6 +11,7 @@
@@ -382,7 +437,7 @@ firmware memory reserved while its direct mapping remains installed.
  #include <linux/regmap.h>
  #include <linux/reset.h>
  
-@@ -185,6 +186,7 @@
+@@ -185,6 +186,7 @@ struct sun6i_dphy_variant {
  };
  
  struct sun6i_dphy {
@@ -390,7 +445,7 @@ firmware memory reserved while its direct mapping remains installed.
  	struct clk				*bus_clk;
  	struct clk				*mod_clk;
  	struct regmap				*regs;
-@@ -203,7 +205,10 @@
+@@ -203,7 +205,10 @@ static int sun6i_dphy_init(struct phy *phy)
  
  	reset_control_deassert(dphy->reset);
  	clk_prepare_enable(dphy->mod_clk);
@@ -402,7 +457,7 @@ firmware memory reserved while its direct mapping remains installed.
  
  	return 0;
  }
-@@ -492,6 +497,11 @@
+@@ -492,6 +497,11 @@ static int sun6i_dphy_power_on(struct phy *phy)
  {
  	struct sun6i_dphy *dphy = phy_get_drvdata(phy);
  
@@ -414,7 +469,7 @@ firmware memory reserved while its direct mapping remains installed.
  	switch (dphy->direction) {
  	case SUN6I_DPHY_DIRECTION_TX:
  		return sun6i_dphy_tx_power_on(dphy);
-@@ -556,6 +566,7 @@
+@@ -556,6 +566,7 @@ static int sun6i_dphy_probe(struct platform_device *pdev)
  	dphy = devm_kzalloc(&pdev->dev, sizeof(*dphy), GFP_KERNEL);
  	if (!dphy)
  		return -ENOMEM;
@@ -422,52 +477,22 @@ firmware memory reserved while its direct mapping remains installed.
  
  	dphy->variant = device_get_match_data(&pdev->dev);
  	if (!dphy->variant)
---- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
-+++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
-@@ -14,6 +14,7 @@
- #include <linux/mod_devicetable.h>
- #include <linux/module.h>
- #include <linux/of.h>
-+#include <linux/platform_data/epass-display.h>
- #include <linux/regulator/consumer.h>
- 
- #include <video/display_timing.h>
-@@ -53,6 +54,7 @@
- #define ST7703_CMD_UNKNOWN_EF	 0xEF
- 
- struct st7703 {
-+	bool boot_video;
- 	struct device *dev;
- 	struct drm_panel panel;
- 	struct gpio_desc *reset_gpio;
-@@ -949,7 +951,8 @@
- 	int ret;
- 
- 	dev_dbg(ctx->dev, "Resetting the panel\n");
--	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-+	if (!ctx->boot_video)
-+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
- 
- 	ret = regulator_enable(ctx->iovcc);
- 	if (ret < 0) {
-@@ -964,6 +967,11 @@
- 		return ret;
- 	}
- 
-+	if (ctx->boot_video) {
-+		ctx->boot_video = false;
-+		return 0;
-+	}
+diff --git a/include/linux/platform_data/epass-display.h b/include/linux/platform_data/epass-display.h
+new file mode 100644
+index 000000000..2d7f0f4b7
+--- /dev/null
++++ b/include/linux/platform_data/epass-display.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_PLATFORM_DATA_EPASS_DISPLAY_H
++#define _LINUX_PLATFORM_DATA_EPASS_DISPLAY_H
 +
- 	/* Give power supplies time to stabilize before deasserting reset. */
- 	usleep_range(10000, 20000);
- 
-@@ -1091,6 +1099,8 @@
- 
- 	ctx->dev = dev;
- 	ctx->desc = of_device_get_match_data(dev);
-+	ctx->boot_video = ctx->desc == &epassnext_panel_desc &&
-+			  epass_keep_boot_display();
- 
- 	dsi->mode_flags = ctx->desc->mode_flags;
- 	dsi->format = ctx->desc->format;
++#include <linux/of.h>
++
++static inline bool epass_keep_boot_display(void)
++{
++	return of_machine_is_compatible("rhodesisland,epass-next") &&
++	       of_property_read_bool(of_chosen, "srgn,keep-boot-display");
++}
++
++#endif

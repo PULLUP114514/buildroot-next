@@ -6,15 +6,12 @@ Subject: [PATCH 6/13] drm/panel: st7703: add Arknights ePass Next panel
 MIPI-DSI panel used by the ePass Next board. Init sequence from the
 linux-next port.
 ---
- drivers/gpu/drm/panel/panel-sitronix-st7703.c | 213 ++++++++++++++++++
- 1 file changed, 213 insertions(+)
-
 diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7703.c b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
-index 6c348fe28..493aee4c4 100644
+index 70f728247..3ba511b50 100644
 --- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
 +++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
-@@ -673,6 +673,218 @@ static const struct st7703_panel_desc gameforcechi_desc = {
- 	.init_sequence = gameforcechi_init_sequence,
+@@ -768,6 +768,218 @@ static const struct st7703_panel_desc ayaneo_pocket_ds_lower_desc = {
+ 	.init_sequence = ayaneo_pocket_ds_lower_init_sequence,
  };
  
 +static void epassnext_panel_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
@@ -232,7 +229,7 @@ index 6c348fe28..493aee4c4 100644
  static int st7703_enable(struct drm_panel *panel)
  {
  	struct st7703 *ctx = panel_to_st7703(panel);
-@@ -921,6 +1133,7 @@ static const struct of_device_id st7703_of_match[] = {
+@@ -1017,6 +1229,7 @@ static const struct of_device_id st7703_of_match[] = {
  	{ .compatible = "powkiddy,rgb30-panel", .data = &rgb30panel_desc },
  	{ .compatible = "rocktech,jh057n00900", .data = &jh057n00900_panel_desc },
  	{ .compatible = "xingbangda,xbd599", .data = &xbd599_desc },

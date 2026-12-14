@@ -16,8 +16,9 @@ set -e
 
 BOARD_DIR="$(dirname "$0")"
 BINARIES_DIR="${BINARIES_DIR:-$1}"
+KDIR="${2:?missing Buildroot Linux source directory}"
 
-cmp "${BUILD_DIR}/linux-7.1.6/drivers/input/misc/ch32_touch_protocol.h" \
+cmp "${KDIR}/drivers/input/misc/ch32_touch_protocol.h" \
 	"${BOARD_DIR}/src/touch_protocol.h"
 
 OPENSBI_OFF=$((0x40000))
@@ -81,8 +82,8 @@ rm -f "${BINARIES_DIR}/Image.gz" "${BINARIES_DIR}/kernel.its"
 echo "post-image: kernel.itb $(stat -c %s "${BINARIES_DIR}/kernel.itb") bytes (Image was $(stat -c %s "${BINARIES_DIR}/Image"))"
 
 # Keep DT symbols for the framebuffer handoff applied by srgnboot.
-BINARIES_DIR="$BINARIES_DIR" BUILD_DIR="$BUILD_DIR" HOST_DIR="$HOST_DIR" \
-	sh "${BOARD_DIR}/scripts/mkdt.sh"
+BINARIES_DIR="$BINARIES_DIR" HOST_DIR="$HOST_DIR" \
+	sh "${BOARD_DIR}/scripts/mkdt.sh" "$KDIR"
 
 need "${BINARIES_DIR}/dtbs.itb"
 fits "${BINARIES_DIR}/dtbs.itb" "dtbs slot" "$DTBS_SLOT"

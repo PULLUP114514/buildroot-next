@@ -63,7 +63,7 @@ index 4483fe9c9..ba6a5ed33 100644
  obj-$(CONFIG_SND_SUN50I_DMIC) += sun50i-dmic.o
 diff --git a/sound/soc/sunxi/sun20i-d1-codec-analog.c b/sound/soc/sunxi/sun20i-d1-codec-analog.c
 new file mode 100644
-index 000000000..a6f68e563
+index 000000000..96f5a5afd
 --- /dev/null
 +++ b/sound/soc/sunxi/sun20i-d1-codec-analog.c
 @@ -0,0 +1,259 @@
@@ -327,7 +327,7 @@ index 000000000..a6f68e563
 +MODULE_LICENSE("GPL");
 +MODULE_ALIAS("platform:sun20i-d1-codec-analog");
 diff --git a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
-index 93f511fb6..ba064c1de 100644
+index ff56700a9..ef9b2b903 100644
 --- a/sound/soc/sunxi/sun4i-codec.c
 +++ b/sound/soc/sunxi/sun4i-codec.c
 @@ -267,6 +267,36 @@
@@ -862,115 +862,35 @@ index 93f511fb6..ba064c1de 100644
  
  	scodec->regmap = devm_regmap_init_mmio(&pdev->dev, base,
  					       quirks->regmap_config);
-@@ -2329,10 +2570,24 @@ static int sun4i_codec_probe(struct platform_device *pdev)
- 		return PTR_ERR(scodec->clk_apb);
- 	}
+@@ -2327,10 +2568,17 @@ static int sun4i_codec_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(scodec->clk_apb),
+ 				     "Failed to get the APB clock\n");
  
 -	scodec->clk_module = devm_clk_get(&pdev->dev, "codec");
--	if (IS_ERR(scodec->clk_module)) {
--		dev_err(&pdev->dev, "Failed to get the module clock\n");
--		return PTR_ERR(scodec->clk_module);
++	scodec->clk_module = devm_clk_get(&pdev->dev,
++					quirks->has_dual_clock ? "adc" : "codec");
+ 	if (IS_ERR(scodec->clk_module))
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(scodec->clk_module),
+ 				     "Failed to get the module clock\n");
 +	if (quirks->has_dual_clock) {
-+		scodec->clk_module = devm_clk_get(&pdev->dev, "adc");
-+		if (IS_ERR(scodec->clk_module)) {
-+			dev_err(&pdev->dev, "Failed to get the ADC module clock\n");
-+			return PTR_ERR(scodec->clk_module);
-+		}
-+
 +		scodec->clk_module_dac = devm_clk_get(&pdev->dev, "dac");
-+		if (IS_ERR(scodec->clk_module_dac)) {
-+			dev_err(&pdev->dev, "Failed to get the DAC module clock\n");
-+			return PTR_ERR(scodec->clk_module_dac);
-+		}
-+	} else {
-+		scodec->clk_module = devm_clk_get(&pdev->dev, "codec");
-+		if (IS_ERR(scodec->clk_module)) {
-+			dev_err(&pdev->dev, "Failed to get the module clock\n");
-+			return PTR_ERR(scodec->clk_module);
-+		}
- 	}
++		if (IS_ERR(scodec->clk_module_dac))
++			return dev_err_probe(&pdev->dev, PTR_ERR(scodec->clk_module_dac),
++					     "Failed to get the DAC module clock\n");
++	}
  
  	if (quirks->has_reset) {
-@@ -2379,6 +2634,22 @@ static int sun4i_codec_probe(struct platform_device *pdev)
- 		return ret;
- 	}
- 
-+	/* Enable the bus clock */
-+	if (clk_prepare_enable(scodec->clk_apb)) {
-+		dev_err(&pdev->dev, "Failed to enable the APB clock\n");
-+		return -EINVAL;
-+	}
-+
-+	/* Deassert the reset control */
-+	if (scodec->rst) {
-+		ret = reset_control_deassert(scodec->rst);
-+		if (ret) {
-+			dev_err(&pdev->dev,
-+				"Failed to deassert the reset control\n");
-+			goto err_clk_disable;
-+		}
-+	}
-+
- 	/* DMA configuration for TX FIFO */
- 	scodec->playback_dma_data.addr = res->start + quirks->reg_dac_txdata;
- 	scodec->playback_dma_data.maxburst = quirks->dma_max_burst;
-@@ -2393,10 +2664,10 @@ static int sun4i_codec_probe(struct platform_device *pdev)
+ 		scodec->rst = devm_reset_control_get_exclusive_deasserted(&pdev->dev, NULL);
+@@ -2380,7 +2628,7 @@ static int sun4i_codec_probe(struct platform_device *pdev)
  	}
  
  	ret = devm_snd_soc_register_component(&pdev->dev, quirks->codec,
 -				     &sun4i_codec_dai, 1);
 +					     &sun4i_codec_dai, 1);
- 	if (ret) {
- 		dev_err(&pdev->dev, "Failed to register our codec\n");
--		return ret;
-+		goto err_assert_reset;
- 	}
+ 	if (ret)
+ 		return ret;
  
- 	ret = devm_snd_soc_register_component(&pdev->dev,
-@@ -2404,20 +2675,20 @@ static int sun4i_codec_probe(struct platform_device *pdev)
- 					      &dummy_cpu_dai, 1);
- 	if (ret) {
- 		dev_err(&pdev->dev, "Failed to register our DAI\n");
--		return ret;
-+		goto err_assert_reset;
- 	}
- 
- 	ret = devm_snd_dmaengine_pcm_register(&pdev->dev, NULL, 0);
- 	if (ret) {
- 		dev_err(&pdev->dev, "Failed to register against DMAEngine\n");
--		return ret;
-+		goto err_assert_reset;
- 	}
- 
- 	card = quirks->create_card(&pdev->dev);
- 	if (IS_ERR(card)) {
- 		ret = PTR_ERR(card);
- 		dev_err(&pdev->dev, "Failed to create our card\n");
--		return ret;
-+		goto err_assert_reset;
- 	}
- 
- 	snd_soc_card_set_drvdata(card, scodec);
-@@ -2425,10 +2696,17 @@ static int sun4i_codec_probe(struct platform_device *pdev)
- 	ret = snd_soc_register_card(card);
- 	if (ret) {
- 		dev_err_probe(&pdev->dev, ret, "Failed to register our card\n");
--		return ret;
-+		goto err_assert_reset;
- 	}
- 
- 	return 0;
-+
-+err_assert_reset:
-+	if (scodec->rst)
-+		reset_control_assert(scodec->rst);
-+err_clk_disable:
-+	clk_disable_unprepare(scodec->clk_apb);
-+	return ret;
- }
- 
- static void sun4i_codec_remove(struct platform_device *pdev)
-@@ -2448,11 +2726,12 @@ static struct platform_driver sun4i_codec_driver = {
+@@ -2425,11 +2673,12 @@ static struct platform_driver sun4i_codec_driver = {
  };
  module_platform_driver(sun4i_codec_driver);
  

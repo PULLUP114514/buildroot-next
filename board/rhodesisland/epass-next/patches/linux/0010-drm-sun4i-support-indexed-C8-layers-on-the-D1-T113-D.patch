@@ -54,7 +54,7 @@ Scaling an indexed layer is refused -- an interpolated index is an
 unrelated colour rather than an intermediate one.
 ---
 diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
-index b33fc0f10..f93be6208 100644
+index b400933e5..ebebb99c8 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
 @@ -9,6 +9,9 @@
@@ -385,7 +385,7 @@ index b33fc0f10..f93be6208 100644
 +	struct sun8i_mixer *mixer =
 +		container_of(work, struct sun8i_mixer, palette_work.work);
 +	struct drm_modeset_acquire_ctx ctx;
-+	struct drm_atomic_state *state;
++	struct drm_atomic_commit *state;
 +	struct drm_crtc *crtc;
 +	int ret;
 +
@@ -397,7 +397,7 @@ index b33fc0f10..f93be6208 100644
 +	if (!crtc)
 +		return;
 +
-+	state = drm_atomic_state_alloc(crtc->dev);
++	state = drm_atomic_commit_alloc(crtc->dev);
 +	if (!state)
 +		return;
 +
@@ -408,19 +408,19 @@ index b33fc0f10..f93be6208 100644
 +	if (!ret)
 +		ret = drm_atomic_commit(state);
 +	if (ret == -EDEADLK) {
-+		drm_atomic_state_clear(state);
++		drm_atomic_commit_clear(state);
 +		drm_modeset_backoff(&ctx);
 +		goto retry;
 +	}
 +
-+	drm_atomic_state_put(state);
++	drm_atomic_commit_put(state);
 +	drm_modeset_drop_locks(&ctx);
 +	drm_modeset_acquire_fini(&ctx);
 +}
 +
  static void sun8i_mixer_commit(struct sunxi_engine *engine,
  			       struct drm_crtc *crtc,
- 			       struct drm_atomic_state *state)
+ 			       struct drm_atomic_commit *state)
 @@ -368,6 +704,17 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
  		route |= i << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(zpos);
  		pipe_en |= SUN8I_MIXER_BLEND_PIPE_CTL_EN(zpos);
@@ -778,7 +778,7 @@ index 8b43182f9..f26537715 100644
 +bool sun8i_mixer_stage_peek(struct sun8i_mixer *mixer, u32 offset, u32 *value);
  #endif /* _SUN8I_MIXER_H_ */
 diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
-index e07be1032..05ff64646 100644
+index 872c623cc..6466cd332 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
 @@ -26,12 +26,27 @@
@@ -966,7 +966,7 @@ index 6377ce7c5..2ed33afa2 100644
  #define SUN8I_MIXER_CHAN_UI_LAYER_ATTR_FBFMT_OFFSET	8
  #define SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MASK	GENMASK(31, 24)
 diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
-index 3da6c9c76..ea6c228f1 100644
+index e4a47eb1a..594a73306 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
 @@ -20,12 +20,29 @@

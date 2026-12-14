@@ -57,7 +57,6 @@ With the passthrough mapping the pitch comes out right.
 Only 4:2:2 is decimated (NV61->NV21, NV16->NV12, YUV422P->YUV420); packed
 4:2:2 follows the vendor driver's fallthrough and is not measured. A83T and
 A64 keep the old unconditional I420 behaviour.
-
 ---
 diff --git a/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml b/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml
 index c2f292dd0..98727aa0d 100644
@@ -232,18 +231,18 @@ index cebfbc5de..c1fc7e894 100644
  
  		if (index == f->index) {
 diff --git a/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c b/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
-index 12e438c67..5a8bf73b3 100644
+index 7bff23d1e..814a7ca79 100644
 --- a/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
 +++ b/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
-@@ -11,6 +11,7 @@
+@@ -10,6 +10,7 @@
+ #include <linux/io.h>
  #include <linux/iopoll.h>
- #include <linux/mod_devicetable.h>
  #include <linux/module.h>
 +#include <linux/of.h>
  #include <linux/platform_device.h>
  #include <linux/pm_runtime.h>
  #include <linux/reset.h>
-@@ -223,13 +224,14 @@ static int rotate_querycap(struct file *file, void *priv,
+@@ -222,13 +223,14 @@ static int rotate_querycap(struct file *file, void *priv,
  static int rotate_enum_fmt_vid_cap(struct file *file, void *priv,
  				   struct v4l2_fmtdesc *f)
  {
@@ -260,7 +259,7 @@ index 12e438c67..5a8bf73b3 100644
  }
  
  static int rotate_enum_framesizes(struct file *file, void *priv,
-@@ -265,10 +267,37 @@ static int rotate_set_cap_format(struct rotate_ctx *ctx,
+@@ -264,10 +266,37 @@ static int rotate_set_cap_format(struct rotate_ctx *ctx,
  	if (!fmt)
  		return -EINVAL;
  
@@ -301,7 +300,7 @@ index 12e438c67..5a8bf73b3 100644
  
  	f->field = V4L2_FIELD_NONE;
  
-@@ -549,7 +578,12 @@ static int rotate_queue_init(void *priv, struct vb2_queue *src_vq,
+@@ -548,7 +577,12 @@ static int rotate_queue_init(void *priv, struct vb2_queue *src_vq,
  	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
  	dst_vq->drv_priv = ctx;
  	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
@@ -315,7 +314,7 @@ index 12e438c67..5a8bf73b3 100644
  	dst_vq->ops = &rotate_qops;
  	dst_vq->mem_ops = &vb2_dma_contig_memops;
  	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-@@ -742,6 +776,10 @@ static int rotate_probe(struct platform_device *pdev)
+@@ -741,6 +775,10 @@ static int rotate_probe(struct platform_device *pdev)
  	dev->vfd = rotate_video_device;
  	dev->dev = &pdev->dev;
  
@@ -326,7 +325,7 @@ index 12e438c67..5a8bf73b3 100644
  	irq = platform_get_irq(pdev, 0);
  	if (irq <= 0)
  		return irq;
-@@ -758,6 +796,21 @@ static int rotate_probe(struct platform_device *pdev)
+@@ -757,6 +795,21 @@ static int rotate_probe(struct platform_device *pdev)
  	if (IS_ERR(dev->base))
  		return PTR_ERR(dev->base);
  
@@ -348,7 +347,7 @@ index 12e438c67..5a8bf73b3 100644
  	dev->bus_clk = devm_clk_get(dev->dev, "bus");
  	if (IS_ERR(dev->bus_clk)) {
  		dev_err(dev->dev, "Failed to get bus clock\n");
-@@ -859,6 +912,13 @@ static int rotate_runtime_resume(struct device *device)
+@@ -858,6 +911,13 @@ static int rotate_runtime_resume(struct device *device)
  		goto err_bus_clk;
  	}
  
@@ -362,7 +361,7 @@ index 12e438c67..5a8bf73b3 100644
  	ret = reset_control_deassert(dev->rstc);
  	if (ret) {
  		dev_err(dev->dev, "Failed to apply reset\n");
-@@ -866,8 +926,31 @@ static int rotate_runtime_resume(struct device *device)
+@@ -865,8 +925,31 @@ static int rotate_runtime_resume(struct device *device)
  		goto err_mod_clk;
  	}
  
@@ -394,7 +393,7 @@ index 12e438c67..5a8bf73b3 100644
  err_mod_clk:
  	clk_disable_unprepare(dev->mod_clk);
  err_bus_clk:
-@@ -880,6 +963,18 @@ static int rotate_runtime_suspend(struct device *device)
+@@ -879,6 +962,18 @@ static int rotate_runtime_suspend(struct device *device)
  {
  	struct rotate_dev *dev = dev_get_drvdata(device);
  
@@ -413,7 +412,7 @@ index 12e438c67..5a8bf73b3 100644
  	reset_control_assert(dev->rstc);
  
  	clk_disable_unprepare(dev->mod_clk);
-@@ -888,8 +983,24 @@ static int rotate_runtime_suspend(struct device *device)
+@@ -887,8 +982,24 @@ static int rotate_runtime_suspend(struct device *device)
  	return 0;
  }
  

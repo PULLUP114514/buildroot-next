@@ -1,6 +1,8 @@
 From: ePass maintainers
 Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
-
+---
+diff --git a/arch/riscv/kernel/epass-boot-progress.c b/arch/riscv/kernel/epass-boot-progress.c
+index a180e2076..4db1d5efd 100644
 --- a/arch/riscv/kernel/epass-boot-progress.c
 +++ b/arch/riscv/kernel/epass-boot-progress.c
 @@ -2,16 +2,53 @@
@@ -11,7 +13,7 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  #include <linux/of_address.h>
  #include <linux/of_reserved_mem.h>
  #include <linux/platform_data/epass-display.h>
-+
+ 
 +static DEFINE_MUTEX(footer_lock);
 +static phys_addr_t userspace_footer;
 +static u32 footer_bytes;
@@ -48,7 +50,7 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
 +	userspace_footer = 0;
 +}
 +EXPORT_SYMBOL_GPL(epass_boot_progress_retire);
- 
++
  /* Run before the native mixer can replace and reclaim the firmware buffer. */
  static int __init epass_boot_progress(void)
  {
@@ -59,7 +61,7 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  	int i;
  
  	if (!epass_keep_boot_display())
-@@ -34,13 +71,14 @@
+@@ -34,13 +71,14 @@ static int __init epass_boot_progress(void)
  	    bytes > resource_size(&pixels) - offset ||
  	    pending > U8_MAX || visible > U8_MAX || pending == visible)
  		return 0;
@@ -81,9 +83,24 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  	}
  	return 0;
  }
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 1a11f9bc7..b4ae4569e 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -1201,6 +1201,8 @@ static void sun8i_mixer_release_boot_fb(struct work_struct *work)
+ 			return;
+ 
+ 	keep = of_find_property(of_chosen, "srgn,keep-boot-display", NULL);
++	/* Serialize an early native takeover with the one-shot PID 1 update. */
++	epass_boot_progress_retire();
+ 	if (keep)
+ 		of_remove_property(of_chosen, keep);
+ 
+diff --git a/include/linux/platform_data/epass-display.h b/include/linux/platform_data/epass-display.h
+index 2d7f0f4b7..1892542ce 100644
 --- a/include/linux/platform_data/epass-display.h
 +++ b/include/linux/platform_data/epass-display.h
-@@ -10,4 +10,12 @@
+@@ -10,4 +10,12 @@ static inline bool epass_keep_boot_display(void)
  	       of_property_read_bool(of_chosen, "srgn,keep-boot-display");
  }
  
@@ -93,9 +110,11 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
 +#else
 +static inline void epass_boot_init_loaded(const char *filename) {}
 +static inline void epass_boot_progress_retire(void) {}
- #endif
-+
 +#endif
++
+ #endif
+diff --git a/init/main.c b/init/main.c
+index cd994b674..177fc0cf5 100644
 --- a/init/main.c
 +++ b/init/main.c
 @@ -100,6 +100,7 @@
@@ -106,7 +125,7 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  #include <linux/stackdepot.h>
  #include <linux/randomize_kstack.h>
  #include <linux/pidfs.h>
-@@ -1457,6 +1458,7 @@
+@@ -1485,6 +1486,7 @@ static void __init do_pre_smp_initcalls(void)
  static int run_init_process(const char *init_filename)
  {
  	const char *const *p;
@@ -114,7 +133,7 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  
  	argv_init[0] = init_filename;
  	pr_info("Run %s as init process\n", init_filename);
-@@ -1466,7 +1468,10 @@
+@@ -1494,7 +1496,10 @@ static int run_init_process(const char *init_filename)
  	pr_debug("  with environment:\n");
  	for (p = envp_init; *p; p++)
  		pr_debug("    %s\n", *p);
@@ -126,13 +145,3 @@ Subject: [PATCH] riscv: epass: finish boot progress once PID 1 is loaded
  }
  
  static int try_to_run_init_process(const char *init_filename)
---- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
-+++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
-@@ -1201,6 +1201,8 @@
- 			return;
- 
- 	keep = of_find_property(of_chosen, "srgn,keep-boot-display", NULL);
-+	/* Serialize an early native takeover with the one-shot PID 1 update. */
-+	epass_boot_progress_retire();
- 	if (keep)
- 		of_remove_property(of_chosen, keep);

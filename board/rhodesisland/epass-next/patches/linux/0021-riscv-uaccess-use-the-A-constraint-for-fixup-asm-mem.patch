@@ -19,10 +19,9 @@ address computation per access; user pointers are usually plain
 registers already.
 
 Signed-off-by: Shirogane Tsumugi <artoriapendragon123@gmail.com>
-
 ---
 diff --git a/arch/riscv/include/asm/uaccess.h b/arch/riscv/include/asm/uaccess.h
-index 11c9886c3..c6d636d6a 100644
+index 5d4ec1558..ba996bf39 100644
 --- a/arch/riscv/include/asm/uaccess.h
 +++ b/arch/riscv/include/asm/uaccess.h
 @@ -111,7 +111,7 @@ do {								\
@@ -31,7 +30,7 @@ index 11c9886c3..c6d636d6a 100644
  		: "=&r" (__tmp)					\
 -		: "m" (*(ptr)) : : label);			\
 +		: "A" (*(ptr)) : : label);			\
- 	(x) = (__typeof__(x))(unsigned long)__tmp;		\
+ 	(x) = (__force __typeof__(x))(unsigned long)__tmp;	\
  } while (0)
  #else /* !CONFIG_CC_HAS_ASM_GOTO_OUTPUT */
 @@ -124,7 +124,7 @@ do {								\

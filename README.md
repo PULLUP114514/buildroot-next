@@ -49,7 +49,7 @@ DE2 将原有开机图叠在视频上，在 18 次面板刷新内淡出。先启
 正常启动时，srgnboot 与 BMC 在 SPI0 上确认切速后，Linux 启动信息和
 ttyS3 登录终端使用 500000 baud。早期首级、FEL 和维护通道使用 115200。
 更新此功能时还需安装包含对应 srgnboot 的 BMC 应用。板级内核的模块放在
-`/lib/modules/7.1.6-epass1`，避免旧调试模块遮住随内核发布的模块索引。
+`/lib/modules/7.3.9-epass1`。
 
 ## D1s 无线网络
 
@@ -293,11 +293,11 @@ SPL 必须在 uclass 之前用 TWI 把 DRAM 供电拉到 1.8V。FEL 返回路径
 
 如果 splash 未启动，补丁 0032 让 Linux 先提交首帧图层，再启动 DSI，等两个帧周期后打开背光。64MB 下 stack / `bootm` / DFU 缓冲都按容量收过。
 
-### Linux（7.1.6 + 21 补丁）
+### Linux 7.3.9
 
 板级配置采用完整内核 config。64MB 连续内存用 FLATMEM 替代 SPARSEMEM（少约 17MB 页表账面）。DE、Cedrus 和 G2D 使用 IOMMU，CMA 预留为 0。
 
-自带或补上的驱动：sun20i PWM、tcon_top 探时注册时钟并选 mixer 路由、UI 四 overlay、C8 索引色、drm_panic、simpledrm 放掉 firmware fb、cedrus 跳过 D1 没有的 VE SRAM、非 tiled NV12、G2D 旋转、D1 codec 模拟、USB PHY eFuse trim、musb 提前到包 flush、SPI 单 burst、C906 `-mtune`、uaccess `A` 约束。
+板级驱动包括 sun20i PWM、TCON TOP 探测时注册时钟、四个 UI overlay、C8 索引色、固件画面接管、Cedrus 非 tiled NV12、G2D 旋转、D1 音频 codec、USB PHY eFuse 校准和 SPI 单 burst。D1 的 DSI 模式使用上游的 mixer → TCON 路由。
 
 Timer 节点必须关掉，tick 走 SBI。CLINT 节点必须在（给 OpenSBI，不是给 Linux）。
 

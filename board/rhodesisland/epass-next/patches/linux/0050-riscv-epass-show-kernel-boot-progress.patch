@@ -1,15 +1,21 @@
 From: ePass maintainers
 Subject: [PATCH] riscv: sunxi: reveal ePass kernel status before DRM takes ownership
-
+---
+diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
+index ebe1c3588..d9287ac01 100644
 --- a/arch/riscv/kernel/Makefile
 +++ b/arch/riscv/kernel/Makefile
-@@ -126,5 +126,6 @@
+@@ -126,6 +126,7 @@ obj-$(CONFIG_64BIT)		+= pi/
  obj-$(CONFIG_ACPI)		+= acpi.o
  obj-$(CONFIG_ACPI_NUMA)	+= acpi_numa.o
  
 +obj-$(CONFIG_ARCH_SUNXI) += epass-boot-progress.o
  obj-$(CONFIG_GENERIC_CPU_VULNERABILITIES) += bugs.o
  obj-$(CONFIG_RISCV_USER_CFI) += usercfi.o
+ 
+diff --git a/arch/riscv/kernel/epass-boot-progress.c b/arch/riscv/kernel/epass-boot-progress.c
+new file mode 100644
+index 000000000..a180e2076
 --- /dev/null
 +++ b/arch/riscv/kernel/epass-boot-progress.c
 @@ -0,0 +1,47 @@

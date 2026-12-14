@@ -5,8 +5,7 @@ BOARD_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIR_IN="${BOARD_DIR}/devicetree/linux"
 DIR_OUT="${BINARIES_DIR}/dt"
 
-KDIR="${BUILD_DIR}/linux-${LINUX_VERSION_PROBED:-7.1.6}"
-[ -d "$KDIR" ] || KDIR=$(echo "${BUILD_DIR}"/linux-*/ | head -1)
+KDIR="${1:?missing Buildroot Linux source directory}"
 
 MKIMAGE="${HOST_DIR}/bin/mkimage"
 DTC="${HOST_DIR}/bin/dtc"

@@ -34,7 +34,7 @@ rectangles on overlays 0-2 over a full-screen primary: positions,
 patterns and per-pixel alpha all correct.
 ---
 diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
-index 4071ab38b..b33fc0f10 100644
+index b6cd7352e..b400933e5 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
 @@ -258,18 +258,35 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
@@ -292,7 +292,7 @@ index e2f83301a..8b43182f9 100644
  
  /**
 diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
-index 72c92203a..e07be1032 100644
+index 00756ab78..872c623cc 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
 @@ -88,6 +88,23 @@ static void sun8i_ui_layer_update_coord(struct sun8i_layer *layer,
@@ -347,7 +347,7 @@ index 72c92203a..e07be1032 100644
 +}
 +
  static int sun8i_ui_layer_atomic_check(struct drm_plane *plane,
- 				       struct drm_atomic_state *state)
+ 				       struct drm_atomic_commit *state)
  {
 @@ -174,7 +214,9 @@ static int sun8i_ui_layer_atomic_check(struct drm_plane *plane,
  	min_scale = DRM_PLANE_NO_SCALING;
@@ -431,7 +431,7 @@ index 1581ffc6d..6377ce7c5 100644
  					    const struct sun8i_layer_cfg *cfg);
  #endif /* _SUN8I_UI_LAYER_H_ */
 diff --git a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
-index cd8d6c2da..3da6c9c76 100644
+index 09f668c8a..e4a47eb1a 100644
 --- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
 +++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
 @@ -436,8 +436,13 @@ struct sun8i_layer *sun8i_vi_layer_init_one(struct drm_device *drm,
@@ -450,4 +450,3 @@ index cd8d6c2da..3da6c9c76 100644
  	if (ret) {
  		dev_err(drm->dev, "Couldn't add zpos property\n");
  		return ERR_PTR(ret);
--- 
