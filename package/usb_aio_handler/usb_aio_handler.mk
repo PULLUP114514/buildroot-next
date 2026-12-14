@@ -5,12 +5,16 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-USB_AIO_HANDLER_VERSION = 8c8f4ea4b80683652f6b2bdad9e4f037d349f1ec
+USB_AIO_HANDLER_VERSION = e1f00e4306589416c95ebf1979107db771d8daa9
 USB_AIO_HANDLER_SITE = https://github.com/rhodesepass/usb_aio_handler.git
 USB_AIO_HANDLER_SITE_METHOD = git
 USB_AIO_HANDLER_DEPENDENCIES =
 
 USB_AIO_HANDLER_CONF_OPTS = -DBUILD_SHARED_LIBS=OFF
+ifeq ($(BR2_PACKAGE_EPASS_OPERATORS),y)
+USB_AIO_HANDLER_DEPENDENCIES += epass-operators
+USB_AIO_HANDLER_CONF_OPTS += -DEPASS_OPERATOR_CATALOG=ON
+endif
 
 define USB_AIO_HANDLER_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/usb_aio_handler $(TARGET_DIR)/usr/sbin/usb_aio_handler

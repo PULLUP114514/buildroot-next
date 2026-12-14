@@ -4,11 +4,11 @@
 #
 ################################################################################
 
-EPASS_DRM_APP_VERSION = 492a172291ecdb8eece2868f8c1de29f081e6308
+EPASS_DRM_APP_VERSION = 2ea315d60315df137e11aef28b30c71cc25df726
 EPASS_DRM_APP_SITE = $(call github,rhodesepass,drm_app_neo,$(EPASS_DRM_APP_VERSION))
 # epass-fonts: 提供 pkg-config 'epass-fonts', app 构建期据此取共享字体目录,
 # 不再自带字体 (字体由 epass-fonts 包装到 /usr/share/fonts/epass)。
-EPASS_DRM_APP_DEPENDENCIES = freetype libdrm libpng libevdev epass-fonts lvgl srgnvdec
+EPASS_DRM_APP_DEPENDENCIES = epass_applications freetype libdrm libpng libevdev epass-fonts epass-tools lvgl srgnvdec
 
 # EPASS_PLATFORM 选 SoC 那套硬件粘合层: D1s 走 DE2 mixer 的 C8 palette 节点和
 # stable 的 H.264 stateless uapi; 不传则是 f1c (DEBE palette + SDROT + 5.4 uapi),
@@ -25,8 +25,9 @@ EPASS_DRM_APP_CONF_OPTS += -DEPASS_UI_C8_CACHE_BITS=$(EPASS_DRM_APP_C8_CACHE_BIT
 endif
 
 define EPASS_DRM_APP_INSTALL_TARGET_CMDS
-	$(INSTALL) -D -m 0755 $(@D)/app_360 $(TARGET_DIR)/root/app_360
+	$(RM) $(@D)/app_360 $(TARGET_DIR)/root/app_360
 	$(INSTALL) -D -m 0755 $(@D)/app_720 $(TARGET_DIR)/root/app_720
+	$(RM) -r $(TARGET_DIR)/root/res
 	cp -a $(@D)/res $(TARGET_DIR)/root/
 endef
 

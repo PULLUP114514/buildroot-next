@@ -35,6 +35,9 @@ define EPASS_FONTS_BUILD_CMDS
 		--roles $(@D)/roles.conf \
 		--charset $(EPASS_FONTS_CHARSET_ABS) \
 		$(if $(EPASS_FONTS_ICONS_ABS),--icons $(EPASS_FONTS_ICONS_ABS))
+	$(if $(EPASS_FONTS_ICONS_ABS),if grep -qix F294 $(EPASS_FONTS_ICONS_ABS); then \
+		$(HOST_DIR)/bin/python3 $(EPASS_FONTS_PKGDIR)/add_bluetooth.py \
+			$(@D)/out/Font-Awesome-7-Free-Solid-900.otf; fi)
 endef
 
 # staging: 生成并装 pkg-config, 供消费程序构建期取路径

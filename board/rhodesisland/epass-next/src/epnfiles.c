@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,29 +12,71 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef EPASS_OPERATOR_CATALOG
+#include <epass_operator_client.h>
+#endif
 
-#define FRAME 1948
+#define FRAME 12288
 #define HEADER 32
 #define DATA (FRAME - HEADER)
+#define INFO_DATA (1948 - HEADER)
 #define ENVELOPE 8
 #define MAGIC 0x31534645u
-#define BMC_SYSFS "/sys/class/power_supply/epass-bmc/"
+#define BMC_FILES_DEVICE "/dev/epass-bmc-files"
+#ifndef EPASS_ASSETS_PATH
+#define EPASS_ASSETS_PATH "/assets"
+#endif
 #ifndef EPASSCTL_PATH
 #define EPASSCTL_PATH "/usr/bin/epassctl"
 #endif
 #ifndef EPASS_APP_PATH
-#define EPASS_APP_PATH "/root/app_360"
+#define EPASS_APP_PATH "/run/epass-packages/live/drm_app/app_720"
 #endif
 
 enum { FS_STAT = 1, FS_READ, FS_WRITE, FS_LIST, FS_MKDIR, FS_REMOVE, FS_RENAME, FS_TRUNCATE,
-       FS_DEVINFO, FS_RELOAD_ASSETS };
+       FS_DEVINFO, FS_RELOAD_ASSETS, FS_CREATE_EXCL, FS_OPERATOR_CATALOG = 12, FS_OPERATOR_THUMBNAIL = 13,
+       FS_MATERIAL_CAPACITY = 14, FS_OPERATOR_MANAGE = 15, FS_POWER = 16, FS_PACKAGE_MANAGE = 17,
+       FS_WIFI_DISPLAY = 18, FS_SETTINGS = 19 };
+#ifndef MENU_SOCKET
+#define MENU_SOCKET "/tmp/epass_drm_app.sock"
+#endif
+
+static int menu_settings(const uint8_t *change, size_t length, uint8_t *values)
+{
+    if (length && length != 2) return EINVAL;
+    uint8_t request[6] = {23, 0, 0, 0, 255, 0}, reply[12];
+    if (length) memcpy(request + 4, change, 2);
+    struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = MENU_SOCKET};
+    struct timeval timeout = {.tv_sec = 2};
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return errno;
+    int error = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+        connect(fd, (struct sockaddr *)&address, sizeof(address)) ||
+        send(fd, request, sizeof(request), MSG_NOSIGNAL) != sizeof(request)) {
+        error = errno ? errno : EIO;
+    } else {
+        ssize_t n = recv(fd, reply, sizeof(reply), MSG_TRUNC);
+        if (n < 0) error = errno;
+        else if (n != sizeof(reply) || memcmp(reply, "\0\0\0\0", 4)) error = EIO;
+        else memcpy(values, reply + 4, 8);
+    }
+    close(fd);
+    return error;
+}
 static volatile sig_atomic_t stopped;
+static bool stdio_mode;
 
 static uint32_t get32(const uint8_t *p)
 {
@@ -59,25 +102,38 @@ static int read_text(const char *path, char *value, size_t capacity)
     return overflow ? EMSGSIZE : 0;
 }
 
-static bool sd_mounted(void)
+static int sd_mount_device(dev_t *device, bool *mounted)
 {
     FILE *file = fopen("/proc/self/mountinfo", "r");
-    if (!file) return false;
+    if (!file) return errno;
     char line[2048], mount[256], source[256];
-    bool mounted = false;
+    *mounted = false;
     while (fgets(line, sizeof(line), file)) {
+        unsigned major_id, minor_id;
         char *sep = strstr(line, " - ");
-        if (sep && sscanf(line, "%*s %*s %*s %*s %255s", mount) == 1 &&
+        if (sep && sscanf(line, "%*s %*s %u:%u %*s %255s", &major_id, &minor_id, mount) == 3 &&
             !strcmp(mount, "/sd") && sscanf(sep + 3, "%*s %255s", source) == 1 &&
-            !strncmp(source, "/dev/mmcblk", 11)) { mounted = true; break; }
+            !strncmp(source, "/dev/mmcblk", 11)) {
+            *device = makedev(major_id, minor_id);
+            *mounted = true;
+            break;
+        }
     }
+    int error = ferror(file) ? EIO : 0;
     fclose(file);
-    return mounted;
+    return error;
+}
+
+static bool sd_mounted(void)
+{
+    dev_t device;
+    bool mounted;
+    return !sd_mount_device(&device, &mounted) && mounted;
 }
 
 static int json_string(uint8_t *out, size_t *used, const char *value)
 {
-    if (*used >= DATA) return EMSGSIZE;
+    if (*used >= INFO_DATA) return EMSGSIZE;
     out[(*used)++] = '"';
     for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
         char escaped[7];
@@ -85,10 +141,10 @@ static int json_string(uint8_t *out, size_t *used, const char *value)
         escaped[0] = *p;
         if (*p == '"' || *p == '\\') { escaped[0] = '\\'; escaped[1] = *p; n = 2; }
         else if (*p < 32) { snprintf(escaped, sizeof(escaped), "\\u%04x", *p); n = 6; }
-        if (n > DATA - *used) return EMSGSIZE;
+        if (n > INFO_DATA - *used) return EMSGSIZE;
         memcpy(out + *used, escaped, n); *used += n;
     }
-    if (*used >= DATA) return EMSGSIZE;
+    if (*used >= INFO_DATA) return EMSGSIZE;
     out[(*used)++] = '"';
     return 0;
 }
@@ -150,14 +206,14 @@ static int fixed_command(const char *path, char *const argv[], char *output, siz
 
 static int device_info(uint8_t *out, size_t *length)
 {
-    const char *keys[] = {"model", "kernel", "rootfs", "app", "panel", "sd_mounted",
+    const char *keys[] = {"model", "kernel", "rootfs", "app", "platform", "arch", "sd_mounted",
         "nand_total_bytes", "nand_free_bytes", "sd_total_bytes", "sd_free_bytes"};
-    char model[128], rootfs[768], app[256], panel[128], numbers[4][32];
-    struct utsname system;
+    char model[128], rootfs[768], app[256], platform[64], numbers[4][32];
+    struct utsname system = {0};
     struct statvfs fs;
     bool sd = sd_mounted();
     if (read_text("/proc/device-tree/model", model, sizeof(model)) ||
-        read_text("/proc/device-tree/panel/compatible", panel, sizeof(panel)) ||
+        read_text("/proc/device-tree/srgn,platform", platform, sizeof(platform)) ||
         read_text("/etc/os-release", rootfs, sizeof(rootfs))) return EMSGSIZE;
     char *const version_argv[] = {EPASS_APP_PATH, "version", NULL};
     int app_error = fixed_command(EPASS_APP_PATH, version_argv, app, sizeof(app));
@@ -176,19 +232,19 @@ static int device_info(uint8_t *out, size_t *length)
         sizes[3] = (uint64_t)fs.f_bavail * fs.f_frsize;
     }
     for (unsigned i = 0; i < 4; ++i) snprintf(numbers[i], sizeof(numbers[i]), "%llu", (unsigned long long)sizes[i]);
-    const char *values[] = {model, uname(&system) ? "" : system.release, rootfs, app, panel,
+    const char *values[] = {model, uname(&system) ? "" : system.release, rootfs, app, platform, system.machine,
         sd ? "1" : "0", numbers[0], numbers[1], numbers[2], numbers[3]};
     size_t used = 0;
     out[used++] = '{';
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-        if (used >= DATA) return EMSGSIZE;
+        if (used >= INFO_DATA) return EMSGSIZE;
         if (i) out[used++] = ',';
         int err = json_string(out, &used, keys[i]);
-        if (err || used >= DATA) return EMSGSIZE;
+        if (err || used >= INFO_DATA) return EMSGSIZE;
         out[used++] = ':';
         if ((err = json_string(out, &used, values[i]))) return err;
     }
-    if (used >= DATA) return EMSGSIZE;
+    if (used >= INFO_DATA) return EMSGSIZE;
     out[used++] = '}';
     *length = used;
     return 0;
@@ -198,6 +254,40 @@ static int reload_assets(void)
 {
     char *const argv[] = {"epassctl", "prts", "reload_assets", NULL};
     return fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+}
+
+static int storage_space(const char *path, const dev_t *device, char *json, size_t capacity)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    struct stat st;
+    struct statvfs fs;
+    int error = 0;
+    if (fstat(fd, &st) || fstatvfs(fd, &fs)) error = errno;
+    else if (device && st.st_dev != *device) error = ESTALE;
+    close(fd);
+    if (error) return error;
+    if (fs.f_flag & ST_RDONLY) return EROFS;
+    uint64_t block = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+    if (!block || fs.f_bavail > INT64_MAX / block) return EOVERFLOW;
+    int n = snprintf(json, capacity, "{\"availableBytes\":%llu,\"blockBytes\":%llu}",
+                     (unsigned long long)(fs.f_bavail * block), (unsigned long long)block);
+    return n < 0 || (size_t)n >= capacity ? EMSGSIZE : 0;
+}
+
+static int material_capacity(uint8_t *out, size_t *length)
+{
+    char nand[96], sd[96] = "null";
+    dev_t device;
+    bool mounted;
+    int error = storage_space(EPASS_ASSETS_PATH, NULL, nand, sizeof(nand));
+    if (!error) error = sd_mount_device(&device, &mounted);
+    if (!error && mounted) error = storage_space("/sd", &device, sd, sizeof(sd));
+    if (error) return error;
+    int n = snprintf((char *)out, INFO_DATA, "{\"nand\":%s,\"sd\":%s}", nand, sd);
+    if (n < 0 || (size_t)n >= INFO_DATA) return EMSGSIZE;
+    *length = (size_t)n;
+    return 0;
 }
 
 static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t *out,
@@ -232,7 +322,7 @@ static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t 
 
 static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
 {
-    memset(out, 0, FRAME);
+    memset(out, 0, HEADER);
     put32(out, MAGIC);
     out[4] = 1;
     if (length < HEADER) { put32(out + 12, EINVAL); return HEADER; }
@@ -247,21 +337,54 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         !get32(input + 8) || get32(input + 12) || !path_length || path_length > DATA ||
         path_length > length - HEADER || memchr(input + HEADER, 0, path_length) ||
         offset > INT64_MAX) goto done;
-    char path[DATA + 1], target[DATA + 1];
+    static char path[PATH_MAX], target[PATH_MAX];
+    if (path_length >= sizeof(path)) { error = ENAMETOOLONG; goto done; }
     memcpy(path, input + HEADER, path_length);
     path[path_length] = 0;
     const uint8_t *data = input + HEADER + path_length;
     size_t data_length = length - HEADER - path_length;
-    if (op == FS_WRITE || op == FS_RENAME) {
+    if (op == FS_WRITE || op == FS_RENAME || op == FS_OPERATOR_MANAGE || op == FS_PACKAGE_MANAGE || op == FS_SETTINGS) {
         if (count != data_length) goto done;
     } else if (data_length) goto done;
     if (op == FS_READ || op == FS_LIST) {
         if (!count || count > DATA) goto done;
-    } else if (op != FS_WRITE && op != FS_RENAME && count) goto done;
+    } else if (count && !data_length) goto done;
     error = 0;
     int fd;
     struct stat status;
     switch (op) {
+    case FS_SETTINGS:
+        if (strcmp(path, "/") || offset) { error = EINVAL; break; }
+        error = menu_settings(data, data_length, out + HEADER);
+        if (!error) result_count = result_length = 8;
+        break;
+#ifdef EPASS_OPERATOR_CATALOG
+    case FS_PACKAGE_MANAGE:
+    case FS_OPERATOR_MANAGE:
+        if (strcmp(path, "/") || offset || !data_length || data_length >= INFO_DATA ||
+            memchr(data, 0, data_length)) { error=EINVAL; break; }
+        memcpy(target, data, data_length);
+        target[data_length]=0;
+        error=epass_operator_query(op == FS_PACKAGE_MANAGE ? 3 : 2,target,(char *)out+HEADER,INFO_DATA);
+        if (!error) result_count=result_length=strlen((char *)out+HEADER);
+        break;
+    case FS_OPERATOR_CATALOG:
+    case FS_OPERATOR_THUMBNAIL:
+        if (offset) { error = EINVAL; break; }
+        error = epass_operator_query(op == FS_OPERATOR_THUMBNAIL, path, (char *)out + HEADER, INFO_DATA);
+        if (!error) result_count = result_length = strlen((char *)out + HEADER);
+        break;
+#endif
+    case FS_WIFI_DISPLAY: {
+        if (strcmp(path, "/") || offset || stdio_mode) { error = EINVAL; break; }
+        if (access("/usr/bin/epass-remote-disp", X_OK)) { error = errno; break; }
+        char *const argv[] = {"epassctl", "app", "exit", "6", NULL};
+        error = fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+        break;
+    }
+    case FS_POWER:
+        if (strcmp(path,"/poweroff") || offset || stdio_mode) { error=EINVAL; break; }
+        break;
     case FS_DEVINFO:
     case FS_RELOAD_ASSETS:
         if (strcmp(path, "/") || offset) { error = EINVAL; break; }
@@ -270,6 +393,11 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
             if (!error) result_count = result_length;
             else result_length = 0;
         } else error = reload_assets();
+        break;
+    case FS_MATERIAL_CAPACITY:
+        if (strcmp(path, "/") || offset) { error = EINVAL; break; }
+        error = material_capacity(out + HEADER, &result_length);
+        if (!error) result_count = result_length;
         break;
     case FS_STAT:
         if (lstat(path, &status)) { error = errno; break; }
@@ -294,7 +422,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     case FS_WRITE:
     case FS_TRUNCATE:
         if (op == FS_WRITE && count > INT64_MAX - offset) { error = EFBIG; break; }
-        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0666);
+        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -320,11 +448,18 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     case FS_MKDIR:
         if (mkdir(path, 0777)) error = errno;
         break;
+    case FS_CREATE_EXCL:
+        if (offset) { error = EINVAL; break; }
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) error = errno;
+        else close(fd);
+        break;
     case FS_REMOVE:
         if (remove(path)) error = errno;
         break;
     case FS_RENAME:
         if (!data_length || memchr(data, 0, data_length)) { error = EINVAL; break; }
+        if (data_length >= sizeof(target)) { error = ENAMETOOLONG; break; }
         memcpy(target, data, data_length);
         target[data_length] = 0;
         if (rename(path, target)) error = errno;
@@ -365,9 +500,23 @@ static int exact_write(int fd, const void *buffer, size_t length)
     return 0;
 }
 
+static void close_channel(int *channel)
+{
+    if (*channel >= 0) close(*channel);
+    *channel = -1;
+}
+
+static void wait_after_error(int error)
+{
+    bool retry = error == EBADMSG || error == EPROTO || error == ESTALE ||
+                 error == EAGAIN || error == EINTR;
+    struct timespec delay = {.tv_nsec = retry ? 200000 : 100000000};
+    nanosleep(&delay, NULL);
+}
+
 int main(int argc, char **argv)
 {
-    bool stdio_mode = argc == 2 && !strcmp(argv[1], "--stdio");
+    stdio_mode = argc == 2 && !strcmp(argv[1], "--stdio");
     if (argc != 1 && !stdio_mode) { fprintf(stderr, "用法：epnfiles [--stdio]\n"); return 2; }
     signal(SIGINT, stop); signal(SIGTERM, stop); signal(SIGPIPE, SIG_IGN);
     int singleton = -1;
@@ -375,11 +524,14 @@ int main(int argc, char **argv)
         singleton = open("/var/run/epnfiles.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (singleton < 0 || flock(singleton, LOCK_EX | LOCK_NB)) { perror("epnfiles lock"); return 1; }
     }
-    uint8_t input[FRAME + ENVELOPE], cached_input[FRAME + ENVELOPE];
-    uint8_t output[FRAME + ENVELOPE], prefix[4];
+    static uint8_t input[FRAME + ENVELOPE], cached_input[FRAME + ENVELOPE];
+    static uint8_t output[FRAME + ENVELOPE];
+    uint8_t prefix[4];
     size_t cached_length = 0, output_length = 0;
     unsigned failures = 0;
+    enum { fast_polls = 32, network_polls = 64 };
     unsigned active_polls = 0;
+    int channel = -1;
     while (!stopped) {
         ssize_t n;
         if (stdio_mode) {
@@ -387,24 +539,29 @@ int main(int argc, char **argv)
             n = get32(prefix);
             if (n < ENVELOPE || n > (ssize_t)sizeof(input) || exact_read(0, input, n)) return 1;
         } else {
-            int fd = open(BMC_SYSFS "file_request", O_RDONLY | O_CLOEXEC);
-            n = fd < 0 ? -1 : read(fd, input, sizeof(input));
-            int saved = errno;
-            if (fd >= 0) close(fd);
+            if (channel < 0)
+                channel = open(BMC_FILES_DEVICE, O_RDWR | O_CLOEXEC);
+            n = channel < 0 ? -1 : read(channel, input, sizeof(input));
             if (n < 0) {
-                if (!(failures++ % 100)) { errno = saved; perror("epnfiles poll"); }
-                struct timespec delay = {.tv_nsec = 100000000}; nanosleep(&delay, NULL); continue;
+                int error = errno;
+                if (!(failures++ % 100)) perror("epnfiles poll");
+                close_channel(&channel);
+                active_polls = 0;
+                wait_after_error(error);
+                continue;
             }
             failures = 0;
             if (!n) {
-                struct timespec delay = {.tv_nsec = active_polls ? 1000000 : 20000000};
+                /* Wi-Fi can leave milliseconds between blocks in the same transfer. */
+                struct timespec delay = {.tv_nsec = 20000000};
+                if (active_polls > network_polls) delay.tv_nsec = 80000;
+                else if (active_polls) delay.tv_nsec = 1000000;
                 if (active_polls) --active_polls;
                 nanosleep(&delay, NULL);
                 continue;
             }
         }
         if (n < ENVELOPE) continue;
-        active_polls = 16;
         /* A lost SPI ACK must resend the result without repeating a rename or delete. */
         if (cached_length < ENVELOPE || memcmp(input, cached_input, ENVELOPE)) {
             memcpy(output, input, ENVELOPE);
@@ -419,12 +576,30 @@ int main(int argc, char **argv)
             put32(prefix, output_length);
             if (exact_write(1, prefix, 4) || exact_write(1, output, output_length)) return 1;
         } else {
-            int fd = open(BMC_SYSFS "file_response", O_WRONLY | O_CLOEXEC);
-            ssize_t written = fd < 0 ? -1 : write(fd, output, output_length);
-            if (written != (ssize_t)output_length) perror("epnfiles reply");
-            if (fd >= 0) close(fd);
+            ssize_t written = write(channel, output, output_length);
+            if (written < 0 && errno == EMSGSIZE && output_length > 1948 + ENVELOPE) {
+                put32(output + ENVELOPE + 12, EMSGSIZE);
+                put64(output + ENVELOPE + 16, get64(input + ENVELOPE + 16));
+                put32(output + ENVELOPE + 24, 0);
+                output_length = ENVELOPE + HEADER;
+                written = write(channel, output, output_length);
+            }
+            if (written != (ssize_t)output_length) {
+                if (written >= 0) errno = EIO;
+                int error = errno;
+                perror("epnfiles reply");
+                close_channel(&channel);
+                wait_after_error(error);
+            } else if (get32(output + ENVELOPE + 12) == 0 &&
+                       output[ENVELOPE + 6] == FS_POWER && output[ENVELOPE + 7] == 0) {
+                /* The SPI controller needs a poll to deliver the completed EFS reply to BLE. */
+                sleep(1);
+                kill(1, SIGUSR2);
+            }
+            active_polls = fast_polls + network_polls;
         }
     }
+    close_channel(&channel);
     if (singleton >= 0) close(singleton);
     return 0;
 }

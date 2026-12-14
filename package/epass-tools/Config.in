@@ -1,7 +1,11 @@
 config BR2_PACKAGE_EPASS_TOOLS
 	bool "epass-tools"
+	depends on BR2_TOOLCHAIN_HAS_THREADS # libdrm
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_JPEG
 	select BR2_PACKAGE_MTD
 	select BR2_PACKAGE_MTD_NANDDUMP
+	select BR2_PACKAGE_EPASS_OPERATORS
 	help
 	  Board-specific diagnostic tools for ePass Next:
 	  - cedrus-probe: inspect Cedrus V4L2 formats and buffer layouts
@@ -10,3 +14,5 @@ config BR2_PACKAGE_EPASS_TOOLS
 	    kernel plumbing and musl string routines on the C906
 	  - epnbmc: BMC Wi-Fi control, orderly FEL reboot and
 	    NAND hashing
+	  - epass-screenshot: composite the active DSI planes into a JPEG
+	  - input-gesture: replay slider gestures and side-key presses via evdev

@@ -15,6 +15,8 @@ fonts/
 
 假名 / 各类标点 / 全角等 CJK 排版基础区间由子集脚本固定内建,不用列在这里。
 
+无线状态栏使用 `drm_app_neo/src/ui/radio_icons.h` 中的码点。蓝牙标志 U+F294 来自 Font Awesome 7.2.0 Brands 的 `bluetooth-b`，Solid 母本不含该字形。`epass-fonts` 配方在子集化后用 `add_bluetooth.py` 补入该轮廓，其他图标由 Solid 直接裁剪。更新后同时部署 `/usr/share/fonts/epass/Font-Awesome-7-Free-Solid-900.otf` 和主界面。
+
 ## 更新字表
 
 `common` / `operators` / `literals` / `icons` 由

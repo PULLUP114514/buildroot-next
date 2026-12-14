@@ -8,17 +8,35 @@ EPASS_TOOLS_VERSION = 1.0
 EPASS_TOOLS_SITE = $(TOPDIR)/board/rhodesisland/epass-next/src
 EPASS_TOOLS_SITE_METHOD = local
 EPASS_TOOLS_LICENSE = proprietary
+EPASS_TOOLS_INSTALL_STAGING = YES
+EPASS_TOOLS_DEPENDENCIES = srgnboot libdrm jpeg zlib host-pkgconf
+ifeq ($(BR2_PACKAGE_EPASS_OPERATORS),y)
+EPASS_TOOLS_DEPENDENCIES += epass-operators
+EPASS_TOOLS_OPERATOR_CFLAGS = -DEPASS_OPERATOR_CATALOG
+endif
 
-EPASS_TOOLS_PROBES = cedrus-probe rot-probe vectest epnbmc epnfiles
+define EPASS_TOOLS_INSTALL_STAGING_CMDS
+	$(INSTALL) -D -m 0644 \
+		$(SRGNBOOT_DIR)/boot-common/epass_chip.h \
+		$(STAGING_DIR)/usr/include/epass_chip.h
+endef
+
+EPASS_TOOLS_PROBES = cedrus-probe rot-probe vectest epnfiles input-gesture
 
 define EPASS_TOOLS_BUILD_CMDS
 	$(foreach probe,$(EPASS_TOOLS_PROBES), \
-		$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) \
+		$(TARGET_CC) $(TARGET_CFLAGS) $(EPASS_TOOLS_OPERATOR_CFLAGS) $(TARGET_LDFLAGS) \
 			$(@D)/$(probe).c -o $(@D)/$(probe)$(sep))
+	$(TARGET_CC) $(TARGET_CFLAGS) $(EPASS_TOOLS_OPERATOR_CFLAGS) $(TARGET_LDFLAGS) \
+		$(@D)/epnbmc.c -lz -o $(@D)/epnbmc
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) \
+		`$(PKG_CONFIG_HOST_BINARY) --cflags libdrm` \
+		$(@D)/epass-screenshot.c $(TARGET_LDFLAGS) \
+		-ldrm -ljpeg -o $(@D)/epass-screenshot
 endef
 
 define EPASS_TOOLS_INSTALL_TARGET_CMDS
-	$(foreach probe,$(EPASS_TOOLS_PROBES), \
+	$(foreach probe,$(EPASS_TOOLS_PROBES) epnbmc epass-screenshot, \
 		$(INSTALL) -D -m 0755 $(@D)/$(probe) \
 			$(TARGET_DIR)/usr/bin/$(probe)$(sep))
 endef

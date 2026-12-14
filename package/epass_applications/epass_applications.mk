@@ -5,23 +5,38 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-EPASS_APPLICATIONS_VERSION = ab00dde76a7df164ba050665c97c9ce966cc70a0
+EPASS_APPLICATIONS_VERSION = 8d42f750f7ccd877a280f99b7ff6a9bf0da3f3cd
 EPASS_APPLICATIONS_SITE = $(call github,rhodesepass,epass-applications,$(EPASS_APPLICATIONS_VERSION))
 EPASS_APPLICATIONS_DEPENDENCIES = \
 	dosfstools \
 	e2fsprogs \
 	epass-fonts \
+	epass-tools \
 	freetype \
+	jansson \
+	jpeg \
 	libdrm \
 	libpng \
 	lvgl \
-	srgnvdec
+	srgnvdec \
+	tinyalsa
 EPASS_APPLICATIONS_CONF_OPTS = \
 	-DBUILD_SHARED_LIBS=OFF \
 	-DEPASS_PLATFORM=d1s \
+	-DEPASS_REMOTE_DISPLAY_ENTRY=$(if $(BR2_PACKAGE_EPASS_REMOTE_DISP),ON,OFF) \
 	--fresh
 
+EPASS_APPLICATIONS_INSTALL_STAGING = YES
+
+define EPASS_APPLICATIONS_INSTALL_STAGING_CMDS
+	DESTDIR=$(STAGING_DIR) $(BR2_CMAKE) \
+		--install $(@D) \
+		--prefix /usr \
+		--component app_common
+endef
+
 define EPASS_APPLICATIONS_INSTALL_TARGET_CMDS
+	$(RM) -r $(TARGET_DIR)/app
 	DESTDIR=$(TARGET_DIR) $(BR2_CMAKE) \
 		--install $(@D) \
 		--prefix /app \
