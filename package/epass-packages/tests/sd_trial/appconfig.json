@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "app_ver": 1,
+  "name": "SD 测试",
+  "uuid": "012bcdb6-336a-420e-9309-7d45336f90f1",
+  "type": "fg",
+  "executable": {
+    "file": "sd_trial"
+  }
+}

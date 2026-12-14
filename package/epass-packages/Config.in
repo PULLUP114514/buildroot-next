@@ -1,0 +1,18 @@
+config BR2_PACKAGE_EPASS_PACKAGES
+	bool "ePass package manager"
+	depends on BR2_riscv && BR2_RISCV_64 && BR2_USE_MMU
+	select BR2_PACKAGE_JANSSON
+	select BR2_PACKAGE_LIBPNG
+	select BR2_PACKAGE_JPEG
+	select BR2_PACKAGE_SRGNBOOT
+	select BR2_PACKAGE_ZLIB
+	select BR2_PACKAGE_EPASS_APK
+	help
+	  Offline .eppk system packages and optional apps using apk-tools 3.
+
+config BR2_PACKAGE_EPASS_APK
+	bool
+	select BR2_PACKAGE_EPASS_CRYPTO
+
+config BR2_PACKAGE_EPASS_CRYPTO
+	bool

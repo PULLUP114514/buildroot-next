@@ -1,0 +1,68 @@
+#!/bin/busybox sh
+export PATH=/bin:/usr/bin LD_LIBRARY_PATH=/lib64
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t ext4 /dev/vdb /overlay || poweroff -f
+[ ! -f /nls.ko ] || insmod /nls.ko
+umask 022
+for d in a c; do
+    dev=$(cat /sys/block/vd$d/dev)
+    mknod /dev/mmcblk${d}p1 b ${dev%:*} ${dev#*:}
+done
+attach() {
+    mount -t vfat -o utf8=1 /dev/mmcblk${1}p1 /sd
+    grep ' /sd ' /proc/mounts
+}
+pkg=/rom/usr/bin/epass-packages
+send() {
+    $pkg manage "{\"action\":\"$1\",\"job\":\"$job\",\"storage\":\"sd\",\"id\":\"sd_trial\"}"
+}
+prepare() {
+    job=$(tr -d '-' </proc/sys/kernel/random/uuid|tr -d '\n')
+    stage=/overlay/persist/packages/jobs/$job
+    send prepare
+    echo
+    cp /pkg$1/epass-sd-trial-1-r$1.eppk "$stage/image.eppk"
+}
+commit() {
+    send "$1"
+    echo
+    for n in $(seq 1 50); do
+        sleep 0.1
+        result=$(send poll)
+        case "$result" in *'"pending":false'*) break;; esac
+    done
+    echo "$result"
+    echo "$result"|grep -q "\"error\":$2"
+}
+test_all() {
+    $pkg boot || return 1
+    attach a || return 1
+    prepare 1 || return 1
+    commit install 0 || return 1
+    /sd/.epass/packages/app/sd_trial/sd_trial || return 1
+    prepare 2 || return 1
+    commit install 0 || return 1
+    grep -q '"version":"1-r2".*"path":"/sd/.epass/packages/app/sd_trial"' /run/epass-packages/catalog.json || return 1
+    prepare 2 || return 1
+    sync
+    umount /sd || return 1
+    attach c || return 1
+    commit install 116 || return 1
+    test ! -d /sd/.epass || return 1
+    $pkg refresh || return 1
+    if grep -q 'sd_trial' /run/epass-packages/catalog.json; then return 1;fi
+    umount /sd || return 1
+    attach a || return 1
+    $pkg refresh || return 1
+    grep -q 'sd_trial' /run/epass-packages/catalog.json || return 1
+    prepare 2 || return 1
+    commit remove 0 || return 1
+    test ! -e /sd/.epass/packages/app/sd_trial/sd_trial || return 1
+    echo FAT32_MANAGER_PASSED
+}
+test_all || { echo FAILED; tail -20 /run/epass-packages/jobs.log; }
+sync
+poweroff -f
