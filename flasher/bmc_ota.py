@@ -16,8 +16,8 @@ from pathlib import Path
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
 CONTROL, UPLOAD, STATUS = (UUID.format(n) for n in (4, 6, 7))
-TARGETS = {'boot': 1, 'rootfs': 2, 'uboot': 3, 'rescue': 4, 'verify': 5, 'touch': 6, 'bmc': 7}
-LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 4: 4 << 20, 5: 32 << 20, 6: 63488, 7: 0x180000}
+TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'rescue': 4, 'verify': 5, 'bmc': 7}
+LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 4: 4 << 20, 5: 32 << 20, 7: 0x180000}
 
 
 def frame(op, session, seq, offset=0, payload=b''):
@@ -52,8 +52,6 @@ def validate_image(data, target):
         raise ValueError('镜像为空或超出目标大小限制')
     if target == 2 and len(data) % (128 << 10):
         raise ValueError('rootfs UBI 镜像必须按 128 KiB 对齐')
-    if target == 6 and len(data) % 4:
-        raise ValueError('touch raw 固件必须按 4 字节对齐')
     if target == 7 and (len(data) < 288 or data[0] != 0xe9):
         raise ValueError('bmc 必须是至少 288 字节、首字节为 0xe9 的 ESP app 镜像')
 
@@ -116,7 +114,10 @@ class Uploader:
                 if current['session'] == session and current['seq'] > seq:
                     raise RuntimeError('设备序号超过当前帧，停止以避免混用会话')
                 if not sent and current['state'] != 2:
-                    for part in fragments(packet, self.att_payload):
+                    plain_limit = min(self.att_payload, 224) if hasattr(self.client, 'cipher') else self.att_payload
+                    if hasattr(self.client, 'max_plaintext_chunk'):
+                        plain_limit = min(plain_limit, max(5, self.client.max_plaintext_chunk(UPLOAD)))
+                    for part in fragments(packet, plain_limit):
                         await self.client.write_gatt_char(UPLOAD, part, response=True)
                     sent = True
                 await asyncio.sleep(.05)
@@ -168,7 +169,7 @@ async def provision_wifi(client, args):
     command = 'wifi-ap' if args.wifi_ap else wifi_command(args.wifi_sta, args.wifi_password or '')
     # 配网命令可能达到 200 字节，先确认链路能容纳整条命令。
     acquire_mtu = getattr(getattr(client, '_backend', None), '_acquire_mtu', None)
-    if acquire_mtu is not None:
+    if acquire_mtu is not None and not hasattr(client, "cipher"):
         await acquire_mtu()
     if len(command.encode()) > client.mtu_size - 3:
         raise ValueError('协商 BLE MTU 不足以容纳配网命令')
@@ -191,12 +192,24 @@ async def provision_wifi(client, args):
 
 
 class HttpStatusError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, body=b''):
         self.code = code
-        super().__init__(f'设备 HTTP 错误 {code}；更新未确认')
+        try:
+            detail = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            detail = None
+        error = detail.get('error') if isinstance(detail, dict) else None
+        self.reason = error if isinstance(error, str) and error in (
+            'memory', 'expired', 'unauthorized', 'frame_size', 'frame_sequence', 'frame_rejected',
+            'body_truncated', 'device_nack', 'device_ack_timeout', 'logo_size', 'logo_store_unavailable',
+        ) else ''
+        text = f' ({self.reason})' if self.reason else ''
+        super().__init__(f'设备 HTTP 错误 {code}{text}；更新未确认')
 
 
 class HttpUploader(Uploader):
+    batch_limit = 16
+
     def __init__(self, url, token, timeout=60, progress=print):
         endpoint = urlsplit(url)
         if endpoint.scheme != 'http' or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.path not in ('', '/') or endpoint.query or endpoint.fragment:
@@ -204,6 +217,7 @@ class HttpUploader(Uploader):
         if not token or any(c in token for c in '\r\n'):
             raise ValueError('需要有效会话令牌')
         self.connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port or 80, timeout=timeout)
+        self.firmware_url = url.rstrip('/') + '/v1/bmc/firmware'
         self.token, self.timeout, self.progress = token, timeout, progress
 
     def close(self):
@@ -213,14 +227,14 @@ class HttpUploader(Uploader):
         try:
             self.connection.request(method, path, body=body, headers={
                 'Authorization': 'Bearer ' + self.token,
-                'Content-Type': 'application/octet-stream' if path.endswith('/ota') else 'text/plain',
+                'Content-Type': 'application/octet-stream' if path in ('/v1/channels/ota', '/v1/boot-logo') else 'text/plain',
             })
             reply = self.connection.getresponse()
             data = reply.read(8193)
             if len(data) > 8192:
                 raise RuntimeError('HTTP 回复过长')
             if not 200 <= reply.status < 300:
-                raise HttpStatusError(reply.status)
+                raise HttpStatusError(reply.status, data)
             return data
         except Exception:
             self.connection.close()
@@ -243,6 +257,23 @@ class HttpUploader(Uploader):
         if not reply.startswith('OK '):
             raise RuntimeError('控制命令未确认：' + reply)
 
+    async def stage_bmc(self, data):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('esp_ota', Path(__file__).with_name('esp_ota.py'))
+        esp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(esp)
+        info = await asyncio.to_thread(esp.request_json, self.firmware_url, self.token, timeout=self.timeout)
+        slot = info.get('running_partition')
+        if (slot not in ('ota_0', 'ota_1') or info.get('boot_partition') != slot
+                or info.get('staged') is not False or info.get('committed') is not False):
+            raise RuntimeError('ESP 存在待处理更新或运行槽未知，请先查询固件状态')
+        result = await asyncio.to_thread(esp.request_json, self.firmware_url, self.token, data,
+                                         self.timeout, self.progress)
+        if (result.get('status') != 'staged' or result.get('reboot') is not False
+                or result.get('partition') != ('ota_1' if slot == 'ota_0' else 'ota_0')):
+            raise RuntimeError('备用槽未确认，不提交、不自动重传')
+        self.progress('BMC 备用槽已确认完整镜像，SHA256 校验通过')
+
     def check_prefix(self, packets, current, complete=False):
         headers = [struct.unpack_from('<8I', packet) for packet in packets]
         first, last = headers[0], headers[-1]
@@ -260,9 +291,27 @@ class HttpUploader(Uploader):
     async def send(self, packet):
         return await self.send_batch([packet])
 
+    async def image_batch_limit(self, target):
+        # ESP OTA writes share the radio's heap. Wait for flash credit before
+        # sending another DATA frame, even when NAND supports burst transfer.
+        if target == 7:
+            return 1
+        if target not in (1, 2, 3, 5):
+            return 16
+        try:
+            caps = json.loads(await self.request('GET', '/v1/capabilities'))
+        except HttpStatusError as error:
+            if error.code not in (404, 405):
+                raise
+            return 16
+        except (ValueError, UnicodeDecodeError):
+            return 16
+        limit = caps.get('ota_fast_batch') if isinstance(caps, dict) else None
+        return limit if type(limit) is int and 1 <= limit <= 128 else 16
+
     async def send_batch(self, packets):
-        if not 1 <= len(packets) <= 16:
-            raise ValueError('HTTP 批次必须为 1..16 帧')
+        if not 1 <= len(packets) <= self.batch_limit:
+            raise ValueError(f'HTTP 批次必须为 1..{self.batch_limit} 帧')
         first = struct.unpack_from('<8I', packets[0])
         for index, packet in enumerate(packets):
             header = struct.unpack_from('<8I', packet)
@@ -296,7 +345,20 @@ class HttpUploader(Uploader):
                     self.connection.sock.settimeout(self.connection.timeout)
                 data = await self.request('POST', '/v1/channels/ota', b''.join(pending))
             except (OSError, http.client.HTTPException, HttpStatusError) as exc:
-                if isinstance(exc, HttpStatusError) and exc.code != 504:
+                memory = isinstance(exc, HttpStatusError) and exc.code == 503 and exc.reason == 'memory'
+                if memory and len(pending) > 1:
+                    current = await self.read()
+                    count = self.check_prefix(packets, current)
+                    if count < confirmed:
+                        raise RuntimeError('HTTP ACK 进度倒退；停止传输')
+                    self.batch_limit = max(1, min(self.batch_limit, len(pending) // 2))
+                    self.progress(f'HTTP 503 (memory)，从已确认进度续传，每批最多 {self.batch_limit} 帧')
+                    while count < len(packets):
+                        group = packets[count:count + self.batch_limit]
+                        current = await self.send_batch(group)
+                        count += len(group)
+                    return current
+                if isinstance(exc, HttpStatusError) and exc.code != 504 and not memory:
                     raise
                 recovering = True
                 if attempt == 2:
@@ -318,7 +380,7 @@ class HttpUploader(Uploader):
             op = struct.unpack_from('<I', packet, 4)[0]
             if op == 11:
                 batch.append(packet)
-                if len(batch) == 16:
+                if len(batch) == self.batch_limit:
                     await self.send_batch(batch)
                     batch = []
             else:
@@ -326,6 +388,8 @@ class HttpUploader(Uploader):
                     await self.send_batch(batch)
                     batch = []
                 final = await self.send(packet)
+                if op == 10:
+                    self.batch_limit = await self.image_batch_limit(target)
         if target not in (4, 5) and final['durable'] != len(data):
             raise RuntimeError('END 持久化字节数不符')
         self.progress('END 已确认，SHA256 校验通过' + ('；RAM/verify 目标未持久化' if target in (4, 5) else ''))
@@ -335,6 +399,9 @@ async def update_transaction(uploader, args, uboot, images):
     bmc = [(data, target) for data, target in images if target == 7]
     other = [(data, target) for data, target in images if target != 7]
     for data, target in bmc:
+        if not other and isinstance(uploader, HttpUploader):
+            await uploader.stage_bmc(data)
+            continue
         await uploader.control('ota-bmc')
         await uploader.wait_stage(3)
         await uploader.upload(data, target)
@@ -369,7 +436,7 @@ def load_images(args):
         selected.append((args.target, args.image))
     for item in args.extra_images:
         name, sep, path = item.partition('=')
-        if not sep or name not in ('boot', 'rootfs', 'uboot', 'verify', 'touch', 'bmc') or not path:
+        if not sep or name not in ('boot', 'rootfs', 'opensbi', 'verify', 'bmc') or not path:
             raise ValueError('--image 格式为 target=path')
         selected.append((name, Path(path)))
     if not selected or len({name for name, _ in selected}) != len(selected):
@@ -393,6 +460,24 @@ def load_images(args):
     return images
 
 
+def _load_ble_session():
+    import importlib.util
+    path = Path(__file__).with_name('ble_session.py')
+    spec = importlib.util.spec_from_file_location('ble_session', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def open_ble(args):
+    connection = getattr(args, 'ble_connection', None)
+    if connection is not None:
+        return connection()
+    from bleak import BleakClient
+    raw = BleakClient(args.address, timeout=20)
+    return _load_ble_session().EncryptedBleClient(raw, timeout=getattr(args, 'timeout', 60))
+
+
 async def run(args):
     images = load_images(args)
     uboot = None
@@ -406,8 +491,7 @@ async def run(args):
     url, token = getattr(args, 'url', None), getattr(args, 'token', None)
     wants_wifi = getattr(args, 'wifi_sta', None) is not None or getattr(args, 'wifi_ap', False)
     if wants_wifi:
-        from bleak import BleakClient
-        async with BleakClient(args.address, timeout=20) as client:
+        async with open_ble(args) as client:
             url, token = await provision_wifi(client, args)
     if url:
         token = token or getpass.getpass('Wi-Fi 会话令牌：')
@@ -417,15 +501,16 @@ async def run(args):
         finally:
             uploader.close()
         return
-    from bleak import BleakClient
-    async with BleakClient(args.address, timeout=20) as client:
+    async with open_ble(args) as client:
         uploader = Uploader(client, args.timeout, args.att_payload)
         if args.att_payload > 20:
             # BlueZ reports 23 until Bleak queries the negotiated MTU explicitly.
             acquire_mtu = getattr(getattr(client, '_backend', None), '_acquire_mtu', None)
-            if acquire_mtu is not None:
+            # The authenticated client already negotiated MTU before starting notifications.
+            if acquire_mtu is not None and not hasattr(client, "cipher"):
                 await acquire_mtu()
-            maximum = client.mtu_size - 3
+            overhead = 23 if hasattr(client, 'cipher') else 3
+            maximum = min(224, client.mtu_size - overhead) if hasattr(client, 'cipher') else client.mtu_size - 3
             if args.att_payload > maximum:
                 raise ValueError(f'ATT 载荷 {args.att_payload} 超过协商 MTU 允许的 {maximum}；尚未开始 OTA')
         await update_transaction(uploader, args, uboot, images)
@@ -433,10 +518,10 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description='EPASS Wi-Fi / BLE OTA：仅 END ACK 表示成功；断电后从头重刷')
-    parser.add_argument('target', nargs='?', choices=('boot', 'rootfs', 'uboot', 'verify', 'touch', 'bmc'))
+    parser.add_argument('target', nargs='?', choices=('boot', 'rootfs', 'opensbi', 'verify', 'bmc'))
     parser.add_argument('image', nargs='?', type=Path)
-    parser.add_argument('--image', dest='extra_images', action='append', default=[], help='可重复：boot=boot.bin / rootfs=rootfs.ubi / uboot=u-boot.img / touch=touch.bin / bmc=epass_bmc.bin')
-    parser.add_argument('--uboot-fit', '--rescue-fit', dest='uboot_fit', type=Path, help='完整 U-Boot FIT；包含 D1s/CH32 目标时必填，仅 bmc 不需要')
+    parser.add_argument('--image', dest='extra_images', action='append', default=[], help='可重复：boot=boot.bin / rootfs=rootfs.ubi / opensbi=opensbi.itb / bmc=epass_bmc.bin')
+    parser.add_argument('--uboot-fit', '--rescue-fit', dest='uboot_fit', type=Path, help='完整 U-Boot FIT；包含 D1s 目标时必填，仅 bmc 不需要')
     parser.add_argument('--address', default='98:C3:77:9A:29:F2')
     route = parser.add_mutually_exclusive_group()
     route.add_argument('--wifi-sta', metavar='SSID', help='通过 BLE 接入现有 Wi-Fi，然后用 HTTP 上传')

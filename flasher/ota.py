@@ -21,11 +21,9 @@ def parser():
     ap.add_argument("--transport", choices=("ble", "wifi"), default="ble")
     ap.add_argument("--images", type=Path, default=IMAGES)
     ap.add_argument("--uboot-fit", type=Path, help="每次先加载到 RAM 的完整 U-Boot，默认 images/u-boot.itb")
-    ap.add_argument("--only", nargs="+", choices=("uboot", "boot", "rootfs"),
-                    help="系统更新目标，默认 boot rootfs；uboot 需显式选择")
+    ap.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs"),
+                    help="系统更新目标，默认 boot rootfs；opensbi 需显式选择")
     ap.add_argument("--system", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--wch", action=argparse.BooleanOptionalAction, default=False)
-    ap.add_argument("--wch-image", type=Path, help="默认 images/ch32-touch.bin")
     ap.add_argument("--esp", action=argparse.BooleanOptionalAction, default=False,
                     help="同时更新 ESP 应用（默认否，需设备已有 ESP OTA 支持）")
     ap.add_argument("--esp-image", type=Path, help="默认 images/esp/epass_bmc.bin")
@@ -43,12 +41,10 @@ def parser():
 
 
 def prepare(args):
-    if not (args.system or args.wch or args.esp):
-        raise ValueError("至少选择系统、WCH 或 ESP 固件")
+    if not (args.system or args.esp):
+        raise ValueError("至少选择系统或 ESP 固件")
     if args.only and not args.system:
         raise ValueError("--only 不能与 --no-system 同用")
-    if args.wch_image and not args.wch:
-        raise ValueError("--wch-image 需要 --wch")
     if args.esp_image and not args.esp:
         raise ValueError("--esp-image 需要 --esp")
     if args.timeout <= 0 or not 5 <= args.att_payload <= 244:
@@ -62,15 +58,13 @@ def prepare(args):
         raise ValueError("请通过 --address 指定目标 BLE 地址")
     selected = set(args.only or ("boot", "rootfs")) if args.system else set()
     args.extra_images = [f"{name}={args.images / filename}"
-                         for name, filename in (("uboot", "u-boot.itb"), ("boot", "boot.itb"),
+                         for name, filename in (("opensbi", "opensbi.itb"), ("boot", "boot.itb"),
                                                 ("rootfs", "rootfs.ubi")) if name in selected]
-    if args.wch:
-        args.extra_images.append(f"touch={args.wch_image or args.images / 'ch32-touch.bin'}")
     if args.esp:
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
         esp_image.validate_firmware(args.esp_image)
         args.extra_images.insert(0, f"bmc={args.esp_image}")
-    if args.system or args.wch:
+    if args.system:
         args.uboot_fit = args.uboot_fit or args.images / "u-boot.itb"
         if not args.uboot_fit.is_file() or not 0 < args.uboot_fit.stat().st_size <= client.LIMITS[4]:
             raise ValueError(f"U-Boot FIT 不存在、为空或超过 4 MiB：{args.uboot_fit}")
@@ -88,11 +82,11 @@ def main():
     print(f"OTA 通道={args.transport}，RAM U-Boot={args.uboot_fit}")
     print("更新目标：" + ", ".join(args.extra_images))
     if args.esp:
-        print("顺序：暂存 ESP → 更新所选系统/WCH → 统一提交" + (" → 重启 ESP" if args.boot else "；不重启"))
+        print("顺序：暂存 ESP → 更新所选系统 → 统一提交" + (" → 重启 ESP" if args.boot else "；不重启"))
         if args.boot:
             print("ESP 重启后 Wi-Fi 会话失效；需通过 BLE 重新配网后查询运行槽和版本。")
     if any(image.startswith("rootfs=") for image in args.extra_images):
-        print("保留 data 中的可写 overlay；同路径旧覆盖文件仍可能遮住新 rootfs。")
+        print("保留 data 中的持久数据与安装包，rootfs 换版后将旧 upper 隔离。")
     if args.dry_run:
         return
     try:

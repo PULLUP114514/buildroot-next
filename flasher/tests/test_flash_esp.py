@@ -1,11 +1,14 @@
-import importlib.util
+import gzip
 import hashlib
+import importlib.util
+import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import zlib
 
 
@@ -14,8 +17,8 @@ flash_esp = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(flash_esp)
 
 
-def partition(kind, subtype, address, size):
-    return struct.pack("<HBBII16sI", 0x50AA, kind, subtype, address, size, b"test", 0)
+def partition(kind, subtype, address, size, label=b"test", flags=0):
+    return struct.pack("<HBBII16sI", 0x50AA, kind, subtype, address, size, label, flags)
 
 
 def table(*entries):
@@ -48,14 +51,98 @@ class FlashEspTests(unittest.TestCase):
                         partition(0, 0x10, 0x20000, 0x180000),
                         partition(0, 0x11, 0x1A0000, 0x180000)]
 
+    def test_model_validation_and_nvs_partition_selection(self):
+        for value in ("", "a\nmodel=b", "A" * 49, " A", "A ", "中文", "\x7f"):
+            with self.assertRaises(ValueError):
+                flash_esp.validate_model(value)
+        for value in ("ArkEPassNext R0.6", "X" * 48, 'A,"B"'):
+            self.assertEqual(flash_esp.validate_model(value), value)
+        valid = partition(1, 2, 0x9000, 0x6000, b"nvs")
+        parts = flash_esp.parse_layout(table(*self.entries, valid), with_nvs=True)
+        self.assertEqual(parts[2], (0x9000, 0x6000))
+        for bad in [(), (partition(1, 2, 0x9000, 0x2000, b"nvs"),),
+                    (partition(1, 2, 0x9000, 0x6000, b"nvs", 1),),
+                    (partition(1, 1, 0x9000, 0x6000, b"nvs"),),
+                    (valid, partition(1, 2, 0x320000, 0x3000, b"nvs"))]:
+            with self.assertRaises(ValueError):
+                flash_esp.parse_layout(table(*self.entries, *bad), with_nvs=True)
+
+    def test_initial_model_uses_real_idf_generator_when_available(self):
+        boot = Path(__file__).resolve().parents[2] / "output/images/esp/bootloader.bin"
+        if not (boot.parents[2] / "host/opt/esp-idf/venv/bin/python").is_file():
+            self.skipTest("需要本地 ESP-IDF SDK")
+        layout = table(*self.entries, partition(1, 2, 0x9000, 0x6000, b"nvs"))
+        model = 'ArkEPassNext R0.6, "test"'
+        address, _, image = flash_esp.initial_model_image(layout, model, boot)
+        self.assertEqual((address, len(image)), (0x9000, 0x6000))
+        self.assertIn(b"bootinfo\0", image)
+        self.assertIn(b"model\0", image)
+        self.assertIn(model.encode() + b"\0", image)
+
+    def test_initial_model_is_written_only_to_empty_nvs_before_table_commit(self):
+        layout = table(*self.entries, partition(1, 2, 0x9000, 0x6000, b"nvs"))
+        erased = b"\xff" * 4096
+        otadata = erased * 2
+        nvs = b"N" * 0x6000
+        for mode in ("empty", "existing", "nonempty-nvs", "bad-readback"):
+            esp = Mock()
+            esp.run_stub.return_value = esp
+            api = ModuleType("esptool")
+            api.attach_flash = Mock()
+            api.write_flash = Mock()
+            if mode == "existing":
+                reads = [layout, otadata, b"BOOT", b"APP", otadata, layout]
+            else:
+                previous = nvs if mode == "bad-readback" else erased * 6
+                if mode == "nonempty-nvs":
+                    previous = b"S" * 0x6000
+                reads = [erased, previous, b"BOOT", b"APP", b"bad" if mode == "bad-readback" else nvs,
+                         otadata, layout, otadata, layout]
+            api.read_flash = Mock(side_effect=reads)
+            target = ModuleType("esptool.targets.esp32c3")
+            target.ESP32C3ROM = Mock(return_value=esp)
+            modules = {"esptool": api, "esptool.targets": ModuleType("esptool.targets"),
+                       "esptool.targets.esp32c3": target}
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules):
+                directory = Path(tmp)
+                (directory / "partition-table.bin").write_bytes(layout[:3072])
+                (directory / "ota_data_initial.bin").write_bytes(otadata)
+                receipt = directory / "receipt"
+                args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
+                                       app=directory / "app.bin", bootloader=directory / "bootloader.bin",
+                                       initial_model="Test Model", model_result=receipt, after="no-reset")
+                with patch.object(flash_esp, "validate_firmware", side_effect=[b"APP", b"BOOT"]), \
+                        patch.object(flash_esp, "initial_model_image", return_value=(0x9000, Path("model.bin"), nvs)) as generate:
+                    if mode in ("bad-readback", "nonempty-nvs"):
+                        with self.assertRaises(ValueError):
+                            flash_esp.flash(args)
+                    else:
+                        flash_esp.flash(args)
+                writes = [call.args[1] for call in api.write_flash.call_args_list]
+                self.assertEqual(receipt.exists(), mode == "empty")
+                if mode == "existing":
+                    generate.assert_not_called()
+                    self.assertEqual(writes, [[(0, b"BOOT"), (0x20000, b"APP")]])
+                elif mode == "nonempty-nvs":
+                    self.assertFalse(writes)
+                elif mode == "bad-readback":
+                    self.assertEqual(len(writes), 1)
+                else:
+                    self.assertEqual(receipt.read_text(), "Test Model")
+                    self.assertIn((0x9000, nvs), writes[0])
+                    self.assertEqual(writes[1], [(0x8000, layout)])
+
     def test_dynamic_layout_and_newest_sequence(self):
         slots, ota = flash_esp.parse_layout(table(*self.entries))
         self.assertEqual(ota, (0xF000, 8192))
         self.assertEqual(slots[flash_esp.active_slot(metadata(3, 4))][0], 0x1A0000)
         self.assertEqual(flash_esp.active_slot(metadata(5, 4)), 0)
 
-    def test_invalid_crc_and_erased_metadata_rejected(self):
-        for data in (metadata(1, 2, corrupt=True), metadata(None, None), metadata(0, None)):
+    def test_erased_metadata_selects_first_ota_slot(self):
+        self.assertEqual(flash_esp.active_slot(metadata(None, None)), 0)
+
+    def test_invalid_metadata_rejected(self):
+        for data in (metadata(1, 2, corrupt=True), metadata(0, None)):
             with self.assertRaises(ValueError):
                 flash_esp.active_slot(data)
 
@@ -104,16 +191,25 @@ class FlashEspTests(unittest.TestCase):
                 target.ESP32C3ROM = Mock(return_value=esp)
                 modules = {"esptool": api, "esptool.targets": ModuleType("esptool.targets"),
                            "esptool.targets.esp32c3": target}
+                bridge = modules["flash"] = ModuleType("flash")
+                port = Path("/sys/bus/usb/devices/1-2")
+                bridge.bridge_device = Mock(return_value=port)
+                bridge.bridge_serial_device = Mock(return_value=port.resolve())
+                bridge.bridge_control = Mock()
                 args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
-                                       app="app.bin", bootloader=None, after="hard-reset")
+                                       app="app.bin", bootloader=None, after="no-reset", usb_bridge=True)
                 with patch.dict(sys.modules, modules), patch.object(flash_esp, "validate_firmware", return_value=b"APP"):
                     if changed:
                         with self.assertRaisesRegex(ValueError, "metadata changed"):
                             flash_esp.flash(args)
-                        esp.hard_reset.assert_not_called()
                     else:
                         flash_esp.flash(args)
-                        esp.hard_reset.assert_called_once()
+                esp.connect.assert_called_once_with(mode="no-reset")
+                esp.hard_reset.assert_not_called()
+                expected = [call(port, 0x53, 0x4550, 3)]
+                if not changed:
+                    expected.append(call(port, 0x53, 0x4550, 2))
+                self.assertEqual(bridge.bridge_control.call_args_list, expected)
                 self.assertEqual(api.write_flash.call_args.args[1], [(0x1A0000, b"APP")])
                 esp._port.close.assert_called_once()
 
@@ -121,6 +217,79 @@ class FlashEspTests(unittest.TestCase):
         image = firmware()
         with patch.object(Path, "read_bytes", return_value=image):
             self.assertEqual(flash_esp.validate_firmware("app.bin"), image)
+
+    def test_factory_erases_before_writing_and_ignores_installed_layout(self):
+        layout = table(*self.entries)
+        erased_metadata = metadata(None, None)
+        events = Mock()
+        esp = Mock(secure_download_mode=False)
+        esp.run_stub.return_value = esp
+        api = ModuleType("esptool")
+        api.attach_flash = Mock()
+        api.erase_flash = events.erase
+        api.write_flash = events.write
+        api.read_flash = events.read
+        api.read_flash.side_effect = [b"BOOT", b"APP", erased_metadata, layout, erased_metadata, layout]
+        targets = ModuleType("esptool.targets.esp32c3")
+        targets.ESP32C3ROM = Mock(return_value=esp)
+        cmds = ModuleType("esptool.cmds")
+        cmds.detect_flash_size = Mock(return_value="4MB")
+        util = ModuleType("esptool.util")
+        util.flash_size_bytes = Mock(return_value=4 << 20)
+        bridge = ModuleType("flash")
+        port = Path("/sys/bus/usb/devices/1-2")
+        bridge.bridge_device = Mock(return_value=port)
+        bridge.bridge_serial_device = Mock(return_value=port.resolve())
+        bridge.bridge_control = events.control
+        modules = {"esptool": api, "esptool.cmds": cmds, "esptool.util": util,
+                   "esptool.targets": ModuleType("esptool.targets"),
+                   "esptool.targets.esp32c3": targets, "flash": bridge}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules):
+            directory = Path(tmp)
+            (directory / "partition-table.bin").write_bytes(layout[:3072])
+            (directory / "ota_data_initial.bin").write_bytes(erased_metadata)
+            args = SimpleNamespace(port="/dev/ttyACM0", baud=115200, connect_mode="no-reset",
+                                   app=directory / "app.bin", bootloader=directory / "bootloader.bin",
+                                   boot_logo=directory / "logo.gz", srgnboot=directory / "srgnboot.bin",
+                                   after="no-reset", factory_port=port.name)
+            with patch.object(flash_esp, "validate_firmware", side_effect=[b"APP", b"BOOT"]), \
+                    patch.object(flash_esp, "validate_logo", return_value=b"logo"), \
+                    patch.object(flash_esp, "logo_for_app", return_value=(b"firmware", (1, 2, 3))), \
+                    patch.object(flash_esp, "write_logo"), patch.object(flash_esp.time, "sleep"):
+                flash_esp.flash(args)
+        self.assertEqual([call[0] for call in events.mock_calls[:3]], ["control", "erase", "write"])
+        self.assertEqual(api.write_flash.call_args_list[0].args[1],
+                         [(0, b"BOOT"), (0x20000, b"APP"), (0xf000, erased_metadata)])
+        self.assertEqual(api.write_flash.call_args_list[1].args[1], [(0x8000, layout)])
+        esp.hard_reset.assert_not_called()
+
+    def test_first_install_commits_table_after_verified_images(self):
+        erased = b"\xff" * 4096
+        original = table(*self.entries)
+        esp = Mock()
+        esp.run_stub.return_value = esp
+        api = ModuleType("esptool")
+        api.attach_flash = Mock()
+        api.write_flash = Mock()
+        api.read_flash = Mock(side_effect=[erased, b"BOOT", b"APP", erased * 2,
+                                           original, erased * 2, original])
+        target = ModuleType("esptool.targets.esp32c3")
+        target.ESP32C3ROM = Mock(return_value=esp)
+        modules = {"esptool": api, "esptool.targets": ModuleType("esptool.targets"),
+                   "esptool.targets.esp32c3": target}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules):
+            directory = Path(tmp)
+            (directory / "partition-table.bin").write_bytes(original[:3072])
+            (directory / "ota_data_initial.bin").write_bytes(erased * 2)
+            args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
+                                   app=directory / "app.bin", bootloader=directory / "bootloader.bin",
+                                   after="hard-reset")
+            with patch.object(flash_esp, "validate_firmware", side_effect=[b"APP", b"BOOT"]):
+                flash_esp.flash(args)
+        writes = [call.args[1] for call in api.write_flash.call_args_list]
+        self.assertEqual(writes, [[(0, b"BOOT"), (0x20000, b"APP"), (0xf000, erased * 2)],
+                                  [(0x8000, original)]])
+        esp.hard_reset.assert_called_once()
 
     def test_invalid_firmware_rejected(self):
         image = firmware()
@@ -137,6 +306,273 @@ class FlashEspTests(unittest.TestCase):
             with self.subTest(length=len(data)), patch.object(Path, "read_bytes", return_value=data):
                 with self.assertRaises(ValueError):
                     flash_esp.validate_firmware("bad.bin")
+
+
+def logo_asset(index=0):
+    return gzip.compress(bytes.fromhex("332211ff") * 256 + bytes([index]) * (480 * 480), mtime=0)
+
+
+def bare_srgnboot(size=2048, limit=0x1E000):
+    image = bytearray(size)
+    struct.pack_into("<I8sII", image, 0, 0x0600006F, b"eGON.BT0", 0x5F0A6C39, size)
+    struct.pack_into("<4sIII", image, 48, b"SC8L", size, limit, 0)
+    struct.pack_into("<I", image, 12, sum(struct.unpack(f"<{size // 4}I", image)) & 0xffffffff)
+    return bytes(image)
+
+
+def logo_app(boot):
+    drom = bytearray(257)
+    struct.pack_into("<I", drom, 0, 0xABCD5432)
+    drom[144:176] = bytes(range(32))
+    drom += b"eGON.BT0 is an unrelated string in this image. " + boot
+    header = bytearray(24)
+    header[0:2] = bytes((0xe9, 1))
+    struct.pack_into("<H", header, 12, 5)
+    drom.extend(bytes(-len(drom) % 4))
+    image = header + struct.pack("<II", 0x3c000020, len(drom)) + drom
+    checksum = 0xef
+    for value in drom:
+        checksum ^= value
+    return bytes(image + bytes(15 - len(image) % 16) + bytes([checksum]))
+
+
+class LogoNor:
+    def __init__(self):
+        self.data = bytearray(b"\xff" * flash_esp.LOGO_SPAN)
+        self.operations = []
+        self.write_enabled = False
+
+    def read(self, esp, address, size, no_progress):
+        assert esp is self and no_progress
+        start = address - flash_esp.LOGO_BASE
+        assert 0 <= start <= len(self.data) - size
+        return bytes(self.data[start:start + size])
+
+    def write(self, esp, images, **options):
+        assert esp is self and options["flash_size"] == "keep"
+        for address, data in images:
+            start = address - flash_esp.LOGO_BASE
+            sectors = (len(data) + 4095) // 4096
+            assert start % 4096 == 0 and 0 <= start <= len(self.data) - 4096 * sectors
+            self.data[start:start + 4096 * sectors] = b"\xff" * (4096 * sectors)
+            self.operations.append(("erase", start))
+            for i in range(0, len(data), 64):
+                chunk = data[i:i + 64]
+                self.data[start + i:start + i + len(chunk)] = chunk
+                self.operations.append(("program", start + i))
+
+    def run_spiflash_command(self, command, data=b"", addr=None, addr_len=0):
+        self.operations.append(("command", command))
+        if command == 0x06:
+            self.write_enabled = True
+            return
+        assert command == 0x02 and addr_len == 24 and self.write_enabled
+        assert addr in (flash_esp.LOGO_BASE, flash_esp.LOGO_BASE + flash_esp.LOGO_SPAN // 2)
+        start = addr - flash_esp.LOGO_BASE
+        for i, byte in enumerate(data):
+            self.data[start + i] &= byte
+            self.operations.append(("commit", i))
+        self.write_enabled = False
+
+    def read_status(self, count):
+        assert count == 1
+        return 2 if self.write_enabled else 0
+
+    def record(self, index):
+        return self.read(self, flash_esp.LOGO_BASE + index * flash_esp.LOGO_SPAN // 2,
+                         flash_esp.LOGO_RECORD.size + 4, True)
+
+
+class FlashLogoTests(unittest.TestCase):
+    def setUp(self):
+        self.data = logo_asset()
+        self.boot = bare_srgnboot()
+        self.info = flash_esp.base_info(self.boot)
+        self.fingerprint = bytes(range(32))
+        self.nor = LogoNor()
+
+    def store(self, data=None):
+        nor = self.nor
+        return flash_esp.write_logo(nor, nor.read, nor.write, self.data if data is None else data,
+                                    self.fingerprint, self.info)
+
+    def test_layout_and_unregistered_hole(self):
+        entries = [partition(1, 0, 0xf000, 8192), partition(0, 0x10, 0x20000, 0x180000),
+                   partition(0, 0x11, 0x1a0000, 0x180000), partition(1, 0x82, 0x3a0000, 0x60000)]
+        flash_esp.parse_layout(table(*entries), check_logo=True)
+        for kind, name in ((0x40, b"d1s_spl"), (0x41, b"boot_logo")):
+            logo = struct.pack("<HBBII16sI", 0x50aa, 1, kind, 0x320000, 0x80000, name, 0)
+            flash_esp.parse_layout(table(*entries, logo), check_logo=True)
+        for offset, span, name, flags in ((0x320000, 0x80000, b"other", 0),
+                                           (0x320000, 0x40000, b"boot_logo", 0),
+                                           (0x360000, 0x40000, b"other", 0),
+                                           (0x320000, 0x80000, b"boot_logo", 1)):
+            logo = struct.pack("<HBBII16sI", 0x50aa, 1, 0x41, offset, span, name, flags)
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                flash_esp.parse_layout(table(*entries, logo), check_logo=True)
+
+    def test_bind_to_actual_drom_and_capacity(self):
+        app = logo_app(self.boot)
+        self.assertEqual(flash_esp.active_boot_info(lambda p, n: app[p:p + n], len(app)),
+                         (self.fingerprint, self.info))
+        for bad in (b"no", logo_app(b"not an srgnboot"), app[:-1000]):
+            with self.assertRaises(ValueError):
+                flash_esp.active_boot_info(lambda p, n: bad[p:p + n], len(bad))
+        corrupt = bytearray(self.boot)
+        corrupt[-1] ^= 0x80
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            flash_esp.base_info(corrupt)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            flash_esp.logo_record(1, self.data, self.fingerprint, (2048, 0, 2048))
+
+    def test_combined_values_match_rom_checksum(self):
+        result = self.store()
+        candidate = bytearray(self.boot + self.data)
+        candidate += bytes(-len(candidate) % 1024)
+        struct.pack_into("<I", candidate, 12, 0x5f0a6c39)
+        struct.pack_into("<I", candidate, 16, len(candidate))
+        struct.pack_into("<I", candidate, 0x3c, len(self.data))
+        expected = sum(struct.unpack(f"<{len(candidate) // 4}I", candidate)) & 0xffffffff
+        self.assertEqual(result, {"gzip_len": len(self.data), "egon_len": len(candidate),
+                                  "egon_checksum": expected})
+        records = [self.nor.record(0), self.nor.record(1)]
+        self.assertEqual(flash_esp.newest_logo(records), (0, 1))
+        self.assertEqual(records[0][36:68], self.fingerprint)
+        self.nor.operations.clear()
+        self.assertEqual(self.store(), result)
+        self.assertFalse(self.nor.operations)
+        self.nor.data[4096] ^= 1
+        self.store()
+        self.assertEqual(flash_esp.newest_logo([self.nor.record(0), self.nor.record(1)]), (1, 2))
+
+    def test_rollover_and_torn_metadata(self):
+        before, _ = flash_esp.logo_record(0xffffffff, self.data, self.fingerprint, self.info)
+        self.nor.data[:len(before)] = before
+        self.nor.data[4096:4096 + len(self.data)] = self.data
+        newer = logo_asset(5)
+        self.store(newer)
+        after = self.nor.record(1)
+        self.assertEqual(flash_esp.newest_logo([before, after]), (1, 0))
+        self.assertEqual(self.nor.record(0), before)
+        # At each possible interruption while programming a fresh record body or magic,
+        # the firmware must keep selecting the previously committed bank.
+        for n in range(len(after)):
+            torn = after[:n] + b"\xff" * (len(after) - n)
+            self.assertEqual(flash_esp.newest_logo([before, torn]), (0, 0xffffffff))
+        for n in range(4):
+            torn = after[:n] + b"\xff" * (4 - n) + after[4:]
+            self.assertEqual(flash_esp.newest_logo([before, torn]), (0, 0xffffffff))
+        self.assertEqual(self.nor.operations[-6:], [("command", 6), ("command", 2)] +
+                         [("commit", n) for n in range(4)])
+
+    def test_fail_before_commit_on_corrupt_payload(self):
+        self.store()
+        old = self.nor.record(0)
+        read = self.nor.read
+
+        def wrong(esp, addr, size, no_progress):
+            data = read(esp, addr, size, no_progress)
+            if addr == flash_esp.LOGO_BASE + flash_esp.LOGO_SPAN // 2 + 4096:
+                return bytes(size)
+            return data
+
+        with self.assertRaisesRegex(ValueError, "readback"):
+            flash_esp.write_logo(self.nor, wrong, self.nor.write, logo_asset(4),
+                                 self.fingerprint, self.info)
+        self.assertEqual(flash_esp.newest_logo([old, self.nor.record(1)]), (0, 1))
+
+    def test_commit_timeout_and_protection(self):
+        esp = Mock()
+        with self.assertRaisesRegex(ValueError, "bank address"):
+            flash_esp.commit_logo_magic(esp, flash_esp.TABLE_ADDRESS)
+        esp.run_spiflash_command.assert_not_called()
+        esp.read_status.return_value = 0
+        with self.assertRaisesRegex(ValueError, "write enable"):
+            flash_esp.commit_logo_magic(esp, flash_esp.LOGO_BASE)
+        self.assertEqual(esp.run_spiflash_command.call_count, 1)
+        esp.read_status.side_effect = [2, 1, 1]
+        with patch.object(flash_esp.time, "monotonic", side_effect=[0, 3]), self.assertRaises(TimeoutError):
+            flash_esp.commit_logo_magic(esp, flash_esp.LOGO_BASE)
+
+    def test_preflight_uses_gzip_and_real_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logo = Path(tmp) / "boot-logo.c8.gz"
+            boot = Path(tmp) / "srgnboot.bin"
+            logo.write_bytes(self.data)
+            boot.write_bytes(self.boot)
+            self.assertEqual(flash_esp.validate_logo(logo, boot), self.data)
+            logo.write_bytes(self.data[:-1])
+            with self.assertRaises(ValueError):
+                flash_esp.validate_logo(logo, boot)
+
+
+    def test_logo_only_and_combined_single_rom_session(self):
+        slots = [(0x20000, 0x180000), (0x1a0000, 0x180000)]
+        parts = table(partition(1, 0, 0xf000, 8192),
+                      *(partition(0, 0x10 + i, *slot) for i, slot in enumerate(slots)),
+                      partition(1, 0x82, 0x3a0000, 0x60000))
+        ota = metadata(1, 2)
+        for update_app in (False, True):
+            with self.subTest(update_app=update_app), tempfile.TemporaryDirectory() as tmp:
+                esp = self.nor = LogoNor()
+                esp._port = Mock()
+                esp.connect = Mock()
+                esp.run_stub = Mock(return_value=esp)
+                esp.hard_reset = Mock()
+                esp.get_flash_encryption_enabled = Mock(return_value=False)
+                drom_app = logo_app(self.boot)
+                # A replacement BMC can introduce Logo support on a pre-Falcon board.
+                app = bytearray(firmware() if update_app else drom_app)
+                writes = []
+
+                def read(target, addr, size, no_progress):
+                    if addr >= flash_esp.LOGO_BASE:
+                        return esp.read(target, addr, size, no_progress)
+                    if addr == flash_esp.TABLE_ADDRESS:
+                        return parts
+                    if addr == 0xf000:
+                        return ota
+                    pos = addr - slots[1][0]
+                    self.assertGreaterEqual(pos, 0)
+                    return bytes(app[pos:pos + size])
+
+                def write(target, chunks, **options):
+                    for address, data in chunks:
+                        writes.append(address)
+                        if address == slots[1][0]:
+                            app[:] = data
+                        else:
+                            esp.write(target, [(address, data)], **options)
+
+                target = ModuleType("esptool.targets.esp32c3")
+                target.ESP32C3ROM = Mock(return_value=esp)
+                api = ModuleType("esptool")
+                api.attach_flash = Mock()
+                api.read_flash, api.write_flash = read, write
+                cmds, util = ModuleType("esptool.cmds"), ModuleType("esptool.util")
+                cmds.detect_flash_size = Mock(return_value="4MB")
+                util.flash_size_bytes = Mock(return_value=4 << 20)
+                modules = {"esptool": api, "esptool.cmds": cmds, "esptool.util": util,
+                           "esptool.targets": ModuleType("esptool.targets"),
+                           "esptool.targets.esp32c3": target}
+                folder = Path(tmp)
+                boot, logo, fw, result = (folder / n for n in ("srgnboot", "logo", "app", "result"))
+                boot.write_bytes(self.boot)
+                logo.write_bytes(self.data)
+                fw.write_bytes(drom_app)
+                args = SimpleNamespace(port="test", baud=115200, connect_mode="default-reset",
+                                       after="hard-reset", app=fw if update_app else None,
+                                       bootloader=None, srgnboot=boot, boot_logo=logo, logo_result=result)
+                with patch.dict(sys.modules, modules):
+                    flash_esp.flash(args)
+                target.ESP32C3ROM.assert_called_once()
+                esp.run_stub.assert_called_once()
+                esp.hard_reset.assert_called_once()
+                esp._port.close.assert_called_once()
+                expected = [slots[1][0]] if update_app else []
+                self.assertEqual(writes, expected + [flash_esp.LOGO_BASE, flash_esp.LOGO_BASE + 4096])
+                _, expected_result = flash_esp.logo_record(1, self.data, self.fingerprint, self.info)
+                self.assertEqual(json.loads(result.read_text()), expected_result)
 
 
 if __name__ == "__main__":

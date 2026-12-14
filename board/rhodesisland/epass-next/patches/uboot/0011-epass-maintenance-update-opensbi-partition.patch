@@ -1,0 +1,141 @@
+From: ePass developers <dev@localhost>
+Subject: [PATCH] sunxi: route ePass OTA target 3 to the OpenSBI partition
+
+The maintenance U-Boot FIT is received in RAM as target 4. Target 3
+updates the independent boot firmware consumed by Falcon.
+
+diff --git a/board/sunxi/bmc_ota.c b/board/sunxi/bmc_ota.c
+--- a/board/sunxi/bmc_ota.c
++++ b/board/sunxi/bmc_ota.c
+@@ -90,7 +90,7 @@
+ 
+ #ifndef CONFIG_XPL_BUILD
+ static struct mtd_info *nand;
+-static u8 *block, *verify, *touch_image;
++static u8 *block, *verify, *staged_image;
+ static u32 fill;
+ static u64 physical;
+ static u32 saved_flags;
+@@ -99,19 +99,19 @@
+ {
+ 	if (nand) { nand->flags = saved_flags; put_mtd_device(nand); nand = NULL; }
+ 	free(block); free(verify); block = verify = NULL;
+-	free(touch_image); touch_image = NULL;
++	free(staged_image); staged_image = NULL;
+ }
+ 
+ static int nand_begin(void)
+ {
+-	const char *name = target == 1 ? "boot" : target == 2 ? "rootfs" : "uboot";
++	const char *name = target == 1 ? "boot" : target == 2 ? "rootfs" : "opensbi";
+ 	u64 good = 0, pos;
+ 	int ret;
+ 	if (target == 5) return total <= 32 * 1024 * 1024 ? 0 : -EFBIG;
+ 	if (target == 6) {
+ 		if (total > CH32_SWIO_FLASH_SIZE || total % 4) return -EINVAL;
+-		touch_image = malloc(total);
+-		return touch_image ? 0 : -ENOMEM;
++		staged_image = malloc(total);
++		return staged_image ? 0 : -ENOMEM;
+ 	}
+ 	if (target < 1 || target > 3) return -EINVAL;
+ 	if (target == 2 && total % 131072) return -EINVAL;
+@@ -127,6 +127,10 @@
+ 		if (!ret) good += nand->erasesize;
+ 	}
+ 	if (total > good) return -ENOSPC;
++	if (target == 3) {
++		staged_image = malloc(total);
++		if (!staged_image) return -ENOMEM;
++	}
+ 	block = malloc(nand->erasesize); verify = malloc(nand->erasesize);
+ 	if (!block || !verify) return -ENOMEM;
+ 	memset(block, 0xff, nand->erasesize); fill = 0; physical = 0;
+@@ -170,6 +174,48 @@
+ 	if (!erase_only) { durable += fill; fill = 0; memset(block, 0xff, nand->erasesize); }
+ 	return 0;
+ }
++
++static int append_nand(const u8 *src, u32 length)
++{
++	while (length) {
++		u32 n = min_t(u32, length, nand->erasesize - fill);
++		memcpy(block + fill, src, n);
++		fill += n;
++		src += n;
++		length -= n;
++		if (fill == nand->erasesize) {
++			int ret = flush_block(false);
++			if (ret) return ret;
++		}
++	}
++	return 0;
++}
++
++static bool is_opensbi_fit(const void *fit, u32 size)
++{
++	int images, image, conf, len, expected_len;
++	const void *fw;
++	const fdt32_t *expected;
++	const char *selected;
++
++	if (size < sizeof(struct fdt_header) || fdt_check_full(fit, size) ||
++	    fdt_totalsize(fit) != size)
++		return false;
++	images = fdt_path_offset(fit, "/images");
++	image = fdt_path_offset(fit, "/images/opensbi");
++	conf = fdt_path_offset(fit, "/configurations/normal");
++	if (images < 0 || image < 0 || conf < 0 ||
++	    fdt_first_subnode(fit, images) != image ||
++	    fdt_next_subnode(fit, image) != -FDT_ERR_NOTFOUND)
++		return false;
++	selected = fdt_getprop(fit, conf, "firmware", &len);
++	if (!selected || len != sizeof("opensbi") || memcmp(selected, "opensbi", len))
++		return false;
++	expected = fdt_getprop(fit, fdt_subnode_offset(fit, image, "hash"), "value", &expected_len);
++	fw = fdt_getprop(fit, image, "data", &len);
++	return fw && len > 0 && expected && expected_len == sizeof(*expected) &&
++	       crc32(0, fw, len) == fdt32_ld(expected);
++}
+ #endif
+ 
+ static int accept_begin(void)
+@@ -193,15 +239,11 @@
+ #ifdef CONFIG_XPL_BUILD
+ 	memcpy(OTA_RAM + consumed, rx.data, rx.length);
+ #else
+-	if (target == 6) {
+-		memcpy(touch_image + consumed, rx.data, rx.length);
++	if (staged_image) {
++		memcpy(staged_image + consumed, rx.data, rx.length);
+ 	} else if (target != 5) {
+-		u32 off = 0;
+-		while (off < rx.length) {
+-			u32 n = min_t(u32, rx.length - off, nand->erasesize - fill);
+-			memcpy(block + fill, rx.data + off, n); fill += n; off += n;
+-			if (fill == nand->erasesize) { int ret = flush_block(false); if (ret) return ret; }
+-		}
++		int ret = append_nand(rx.data, rx.length);
++		if (ret) return ret;
+ 	}
+ #endif
+ 	sha256_update(&hash, rx.data, rx.length);
+@@ -222,11 +264,16 @@
+ #endif
+ #ifndef CONFIG_XPL_BUILD
+ 	if (target == 6) {
+-		ret = ch32_swio_flash(touch_image, total);
++		ret = ch32_swio_flash(staged_image, total);
+ 		if (!ret) durable = total;
+ 		return ret;
+ 	}
+-	if (nand && fill) ret = flush_block(false);
++	if (target == 3) {
++		/* Older uploaders use target 3 for the complete maintenance FIT. */
++		if (!is_opensbi_fit(staged_image, total)) return -EBADMSG;
++		ret = append_nand(staged_image, total);
++	}
++	if (!ret && nand && fill) ret = flush_block(false);
+ 	while (!ret && target == 2 && physical < nand->size) {
+ 		ret = flush_block(true);
+ 		if (ret == -ENOSPC && physical == nand->size) ret = 0;

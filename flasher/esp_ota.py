@@ -2,10 +2,15 @@
 """通过已建立的 Wi-Fi 会话更新 ESP32-C3 本体 app。"""
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
+import select
+import socket
+import struct
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit, urlunsplit
@@ -38,27 +43,63 @@ def validate_image(data):
         raise ValueError('ESP app 镜像超过当前 1.5 MiB OTA 槽大小')
 
 
-def request_json(endpoint, token, data=None, timeout=120):
-    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
-    if data is not None:
-        headers.update({'Content-Type': 'application/octet-stream',
-                        'Content-Length': str(len(data)),
-                        'X-SHA256': hashlib.sha256(data).hexdigest()})
-    request = Request(endpoint, data=data, headers=headers,
-                      method='GET' if data is None else 'POST')
-    # 设备会话令牌不能随重定向或系统代理转发到其它主机。
-    opener = build_opener(ProxyHandler({}), NoRedirect())
+def send_image(connection, data, timeout, progress):
+    # C3 的 TCP 窗口可能大于擦写期间的可用堆。限制在途数据，只将最终的 staged 视为成功。
+    sock = connection.sock
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+    if sys.platform.startswith('linux'):
+        import fcntl
+        import termios
+    for offset in range(0, len(data), 1024):
+        pause = 0.25 if offset == 0 else 0.025 if offset % 4096 == 0 else 0.004
+        if select.select([sock], [], [], pause)[0]:
+            return
+        chunk = data[offset:offset + 1024]
+        connection.send(chunk)
+        if sys.platform.startswith('linux'):
+            deadline = time.monotonic() + timeout
+            while struct.unpack('I', fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))[0]:
+                if select.select([sock], [], [], 0.004)[0]:
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+        else:
+            time.sleep(0.15)
+        sent = offset + len(chunk)
+        if progress and (sent % 65536 == 0 or sent == len(data)):
+            progress(f'已发送 {sent} / {len(data)} B，等待设备校验')
+
+
+def request_json(endpoint, token, data=None, timeout=120, progress=None):
+    parts = urlsplit(endpoint)
+    if parts.scheme != 'http' or not parts.hostname or parts.path != '/v1/bmc/firmware':
+        raise ValueError('无效的 ESP 固件地址')
+    # 直连当前设备，不经系统代理、不跟随重定向、不自动重发。
+    connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
     try:
-        with opener.open(request, timeout=timeout) as response:
+        connection.putrequest('GET' if data is None else 'POST', parts.path)
+        connection.putheader('Authorization', 'Bearer ' + token)
+        connection.putheader('Accept', 'application/json')
+        if data is not None:
+            connection.putheader('Content-Type', 'application/octet-stream')
+            connection.putheader('Content-Length', str(len(data)))
+            connection.putheader('X-SHA256', hashlib.sha256(data).hexdigest())
+        connection.endheaders()
+        if data is not None:
+            send_image(connection, data, timeout, progress)
+        with connection.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError('设备未返回 HTTP 200')
-            result = json.loads(response.read(16385))
-    except HTTPError as exc:
-        exc.close()
-        raise RuntimeError(f'设备返回 HTTP {exc.code}；未确认提交成功') from None
-    except (URLError, OSError, ValueError) as exc:
+                raise RuntimeError(f'设备返回 HTTP {response.status}，未确认提交成功')
+            body = response.read(16385)
+            if len(body) > 16384:
+                raise ValueError('设备回复过长')
+            result = json.loads(body)
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         action = '结果未知，请重新连接 BLE 后查询；不会自动重发' if data is not None else '查询失败'
         raise RuntimeError(action) from exc
+    finally:
+        connection.close()
     if not isinstance(result, dict):
         raise RuntimeError('设备返回的 JSON 不是对象；未确认成功')
     return result
@@ -102,7 +143,7 @@ def main(argv=None):
             data = args.firmware.read_bytes()
             validate_image(data)
             print(f'ESP app: {len(data)} 字节，SHA256={hashlib.sha256(data).hexdigest()}', flush=True)
-            result = request_json(endpoint, token, data, args.timeout)
+            result = request_json(endpoint, token, data, args.timeout, progress=print)
             if (result.get('status') != 'staged' or result.get('reboot') is not False
                     or result.get('partition') not in ('ota_0', 'ota_1')):
                 raise RuntimeError('响应未确认暂存完成，结果未知；请查询状态')

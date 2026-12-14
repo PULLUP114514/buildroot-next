@@ -1,0 +1,907 @@
+Subject: [PATCH] sunxi: show per-image USB DFU and BMC OTA progress on R0.5
+
+Use the BOE profile supplied with the control DT even on blank NAND.
+Keep progress tied to completed medium writes, and include image lengths
+in the Mostima mailbox for USB. Report failed flushes to the board.
+
+---
+diff --git a/board/sunxi/Makefile b/board/sunxi/Makefile
+--- a/board/sunxi/Makefile
++++ b/board/sunxi/Makefile
+@@ -18,5 +18,6 @@
+ obj-$(CONFIG_SPL_BMC_OTA) += bmc_ota.o
+ else
+ obj-$(CONFIG_BMC_OTA) += bmc_ota.o
++obj-$(CONFIG_SRGN_SPLASH) += epass_dfu.o
+ obj-$(CONFIG_CH32_SWIO) += ch32_swio.o
+ endif
+diff --git a/board/sunxi/bmc_ota.c b/board/sunxi/bmc_ota.c
+--- a/board/sunxi/bmc_ota.c
++++ b/board/sunxi/bmc_ota.c
+@@ -19,6 +19,7 @@
+ #include <mtd.h>
+ #include <linux/mtd/mtd.h>
+ #include <ch32_swio.h>
++#include <epass_dfu.h>
+ #endif
+ 
+ #define OTA_MAGIC 0x31555042
+@@ -117,8 +118,12 @@
+ 	const char *name = target == 1 ? "boot" : target == 2 ? "rootfs" : "opensbi";
+ 	u64 good = 0, pos;
+ 	int ret;
+-	if (target == 5) return total <= 32 * 1024 * 1024 ? 0 : -EFBIG;
++	if (target == 5) {
++		epass_dfu_begin("verify", EPASS_NO_ADDRESS, total);
++		return total <= 32 * 1024 * 1024 ? 0 : -EFBIG;
++	}
+ 	if (target == 6) {
++		epass_dfu_begin("touch", CH32_SWIO_FLASH_BASE, total);
+ 		if (total > CH32_SWIO_FLASH_SIZE || total % 4) return -EINVAL;
+ 		staged_image = malloc(total);
+ 		return staged_image ? 0 : -ENOMEM;
+@@ -127,6 +132,7 @@
+ 	if (target == 2 && total % 131072) return -EINVAL;
+ 	mtd_probe_devices();
+ 	nand = get_mtd_device_nm(name);
++	epass_dfu_begin(name, IS_ERR(nand) ? EPASS_NO_ADDRESS : nand->offset, total);
+ 	if (IS_ERR(nand)) { ret = PTR_ERR(nand); nand = NULL; return ret; }
+ 	saved_flags = nand->flags;
+ 	if (nand->type != MTD_NANDFLASH || !nand->erasesize ||
+@@ -180,8 +186,13 @@
+ 	}
+ 	nand->flags = saved_flags;
+ 	if (ret) return ret;
++	if (!erase_only) {
++		durable += fill;
++		epass_dfu_progress(durable, nand->offset + physical + fill - 1);
++		fill = 0;
++		memset(block, 0xff, nand->erasesize);
++	}
+ 	physical += nand->erasesize;
+-	if (!erase_only) { durable += fill; fill = 0; memset(block, 0xff, nand->erasesize); }
+ 	return 0;
+ }
+ 
+@@ -258,6 +269,9 @@
+ #endif
+ 	sha256_update(&hash, data, length);
+ 	consumed += length;
++#ifndef CONFIG_XPL_BUILD
++	epass_dfu_received(consumed);
++#endif
+ 	return 0;
+ }
+ 
+@@ -498,6 +512,7 @@
+ #else
+ 			if (ret) break;
+ 			printf("BMC OTA verified: target %u, %u bytes\n", target, total);
++			epass_dfu_finish(0);
+ 			nand_close();
+ 			/* END is still replayable while the host prepares the next image. */
+ #endif
+@@ -558,7 +573,11 @@
+ {
+ 	int ret;
+ 	if (argc > 2 || (argc == 2 && strcmp(argv[1], "probe"))) return CMD_RET_USAGE;
++	if (argc == 1)
++		epass_dfu_init(NULL);
+ 	ret = ota_receive(argc == 2);
++	if (ret)
++		epass_dfu_finish(ret);
+ 	if (ret) printf("BMC OTA stopped: %d; restart upload from offset zero\n", ret);
+ 	return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+ }
+diff --git a/board/sunxi/ch32_swio.c b/board/sunxi/ch32_swio.c
+--- a/board/sunxi/ch32_swio.c
++++ b/board/sunxi/ch32_swio.c
+@@ -21,6 +21,7 @@
+  * THE SOFTWARE.
+  */
+ #include <ch32_swio.h>
++#include <epass_dfu.h>
+ #include <cyclic.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+@@ -38,7 +39,7 @@
+ #define SWIO_CFG (15U << 20)
+ #define RST_CFG (15U << 24)
+ #define PIN_PULL ((3U << 26) | (3U << 12))
+-#define FLASH_BASE 0x08000000U
++#define FLASH_BASE CH32_SWIO_FLASH_BASE
+ #define FLASH_REG 0x40022000U
+ #define PAGE_SIZE 256U
+ #define TRY(expr) do { int err_ = (expr); if (err_) return err_; } while (0)
+@@ -386,8 +387,10 @@
+ 		}
+ 		memcpy(page, (const u8 *)data + offset, count);
+ 		ret = program_page(FLASH_BASE + offset, page);
+-		if (!ret && (!(offset % 4096) || offset + count == len))
++		if (!ret && (!(offset % 4096) || offset + count == len)) {
++			epass_dfu_progress(offset + count, FLASH_BASE + offset + count - 1);
+ 			printf("CH32 verified %zu/%zu bytes\n", offset + count, len);
++		}
+ 	}
+ 	session_end();
+ 	return ret;
+diff --git a/board/sunxi/epass_dfu.c b/board/sunxi/epass_dfu.c
+new file mode 100644
+--- /dev/null
++++ b/board/sunxi/epass_dfu.c
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <cpu_func.h>
++#include <dfu.h>
++#include <epass_dfu.h>
++#include <lmb.h>
++#include <srgn_splash.h>
++#include <stdio.h>
++#include <time.h>
++#include <version.h>
++#include <asm/global_data.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include "epass_font5x7.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++int sunxi_get_sid(unsigned int *sid);
++
++#define WIDTH 720
++#define HEIGHT 1280
++#define MARGIN 24
++#define RIGHT (WIDTH - MARGIN)
++#define SPAN (RIGHT - MARGIN)
++#define GOLD 0xff2d
++#define WHITE 0xef7d
++#define GREY 0xa555
++#define TRACK 0x2945
++#define RED 0xfb4d
++
++static u16 *fb;
++static u32 sizes[EPASS_DFU_ALTS];
++static bool usb;
++static struct {
++	u32 base, last, received, written, total;
++	ulong last_draw;
++	unsigned int milestone;
++	bool active, complete;
++	int error;
++} image;
++
++static void rect(int x, int y, int w, int h, u16 ink)
++{
++	for (int row = y; row < y + h; row++)
++		for (int col = x; col < x + w; col++)
++			fb[row * WIDTH + col] = ink;
++}
++
++static void label(int x, int y, int scale, u16 ink, const char *str)
++{
++	for (; *str && x + 5 * scale <= RIGHT; str++, x += 6 * scale) {
++		unsigned int ch = (unsigned char)*str - '!';
++
++		if (ch >= ARRAY_SIZE(epass_font5x7))
++			continue;
++		for (int col = 0; col < 5; col++)
++			for (int row = 0; row < 7; row++)
++				if (epass_font5x7[ch][col] & BIT(row))
++					rect(x + col * scale, y + row * scale,
++					     scale, scale, ink);
++	}
++}
++
++static void right(int y, int scale, u16 ink, const char *str)
++{
++	int len = strlen(str);
++
++	label(max(MARGIN, RIGHT - (6 * len - 1) * scale), y, scale, ink, str);
++}
++
++static void flush_rows(int y, int height)
++{
++	flush_dcache_range((ulong)(fb + y * WIDTH),
++			   (ulong)(fb + (y + height) * WIDTH));
++}
++
++static void draw_header(u32 sid[4], unsigned int mib)
++{
++	char buf[56];
++	u32 id = sid[0] & 0xffff;
++	const char *chip = id == 0x5c00 ? "F133-A" : id == 0x7400 ? "F133-B" :
++			   id == 0x5e00 ? "D1s" : "unknown";
++
++	label(MARGIN, 39, 5, GOLD, "ePASS");
++	label(156, 24, 2, GOLD, "next");
++	label(186, 59, 2, GOLD, "(r0.5)");
++	right(24, 3, WHITE, "RHODES");
++	right(49, 2, WHITE, "megatrends");
++	right(78, 2, WHITE, U_BOOT_VERSION);
++	right(100, 2, WHITE, "R.I.Eng.Dept 1097");
++	snprintf(buf, sizeof(buf), "chip: %s (0x%04X)", chip, id);
++	label(MARGIN, 78, 2, WHITE, buf);
++	snprintf(buf, sizeof(buf), "ddr: DDR2 %u MiB", mib);
++	label(MARGIN, 100, 2, WHITE, buf);
++	label(MARGIN, 122, 2, WHITE, "nand: SPI-NAND (SPI1)");
++	snprintf(buf, sizeof(buf), "SoC efuse: %08X%08X%08X%08X",
++		 sid[0], sid[1], sid[2], sid[3]);
++	label(MARGIN, 144, 2, WHITE, buf);
++}
++
++static void draw_chip(void)
++{
++	for (int i = 0; i < 8; i++) {
++		int p = 269 + 24 * i;
++
++		rect(p, 254, 14, 22, GREY);
++		rect(p, 500, 14, 22, GREY);
++		rect(226, p + 28, 22, 14, GREY);
++		rect(472, p + 28, 22, 14, GREY);
++	}
++	rect(248, 276, 224, 224, WHITE);
++	rect(256, 284, 208, 208, 0);
++	rect(273, 301, 12, 12, GREY);
++	rect(344, 320, 32, 76, GOLD);
++	for (int step = 0; step < 7; step++)
++		rect(304 + 8 * step, 376 + 8 * step, 112 - 16 * step, 8, GOLD);
++	rect(296, 448, 128, 12, GOLD);
++}
++
++static void draw_address(int y, u32 addr)
++{
++	char buf[16] = "--";
++
++	if (addr != EPASS_NO_ADDRESS)
++		snprintf(buf, sizeof(buf), "0x%08X", addr);
++	rect(384, y, RIGHT - 384, 35, 0);
++	right(y, 5, WHITE, buf);
++	flush_rows(y, 35);
++}
++
++static unsigned int percent(void)
++{
++	/* A full input stream can still fail in the tail erase or END check. */
++	if (image.complete)
++		return 100;
++	if (!image.total)
++		return 0;
++	return min_t(u64, 99, (u64)image.received * 100 / image.total);
++}
++
++static void draw_progress(void)
++{
++	char buf[48];
++	u16 ink = image.error ? RED : GOLD;
++	unsigned int pct = percent();
++	const char *state;
++
++	if (image.error == -EMSGSIZE)
++		state = "Size mismatch";
++	else if (image.error)
++		state = "Failed";
++	else if (image.complete)
++		state = "Complete";
++	else if (!image.active)
++		state = "Waiting";
++	else if (image.base == EPASS_NO_ADDRESS)
++		state = "Verifying";
++	else if (image.written && image.written == image.total)
++		state = "Finalizing";
++	else if (image.received && image.received == image.total && !image.written)
++		state = "Checking";
++	else
++		state = image.written ? "Writing" : "Receiving";
++
++	memset(fb + 1056 * WIDTH, 0, 56 * WIDTH * sizeof(*fb));
++	label(MARGIN, 1077, 5, ink, state);
++	if (image.total || image.complete)
++		snprintf(buf, sizeof(buf), "%u%%", pct);
++	else
++		strcpy(buf, "--%");
++	right(1056, 8, ink, buf);
++	flush_rows(1056, 56);
++
++	rect(MARGIN, 1148, SPAN, 20, TRACK);
++	rect(MARGIN, 1148, SPAN * pct / 100, 20, ink);
++	flush_rows(1148, 20);
++
++	memset(fb + 1194 * WIDTH, 0, 58 * WIDTH * sizeof(*fb));
++	if (image.total)
++		snprintf(buf, sizeof(buf), "Received %u / %u bytes", image.received, image.total);
++	else
++		snprintf(buf, sizeof(buf), "Received %u bytes", image.received);
++	label(MARGIN, 1194, 3, WHITE, buf);
++	if (image.base != EPASS_NO_ADDRESS) {
++		snprintf(buf, sizeof(buf), "Written  %u bytes", image.written);
++		label(MARGIN, 1231, 3, GREY, buf);
++	}
++	if (image.error) {
++		snprintf(buf, sizeof(buf), "ERR %d", image.error);
++		right(1231, 3, RED, buf);
++	}
++	flush_rows(1194, 58);
++	image.last_draw = get_timer(0);
++	if (image.active && pct / 25 > image.milestone) {
++		image.milestone = pct / 25;
++		printf("DFU UI: %u%% received=%u written=%u\n",
++		       pct, image.received, image.written);
++	}
++}
++
++void epass_dfu_begin(const char *name, u32 base, u32 size)
++{
++	if (!fb)
++		return;
++	image.base = base;
++	image.last = EPASS_NO_ADDRESS;
++	image.received = 0;
++	image.written = 0;
++	image.milestone = 0;
++	image.total = size;
++	image.active = !!name;
++	image.complete = false;
++	image.error = 0;
++	rect(220, 788, RIGHT - 220, 35, 0);
++	right(788, 5, GOLD, name ? name : "--");
++	flush_rows(788, 35);
++	draw_address(866, base);
++	draw_address(944, image.last);
++	draw_progress();
++}
++
++void epass_dfu_received(u32 bytes)
++{
++	if (!fb || !image.active || bytes <= image.received)
++		return;
++	image.received = bytes;
++	/* USB may deliver many packets per frame. Staged OTA images can spend
++	 * minutes receiving data before the first write is allowed. */
++	if (bytes == image.total || get_timer(image.last_draw) >= 50)
++		draw_progress();
++}
++
++void epass_dfu_progress(u32 bytes, u32 last)
++{
++	if (!fb || !image.active)
++		return;
++	/* Streaming NAND can flush a block inside the current receive call. */
++	image.received = max(image.received, bytes);
++	image.written = bytes;
++	image.last = last;
++	draw_address(944, last);
++	draw_progress();
++}
++
++void epass_dfu_finish(int error)
++{
++	/* OTA keeps polling for the next image after sending the END ACK. */
++	if (!fb || (image.complete && error == -ETIMEDOUT))
++		return;
++	if (!error && (!image.received || (image.total && image.total != image.received) ||
++		       (image.base != EPASS_NO_ADDRESS && image.written != image.received)))
++		error = -EMSGSIZE;
++	image.error = error;
++	image.active = false;
++	image.complete = !error;
++	draw_progress();
++}
++
++void epass_dfu_init(const u32 *usb_sizes)
++{
++	phys_addr_t addr;
++	u32 sid[4];
++	const size_t bytes = WIDTH * HEIGHT * sizeof(*fb);
++
++	usb = !!usb_sizes;
++	if (usb)
++		memcpy(sizes, usb_sizes, sizeof(sizes));
++	/* Keep the framebuffer out of the 2 MiB heap shared with DFU and MTD. */
++	if (!fb) {
++		if (lmb_alloc_mem(LMB_MEM_ALLOC_ANY, 4096, &addr, bytes, LMB_NOOVERWRITE))
++			return;
++		fb = (u16 *)(ulong)addr;
++	}
++	memset(fb, 0, bytes);
++	sunxi_get_sid(sid);
++	draw_header(sid, gd->ram_size >> 20);
++	draw_chip();
++	label(MARGIN, 652, 7, GOLD, "U-Boot DFU");
++	rect(RIGHT - 124, 646, 124, 60, GOLD);
++	label(RIGHT - 104, 659, 5, 0, usb ? "USB" : "OTA");
++	rect(MARGIN, 740, SPAN, 3, GREY);
++	label(MARGIN, 802, 3, GREY, "ALT");
++	label(MARGIN, 880, 3, GREY, "BASE");
++	label(MARGIN, 958, 3, GREY, "LAST BYTE");
++	epass_dfu_begin(NULL, EPASS_NO_ADDRESS, 0);
++	if (srgn_splash_scanout(gd->fdt_blob, (ulong)fb, WIDTH, HEIGHT)) {
++		lmb_free((ulong)fb, bytes, LMB_NOOVERWRITE);
++		fb = NULL;
++		printf("DFU: display unavailable, continuing without it\n");
++	}
++}
++
++void dfu_initiated_callback(struct dfu_entity *dfu)
++{
++	static const char *const names[EPASS_DFU_ALTS] = {"opensbi", "boot", "rootfs"};
++	u32 size = 0;
++
++	if (!usb || dfu->dev_type != DFU_DEV_MTD || dfu->r_left)
++		return;
++	for (int i = 0; i < EPASS_DFU_ALTS; i++)
++		if (!strcmp(dfu->name, names[i]) && sizes[i] <= dfu->data.mtd.size)
++			size = sizes[i];
++	epass_dfu_begin(dfu->name, dfu->data.mtd.start, size);
++}
++
++void dfu_received_callback(struct dfu_entity *dfu, u64 received)
++{
++	if (usb && dfu->dev_type == DFU_DEV_MTD)
++		epass_dfu_received(received);
++}
++
++void dfu_write_callback(struct dfu_entity *dfu)
++{
++	if (usb && dfu->dev_type == DFU_DEV_MTD && dfu->offset)
++		epass_dfu_progress(dfu->offset, dfu->data.mtd.start +
++				   dfu->bad_skip + dfu->offset - 1);
++}
++
++void dfu_flush_callback(struct dfu_entity *dfu)
++{
++	if (usb && dfu->dev_type == DFU_DEV_MTD)
++		epass_dfu_finish(0);
++}
++
++void dfu_error_callback(struct dfu_entity *dfu, const char *msg)
++{
++	if (usb && dfu->dev_type == DFU_DEV_MTD)
++		epass_dfu_finish(-EIO);
++}
+diff --git a/board/sunxi/epass_font5x7.h b/board/sunxi/epass_font5x7.h
+new file mode 100644
+--- /dev/null
++++ b/board/sunxi/epass_font5x7.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef EPASS_FONT5X7_H
++#define EPASS_FONT5X7_H
++
++#include <stdint.h>
++
++static const uint8_t epass_font5x7['~' - '!' + 1][5] = {
++    ['"'-'!']={0,7,0,7,0}, ['#'-'!']={20,127,20,127,20}, ['$'-'!']={36,42,127,42,18},
++    ['%'-'!']={35,19,8,100,98}, ['&'-'!']={54,73,85,34,80}, ['\''-'!']={0,5,3,0,0},
++    ['*'-'!']={20,8,62,8,20}, ['+'-'!']={8,8,62,8,8}, [','-'!']={0,80,48,0,0},
++    ['/'-'!']={32,16,8,4,2}, [';'-'!']={0,86,54,0,0}, ['<'-'!']={8,20,34,65,0},
++    ['='-'!']={20,20,20,20,20}, ['>'-'!']={0,65,34,20,8}, ['?'-'!']={2,1,81,9,6},
++    ['@'-'!']={62,65,93,85,30}, ['Q'-'!']={62,65,81,33,94}, ['Z'-'!']={97,81,73,69,67},
++    ['['-'!']={0,127,65,65,0}, ['\\'-'!']={2,4,8,16,32}, [']'-'!']={0,65,65,127,0},
++    ['^'-'!']={4,2,1,2,4}, ['_'-'!']={64,64,64,64,64}, [96-'!']={0,1,2,4,0},
++    ['j'-'!']={32,64,68,61,0}, ['q'-'!']={12,18,18,124,64}, ['z'-'!']={68,100,84,76,68},
++    ['{'-'!']={0,8,54,65,0}, ['|'-'!']={0,0,127,0,0}, ['}'-'!']={0,65,54,8,0},
++    ['~'-'!']={8,4,8,16,8},
++    ['!'-'!']={0,0,95,0,0}, ['('-'!']={0,28,34,65,0},
++    [')'-'!']={0,65,34,28,0}, ['-'-'!']={8,8,8,8,8},
++    ['.'-'!']={0,96,96,0,0}, [':'-'!']={0,54,54,0,0},
++    ['0'-'!']={62,81,73,69,62}, ['1'-'!']={0,66,127,64,0},
++    ['2'-'!']={98,81,73,73,70}, ['3'-'!']={34,65,73,73,54},
++    ['4'-'!']={24,20,18,127,16}, ['5'-'!']={39,69,69,69,57},
++    ['6'-'!']={62,73,73,73,50}, ['7'-'!']={1,113,9,5,3},
++    ['8'-'!']={54,73,73,73,54}, ['9'-'!']={38,73,73,73,62},
++    ['A'-'!']={126,9,9,9,126}, ['B'-'!']={127,73,73,73,54},
++    ['C'-'!']={62,65,65,65,34}, ['D'-'!']={127,65,65,34,28},
++    ['E'-'!']={127,73,73,65,65}, ['F'-'!']={127,9,9,1,1},
++    ['G'-'!']={62,65,73,73,122}, ['H'-'!']={127,8,8,8,127},
++    ['I'-'!']={0,65,127,65,0}, ['J'-'!']={32,64,65,63,1}, ['K'-'!']={127,8,20,34,65},
++    ['L'-'!']={127,64,64,64,64}, ['M'-'!']={127,2,12,2,127},
++    ['N'-'!']={127,4,8,16,127}, ['O'-'!']={62,65,65,65,62},
++    ['P'-'!']={127,9,9,9,6}, ['R'-'!']={127,9,25,41,70},
++    ['S'-'!']={38,73,73,73,50}, ['T'-'!']={1,1,127,1,1},
++    ['U'-'!']={63,64,64,64,63}, ['V'-'!']={31,32,64,32,31},
++    ['W'-'!']={63,64,56,64,63}, ['X'-'!']={99,20,8,20,99},
++    ['Y'-'!']={3,4,120,4,3},
++    ['a'-'!']={32,84,84,84,120}, ['b'-'!']={127,72,68,68,56},
++    ['c'-'!']={56,68,68,68,40}, ['d'-'!']={56,68,68,72,127},
++    ['e'-'!']={56,84,84,84,24}, ['f'-'!']={8,126,9,1,2},
++    ['g'-'!']={12,82,82,82,62}, ['h'-'!']={127,8,4,4,120},
++    ['i'-'!']={0,68,125,64,0}, ['k'-'!']={127,16,40,68,0},
++    ['l'-'!']={0,65,127,64,0}, ['m'-'!']={124,4,24,4,120},
++    ['n'-'!']={124,8,4,4,120}, ['o'-'!']={56,68,68,68,56},
++    ['p'-'!']={124,20,20,20,8}, ['r'-'!']={124,8,4,4,8},
++    ['s'-'!']={72,84,84,84,36}, ['t'-'!']={4,63,68,64,32},
++    ['u'-'!']={60,64,64,32,124}, ['v'-'!']={28,32,64,32,28},
++    ['w'-'!']={60,64,48,64,60}, ['x'-'!']={68,40,16,40,68}, ['y'-'!']={12,80,80,80,60},
++};
++
++#endif
+diff --git a/cmd/mstmchk.c b/cmd/mstmchk.c
+--- a/cmd/mstmchk.c
++++ b/cmd/mstmchk.c
+@@ -2,17 +2,16 @@
+ /*
+  * Read the Mostima flashing mailbox out of DRAM.
+  *
+- * The host flasher initialises DRAM over FEL, drops a header plus an env
+- * fragment at a fixed address, then loads and runs U-Boot from DRAM. This
++ * The host flasher initialises DRAM over FEL, drops a header with the image
++ * sizes at a fixed address, then loads and runs U-Boot from DRAM. This
+  * command is how bootcmd finds out it was started to flash the board rather
+  * than to boot it.
+  *
+  *   0x00  8  magic "Mostima_"
+  *   0x08  1  boot type: 1 = NAND flow, 2 = SD flow      -> ${mstm_ret}
+  *   0x09  1  flags                                      -> ${mstm_flags}
+- *   0x0a  2  padding
+- *   0x0c  4  u32 LE length of the env payload, incl NUL -> read by the env
+- *   0x10  n  env text for "env import -t"
++ *   0x0a  2  "UI" if image sizes are available
++ *   0x0c 12  u32 LE byte counts for opensbi, boot, rootfs (0 if omitted)
+  *
+  * The result comes back in environment variables, not in the command's exit
+  * status: hush only records success/failure, so a status byte cannot survive
+@@ -21,6 +20,7 @@
+ 
+ #include <command.h>
+ #include <env.h>
++#include <epass_dfu.h>
+ #include <mapmem.h>
+ #include <vsprintf.h>
+ #include <linux/types.h>
+@@ -30,7 +30,8 @@
+ static int do_mstmchk(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		      char *const argv[])
+ {
+-	void *buf;
++	u8 *buf;
++	u32 sizes[EPASS_DFU_ALTS] = {};
+ 	u64 magic;
+ 	u8 next, flags;
+ 	char val[8];
+@@ -41,7 +42,7 @@
+ 	env_set("mstm_ret", "0");
+ 	env_set("mstm_flags", "0");
+ 
+-	buf = map_sysmem(CONFIG_MSTMCHK_ADDR, 10);
++	buf = map_sysmem(CONFIG_MSTMCHK_ADDR, 12 + sizeof(sizes));
+ 	if (!buf)
+ 		return CMD_RET_SUCCESS;
+ 
+@@ -51,9 +52,13 @@
+ 		return CMD_RET_SUCCESS;
+ 	}
+ 
+-	next = *((u8 *)buf + 8);
+-	flags = *((u8 *)buf + 9);
++	next = buf[8];
++	flags = buf[9];
++	if (buf[10] == 'U' && buf[11] == 'I')
++		memcpy(sizes, buf + 12, sizeof(sizes));
+ 	unmap_sysmem(buf);
++	if (next == 1)
++		epass_dfu_init(sizes);
+ 
+ 	snprintf(val, sizeof(val), "%u", next);
+ 	env_set("mstm_ret", val);
+diff --git a/drivers/dfu/dfu.c b/drivers/dfu/dfu.c
+--- a/drivers/dfu/dfu.c
++++ b/drivers/dfu/dfu.c
+@@ -56,6 +56,14 @@
+  * provide callback for dfu user
+  */
+ __weak void dfu_initiated_callback(struct dfu_entity *dfu)
++{
++}
++
++__weak void dfu_received_callback(struct dfu_entity *dfu, u64 received)
++{
++}
++
++__weak void dfu_write_callback(struct dfu_entity *dfu)
+ {
+ }
+ 
+@@ -281,6 +289,8 @@
+ 
+ 	/* update offset */
+ 	dfu->offset += w_size;
++	if (!ret)
++		dfu_write_callback(dfu);
+ 
+ 	puts("#");
+ 
+@@ -335,8 +345,10 @@
+ 	int ret = 0;
+ 
+ 	ret = dfu_write_buffer_drain(dfu);
+-	if (ret)
++	if (ret) {
++		dfu_error_callback(dfu, "DFU write error");
+ 		return ret;
++	}
+ 
+ 	if (dfu->flush_medium)
+ 		ret = dfu->flush_medium(dfu);
+@@ -345,7 +357,10 @@
+ 		printf("\nDFU complete %s: 0x%08x\n", dfu_hash_algo->name,
+ 		       dfu->crc);
+ 
+-	dfu_flush_callback(dfu);
++	if (ret)
++		dfu_error_callback(dfu, "DFU flush error");
++	else
++		dfu_flush_callback(dfu);
+ 
+ 	dfu_transaction_cleanup(dfu);
+ 
+@@ -409,6 +424,8 @@
+ 
+ 	memcpy(dfu->i_buf, buf, size);
+ 	dfu->i_buf += size;
++	if (size)
++		dfu_received_callback(dfu, dfu->offset + (dfu->i_buf - dfu->i_buf_start));
+ 
+ 	/* if end or if buffer full flush */
+ 	if (size == 0 || (dfu->i_buf + size) > dfu->i_buf_end) {
+diff --git a/drivers/dfu/dfu_mtd.c b/drivers/dfu/dfu_mtd.c
+--- a/drivers/dfu/dfu_mtd.c
++++ b/drivers/dfu/dfu_mtd.c
+@@ -56,13 +56,15 @@
+ 		return op == DFU_OP_READ ? 0 : -EIO;
+ 	}
+ 	/* limit request with the available size */
++	if (op == DFU_OP_WRITE && off + *len > lim)
++		return -EIO;
+ 	if (off + *len >= lim)
+ 		*len = lim - off;
+ 
+ 	if (!mtd_is_aligned_with_block_size(mtd, off)) {
+ 		printf("Offset not aligned with a block (0x%x)\n",
+ 		       mtd->erasesize);
+-		return 0;
++		return -EINVAL;
+ 	}
+ 
+ 	/* first erase */
+@@ -79,7 +81,7 @@
+ 		ret = mtd_unlock(mtd, lock_ofs, lock_len);
+ 		if (ret && ret != -EOPNOTSUPP) {
+ 			printf("MTD device unlock failed\n");
+-			return 0;
++			return ret;
+ 		}
+ 
+ 		while (remaining) {
+@@ -255,9 +257,8 @@
+ 			ret = mtd_erase(mtd, &erase_op);
+ 
+ 			if (ret) {
+-				/* Abort if its not a bad block error */
+-				if (ret != -EIO)
+-					break;
++				if (ret != -EIO || mtd_block_isbad(mtd, erase_op.addr) != 1)
++					return ret;
+ 				printf("Skipping bad block at 0x%08llx\n",
+ 				       erase_op.addr);
+ 			}
+diff --git a/drivers/usb/gadget/f_dfu.c b/drivers/usb/gadget/f_dfu.c
+--- a/drivers/usb/gadget/f_dfu.c
++++ b/drivers/usb/gadget/f_dfu.c
+@@ -441,10 +441,17 @@
+ 			value = handle_dnload(gadget, len);
+ 		}
+ 		break;
+-	case USB_REQ_DFU_ABORT:
++	case USB_REQ_DFU_ABORT: {
++		struct dfu_entity *dfu = dfu_get_entity(f_dfu->altsetting);
++
++		if (dfu && dfu->inited) {
++			dfu_transaction_cleanup(dfu);
++			dfu_error_callback(dfu, "DFU aborted");
++		}
+ 		f_dfu->dfu_state = DFU_STATE_dfuIDLE;
+ 		value = RET_ZLP;
+ 		break;
++	}
+ 	case USB_REQ_DFU_GETSTATUS:
+ 		value = handle_getstatus(req);
+ 		break;
+diff --git a/drivers/video/sunxi/srgn_splash.c b/drivers/video/sunxi/srgn_splash.c
+--- a/drivers/video/sunxi/srgn_splash.c
++++ b/drivers/video/sunxi/srgn_splash.c
+@@ -410,7 +410,7 @@
+ 
+ /* ---- FDT parsing -------------------------------------------------- */
+ 
+-static int splash_parse_fdt(void *fdt, struct splash_panel *p)
++static int splash_parse_fdt(const void *fdt, struct splash_panel *p)
+ {
+ 	const fdt32_t *prop, *levels;
+ 	const u8 *seq;
+@@ -1139,45 +1139,24 @@
+ 	return fdt_setprop_empty(fdt, chosen, "srgn,keep-boot-display");
+ }
+ 
+-/* ---- command ------------------------------------------------------------ */
+-
+-static int do_srgn_splash(struct cmd_tbl *cmdtp, int flag, int argc,
+-			  char *const argv[])
+-{
+-	struct splash_panel panel = { };
+-	void *fdt;
+-	ulong fb;
+-
+-	if (argc != 3)
+-		return CMD_RET_USAGE;
+-
+-	fdt = (void *)hextoul(argv[1], NULL);
+-	fb = hextoul(argv[2], NULL);
+-
+-	if (fdt_check_header(fdt)) {
+-		printf("srgn_splash: no fdt at %p\n", fdt);
++static int splash_start(struct splash_panel *panel, ulong fb, void *handover_fdt)
++{
++	/* make sure the mixer sees the logo, not stale cache lines */
++	flush_dcache_range(fb, fb + panel->hact * panel->vact * 2);
++
++	splash_quiesce_devices();
++
++	if (splash_clocks_on(panel))
+ 		return CMD_RET_FAILURE;
+-	}
+-
+-	if (splash_parse_fdt(fdt, &panel))
+-		return CMD_RET_FAILURE;
+-
+-	/* make sure the mixer sees the logo, not stale cache lines */
+-	flush_dcache_range(fb, fb + panel.hact * panel.vact * 2);
+-
+-	splash_quiesce_devices();
+-
+-	if (splash_clocks_on(&panel))
+-		return CMD_RET_FAILURE;
+ 
+ 	splash_hw_owned = true;
+-	splash_pinmux(&panel);
+-	splash_mixer_setup(&panel, fb);
+-	splash_tcon_setup(&panel);
+-	splash_dsi_setup(&panel);
+-	splash_dphy_on(&panel);
+-
+-	if (splash_panel_init(&panel)) {
++	splash_pinmux(panel);
++	splash_mixer_setup(panel, fb);
++	splash_tcon_setup(panel);
++	splash_dsi_setup(panel);
++	splash_dphy_on(panel);
++
++	if (splash_panel_init(panel)) {
+ 		splash_quiesce_devices();
+ 		return CMD_RET_FAILURE;
+ 	}
+@@ -1186,7 +1165,7 @@
+ 	udelay(1000);
+ 	dsi_start(DSI_START_HSD);
+ 
+-	if (splash_fdt_setup(fdt, &panel, fb)) {
++	if (handover_fdt && splash_fdt_setup(handover_fdt, panel, fb)) {
+ 		printf("srgn_splash: fdt handover failed\n");
+ 		splash_quiesce_devices();
+ 		return CMD_RET_FAILURE;
+@@ -1194,16 +1173,44 @@
+ 
+ 	/* Give the pipeline a frame before unblanking the backlight. */
+ 	mdelay(25);
+-	splash_backlight_on(&panel);
+-
+-	env_set("splash_active", "1");
++	splash_backlight_on(panel);
++
++	if (handover_fdt)
++		env_set("splash_active", "1");
+ 	splash_fb = (u16 *)fb;
+-	splash_width = panel.hact;
+-	splash_height = panel.vact;
++	splash_width = panel->hact;
++	splash_height = panel->vact;
+ 	printf("srgn_splash: %ux%u up, fb at 0x%lx\n",
+-	       panel.hact, panel.vact, fb);
++	       panel->hact, panel->vact, fb);
+ 
+ 	return CMD_RET_SUCCESS;
++}
++
++int srgn_splash_scanout(const void *fdt, ulong fb, u32 width, u32 height)
++{
++	struct splash_panel panel = {};
++
++	if (splash_parse_fdt(fdt, &panel) || panel.hact != width ||
++	    panel.vact != height || panel.lanes != 3 || panel.pwm_ch != 5)
++		return CMD_RET_FAILURE;
++
++	return splash_start(&panel, fb, NULL);
++}
++
++static int do_srgn_splash(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	struct splash_panel panel = {};
++	void *fdt;
++
++	if (argc != 3)
++		return CMD_RET_USAGE;
++
++	fdt = (void *)hextoul(argv[1], NULL);
++	if (fdt_check_header(fdt) || splash_parse_fdt(fdt, &panel))
++		return CMD_RET_FAILURE;
++
++	return splash_start(&panel, hextoul(argv[2], NULL), fdt);
+ }
+ 
+ U_BOOT_CMD(srgn_splash, 3, 0, do_srgn_splash,
+diff --git a/include/ch32_swio.h b/include/ch32_swio.h
+--- a/include/ch32_swio.h
++++ b/include/ch32_swio.h
+@@ -4,6 +4,7 @@
+ 
+ #include <linux/types.h>
+ 
++#define CH32_SWIO_FLASH_BASE 0x08000000U
+ #define CH32_SWIO_FLASH_SIZE 63488U
+ 
+ /* Each operation resets the target on entry and exit. No option-byte writes. */
+diff --git a/include/dfu.h b/include/dfu.h
+--- a/include/dfu.h
++++ b/include/dfu.h
+@@ -385,6 +385,12 @@
+  */
+ void dfu_initiated_callback(struct dfu_entity *dfu);
+ 
++/* Includes the buffered tail that has not reached the medium yet. */
++void dfu_received_callback(struct dfu_entity *dfu, u64 received);
++
++/* Called after a successful medium write, with the advanced byte offset. */
++void dfu_write_callback(struct dfu_entity *dfu);
++
+ /**
+  * dfu_flush_callback() - weak callback called at the end of the DFU write
+  *
+diff --git a/include/epass_dfu.h b/include/epass_dfu.h
+new file mode 100644
+--- /dev/null
++++ b/include/epass_dfu.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __EPASS_DFU_H
++#define __EPASS_DFU_H
++
++#include <linux/types.h>
++
++#define EPASS_NO_ADDRESS (~0U)
++#define EPASS_DFU_ALTS 3
++
++#ifdef CONFIG_SRGN_SPLASH
++void epass_dfu_init(const u32 *usb_sizes);
++void epass_dfu_begin(const char *name, u32 base, u32 size);
++void epass_dfu_received(u32 bytes);
++void epass_dfu_progress(u32 bytes, u32 last);
++void epass_dfu_finish(int error);
++#else
++static inline void epass_dfu_init(const u32 *usb_sizes) {}
++static inline void epass_dfu_begin(const char *name, u32 base, u32 size) {}
++static inline void epass_dfu_received(u32 bytes) {}
++static inline void epass_dfu_progress(u32 bytes, u32 last) {}
++static inline void epass_dfu_finish(int error) {}
++#endif
++
++#endif
+diff --git a/include/srgn_splash.h b/include/srgn_splash.h
+--- a/include/srgn_splash.h
++++ b/include/srgn_splash.h
+@@ -3,6 +3,7 @@
+ #define __SRGN_SPLASH_H
+ 
+ #ifdef CONFIG_SRGN_SPLASH
++int srgn_splash_scanout(const void *fdt, ulong fb, u32 width, u32 height);
+ void srgn_splash_status(const char *message);
+ #else
+ static inline void srgn_splash_status(const char *message) {}

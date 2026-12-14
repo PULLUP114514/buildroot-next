@@ -15,7 +15,7 @@ class OtaEntryTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.images = Path(self.directory.name)
-        for name, data in (("u-boot.itb", b"FIT"), ("boot.itb", b"boot"),
+        for name, data in (("opensbi.itb", b"opensbi"), ("u-boot.itb", b"FIT"), ("boot.itb", b"boot"),
                            ("rootfs.ubi", bytes(128 << 10)), ("ch32-touch.bin", b"WCH!")):
             (self.images / name).write_bytes(data)
         (self.images / "esp").mkdir()
@@ -39,15 +39,14 @@ class OtaEntryTest(unittest.TestCase):
         self.assertIsNone(args.address)
         self.assertEqual(len(args.extra_images), 1)
 
-    def test_touch_only(self):
-        (self.images / "rootfs.ubi").unlink()
-        (self.images / "boot.itb").unlink()
-        args = ota.prepare(self.args("--address", "AA", "--no-system", "--wch"))
-        self.assertEqual(args.extra_images, [f"touch={self.images / 'ch32-touch.bin'}"])
+    def test_touch_is_not_a_target(self):
+        for flag in ("--wch","--wch-image"):
+            with self.assertRaises(SystemExit):
+                self.args("--address", "AA", flag)
 
-    def test_explicit_uboot_fixed_order_dedup(self):
-        args = ota.prepare(self.args("--address", "AA", "--only", "boot", "uboot", "uboot"))
-        self.assertEqual([item.split("=")[0] for item in args.extra_images], ["uboot", "boot"])
+    def test_explicit_opensbi_fixed_order_dedup(self):
+        args = ota.prepare(self.args("--address", "AA", "--only", "boot", "opensbi", "opensbi"))
+        self.assertEqual([item.split("=")[0] for item in args.extra_images], ["opensbi", "boot"])
 
     def test_reject_usb_spl_and_overlay_targets(self):
         for options in [("--transport", "usb"), ("--only", "spl"),
@@ -58,8 +57,6 @@ class OtaEntryTest(unittest.TestCase):
     def test_invalid_options(self):
         for options in [(), ("--transport", "wifi"), ("--wifi-ap", "--address", "AA"),
                         ("--address", "AA", "--no-system"),
-                        ("--address", "AA", "--no-system", "--wch", "--only", "boot"),
-                        ("--address", "AA", "--wch-image", "missing"),
                         ("--address", "AA", "--esp-image", "missing"),
                         ("--address", "AA", "--att-payload", "300")]:
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -77,8 +74,8 @@ class OtaEntryTest(unittest.TestCase):
                 self.assertFalse(args.boot)
 
     def test_esp_mixed_targets_stage_esp_first(self):
-        args = ota.prepare(self.args("--address", "AA", "--esp", "--wch"))
-        self.assertEqual([item.split("=")[0] for item in args.extra_images], ["bmc", "boot", "rootfs", "touch"])
+        args = ota.prepare(self.args("--address", "AA", "--esp"))
+        self.assertEqual([item.split("=")[0] for item in args.extra_images], ["bmc", "boot", "rootfs"])
         self.assertEqual(args.esp_image, self.images / "esp/epass_bmc.bin")
 
     def test_explicit_esp_path_and_no_esp(self):
@@ -102,10 +99,10 @@ class OtaEntryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "128 KiB"):
             ota.prepare(self.args("--address", "AA"))
 
-    def test_missing_fit_rejected_for_touch_only(self):
+    def test_missing_fit_rejected_for_boot(self):
         (self.images / "u-boot.itb").unlink()
         with self.assertRaisesRegex(ValueError, "FIT"):
-            ota.prepare(self.args("--address", "AA", "--no-system", "--wch"))
+            ota.prepare(self.args("--address", "AA", "--only", "boot"))
 
     def test_dryrun_never_prompts_or_connects(self):
         with patch("sys.argv", ["ota.py", "--images", str(self.images), "--transport", "wifi",

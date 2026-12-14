@@ -1,33 +1,20 @@
 #!/usr/bin/env python3
 """Flash an Arknights ePass Next over USB FEL/DFU.
 
-Counterpart of ../f1c_epass/buildroot/flash.py, which does the same job for
-the previous generation. The mailbox format and the boot type numbers are
-deliberately identical so that one host-side flasher can drive both.
+srgnboot 通过 FEL 初始化 DDR 后返回 ROM。主机再将同一份无线维护 FIT
+送进 DDR，传入 Mostima 刷机参数并执行 srgnboot 的维护入口。U-Boot
+只在 RAM 中运行并通过 DFU 更新指定的 NAND 分区。
 
-The flow:
+USB 系统需要 xfel/dfu-util；ESP 与 CH32 通过 uopbridge 烧录。
 
-  1. FEL: load the SPL with its eGON magic altered so it initialises DRAM and
-     returns to the BROM instead of chaining onward. This is the "ddrbin" step
-     -- xfel has no built-in DDR init for the D1s.
-  2. Drop the Mostima mailbox in DRAM: who this board is, and what to wipe.
-  3. Load OpenSBI, U-Boot, the U-Boot dtb and a fw_dynamic_info describing
-     where to go, then jump via a short shim, assembled below.
-  4. That U-Boot reads the mailbox, writes the identity to the bootenv
-     partition, honours the wipe flags and serves DFU. Four images go down in
-     one session; DFU_DETACH at the end makes it leave DFU and reset, so the
-     board comes up through the normal SPL chain rather than carrying on from
-     the state a FEL load leaves the SoC in.
-
-USB 系统需要 xfel/dfu-util；WCH 与 ESP 通过 uopbridge 可选烧录，默认不更新。
-ESP 仅更新已有有效 OTA 安装，不负责首次分区初始化。
-
-Usage: ./flash.py [--wch | --no-wch] [--esp | --no-esp]
+Usage: ./flash.py [--esp | --no-esp]
 """
 
 import argparse
 import errno
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -44,18 +31,28 @@ IMAGES = HERE.parent if (HERE.parent / "u-boot.itb").is_file() else HERE.parent 
 USB_DEVICES = Path("/sys/bus/usb/devices")
 FEL_USB_ID = ("1f3a", "efe8")
 APP_USB_ID = ("1d6b", "0203")
+EPASS_RUNTIME_USB_MODES = {
+    ("1d6b", "0200"): "MTP",
+    APP_USB_ID: "APP",
+    ("1d6b", "0204"): "FIDO",
+    ("1d6b", "0205"): "Electric Pass",
+    ("1d6b", "0206"): "Quick Start",
+}
 BRIDGE_USB_ID = ("1a86", "8010")
 BRIDGE_SERIAL = "D1S-C3-0001"
 WCH_OPENOCD_CONFIG = HERE / "wch-uopbridge.cfg"
+CH32_FLASH_SIZE = 62 * 1024
+# The BMC waits three seconds before deciding its boot mode.
+BRIDGE_FINISH_INTERVAL = 4.0
 
-
-def default_openocd(images):
-    return str(images.resolve().parent / "host/opt/wch-riscv-toolchain/openocd/bin/openocd")
-
-# 信箱 header 的 flags 字节 (offset 0x09), U-Boot 侧由 mstmchk 导出成
-# ${mstm_flags}, 由 mstm_prep 处理。不带任何位就是保数据升级。
+# Mostima 偏移 0x09 的标志由 mstmchk 保存到 mstm_flags，清除信箱后 MUSB 仍需读取。
 FLAG_WIPE_USERDATA = 0x01
 FLAG_NAND_SCRUB = 0x02  # 全片不跳坏块强制擦除后重扫坏块; 隐含 WIPE_USERDATA
+FLAG_DFU_FULL_SPEED = 0x04
+FLAG_COLD_BOOT = 0x08
+FLAG_RAM_BRIDGE = 0x10
+BRIDGE_TAG = b"EPBRG001"
+BRIDGE_LIMIT = 32 * 1024
 
 BOOT_TYPE_NAND = 0x01
 BOOT_TYPE_SD = 0x02  # 本板没有卡座, 号段保留给和 F1C 共用的 flasher
@@ -63,24 +60,17 @@ BOOT_TYPE_SD = 0x02  # 本板没有卡座, 号段保留给和 F1C 共用的 flas
 # DRAM map for the FEL run. Reasoned about in the board's uboot defconfig,
 # next to CONFIG_MSTMCHK_ADDR; keep the two in step.
 SPL_ADDR = 0x00020000  # SRAM A1, where the BROM loads boot0 from too
-SBI_ADDR = 0x40000000
-MSTM_ADDR = 0x40100000  # == CONFIG_MSTMCHK_ADDR
-SHIM_ADDR = 0x42000000
-UBOOT_ADDR = 0x42E00000  # == CONFIG_TEXT_BASE
-INFO_ADDR = 0x43100000
-# The device tree handed to OpenSBI is not a copy -- it is the one appended to
-# the U-Boot image, whose address main() works out. It has to be that exact
-# tree, because OpenSBI stamps its own memory reservations into whatever it is
-# given, and U-Boot later copies them from *its* fdt into the kernel's.
-# Pointing OpenSBI at a separate copy silently loses them: the kernel then
-# believes OpenSBI's 384K is free memory, and faults the moment it allocates
-# there, since PMP denies S-mode any access to it.
+MSTM_ADDR = 0x40100000
+BRIDGE_ADDR = MSTM_ADDR + 0x10000
+FIT_INFO_ADDR = 0x40102100  # length + SHA-256, beyond maximum mailbox
+FIT_ADDR = 0x41000000
+FEL_MAINTENANCE_ENTRY = 0x20064
 
-DFU_VIDPID = "1f3a:1010"
+DFU_USB_ID = ("1f3a", "1010")
+DFU_VIDPID = ":".join(DFU_USB_ID)
 # Keep a stable write order; detach targets the last selected stage.
 DFU_STAGES = [
-    ("spl", "sunxi-spl.bin"),
-    ("uboot", "u-boot.itb"),
+    ("opensbi", "opensbi.itb"),
     ("boot", "boot.itb"),
     ("rootfs", "rootfs.ubi"),
 ]
@@ -93,61 +83,32 @@ def run(*cmd, **kw):
     return r
 
 
-def make_mailbox(rev, screen, boot_type, flags, out):
-    env = f"device_rev={rev}\nscreen={screen}\n".encode() + b"\0"
-    out.write_bytes(
-        b"Mostima_"
-        + bytes([boot_type, flags, 0, 0])
-        + struct.pack("<I", len(env))
-        + env
-    )
+def make_mailbox(boot_type, flags, out, images, stages, bridge=None):
+    # DFU_DNLOAD 只传当前块长度。即使只刷一个分区也保留固定的 alt 槽位。
+    sizes = {alt: (images / name).stat().st_size for alt, name in stages}
+    data = struct.pack("<8sBB2s3I", b"Mostima_", boot_type, flags, b"UI",
+                       *(sizes.get(alt, 0) for alt, _ in DFU_STAGES))
+    if flags & FLAG_RAM_BRIDGE:
+        if flags & FLAG_COLD_BOOT or not valid_ram_bridge(bridge):
+            raise ValueError("无效的 DFU 退出路径或 S 模式桥镜像")
+        data += struct.pack("<I32s", len(bridge), hashlib.sha256(bridge).digest())
+    out.write_bytes(data)
 
 
-def li(rd, value):
-    """RV64 li for a positive 32-bit constant: lui, then addi for the rest."""
-    assert 0 < value < 0x80000000, f"{value:#x} would sign-extend on RV64"
-    # addi's immediate is signed, so borrow from the upper part when the low
-    # 12 bits would come out negative.
-    hi = (value + 0x800) & 0xFFFFF000
-    lo = value - hi
-    assert -0x800 <= lo < 0x800
-    words = [hi | (rd << 7) | 0x37]  # lui rd, hi>>12
-    if lo:
-        words.append(((lo & 0xFFF) << 20) | (rd << 15) | (rd << 7) | 0x13)
-    return words
+def valid_ram_bridge(data):
+    return bool(data and 24 <= len(data) <= BRIDGE_LIMIT and data[12:20] == BRIDGE_TAG)
 
 
-def make_shim(out, dtb_addr):
-    """Assemble the jump into OpenSBI.
-
-    fw_dynamic's register contract is a0 = hart, a1 = device tree, a2 =
-    struct fw_dynamic_info *. A handful of instructions, emitted here rather
-    than built from .S so that flashing needs no cross toolchain.
-    """
-    words = [
-        0x0000100F,  # fence.i   -- FEL just wrote these bytes
-        0x00000513,  # li a0, 0  -- boot hart
-    ]
-    words += li(11, dtb_addr)  # a1
-    words += li(12, INFO_ADDR)  # a2
-    words += li(5, SBI_ADDR)  # t0
-    words.append(0x00028067)  # jr t0
-    out.write_bytes(b"".join(struct.pack("<I", w) for w in words))
-
-
-def make_fw_info(out):
-    # magic, version, next_addr, next_mode, options, boot_hart.
-    # next_mode 1 is S-mode, which is where U-Boot expects to be entered.
-    out.write_bytes(struct.pack("<6Q", 0x4942534F, 2, UBOOT_ADDR, 1, 0, 0))
+def dfu_exit_plan(args):
+    if not (args.esp or args.boot_logo):
+        return "DFU 完成后由 U-Boot 通知 BMC 正常启动"
+    if args.ram_bridge:
+        return "DFU 完成后直接进入 RAM 中的 uopbridge"
+    return "外设桥没有 S 模式入口，DFU 后通过 FEL 加载 uopbridge"
 
 
 def make_spl_fel(src, out):
-    """Neuter the eGON magic so the SPL returns to FEL after DRAM init.
-
-    With the magic intact the SPL decides it was loaded from MMC and chains
-    onward instead of handing control back, and there is then no way to place
-    anything in the DRAM it just brought up.
-    """
+    """Select the DDR-only FEL entry on the copy sent to SRAM."""
     d = bytearray(src.read_bytes())
     if d[4:12] != b"eGON.BT0":
         sys.exit(f"{src} does not look like an SPL (magic {d[4:12]!r})")
@@ -164,21 +125,28 @@ def wait_for_fel(timeout=20):
     sys.exit("no FEL device -- hold the FEL button and power-cycle the board")
 
 
-def dfu_present():
-    r = subprocess.run(["dfu-util", "-l"], capture_output=True, text=True)
-    return f"Found DFU: [{DFU_VIDPID}]" in r.stdout
+def d1_fel_present():
+    result = subprocess.run(["xfel", "version"], capture_output=True, text=True, timeout=5)
+    return result.returncode == 0 and any(
+        marker in result.stdout.upper() for marker in ("D1", "F133", "0000000018590000"))
 
 
-def wait_for_dfu(timeout=120):
-    print("等待设备进入 DFU...", end="", flush=True)
+def wait_for_dfu(port, timeout=120):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if dfu_present():
-            print(" 抓到了")
-            return
-        print(".", end="", flush=True)
-        time.sleep(0.5)
-    sys.exit("\nDFU never showed up -- check the serial console")
+        if usb_id(port) == DFU_USB_ID and usb_accessible(port):
+            try:
+                return (port / "devnum").read_text().strip()
+            except FileNotFoundError:
+                pass
+        time.sleep(.15)
+    raise TimeoutError(f"{port.name}：DFU 未枚举或无法访问")
+
+
+def check_dfu(port, generation):
+    if (usb_id(port) != DFU_USB_ID or
+            (port / "devnum").read_text().strip() != generation):
+        raise RuntimeError(f"{port.name}：DFU 设备已变化，停止本次刷写")
 
 
 def select_stages(only=None, scrub=False):
@@ -192,7 +160,7 @@ def select_stages(only=None, scrub=False):
 
 
 def required_images(stages):
-    bootstrap = ["sunxi-spl.bin", "fw_dynamic.bin", "u-boot-fel.bin", "u-boot.dtb"]
+    bootstrap = ["srgnboot.bin", "u-boot.itb"]
     return list(dict.fromkeys(bootstrap + [filename for _, filename in stages]))
 
 
@@ -210,8 +178,8 @@ def detach_command(stages, location=None):
 
 def parser():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--rev", choices=("n0.5",), default="n0.5", help="board revision")
-    ap.add_argument("--screen", default="boe_035", help="panel (default boe_035)")
+    ap.add_argument("--dfu-speed", choices=("hs", "fs"), default="hs",
+                    help="U-Boot DFU 默认允许高速 hs，USB 不稳定时用全速 fs（12 Mbps）")
     ap.add_argument(
         "--wipe", action="store_true", help="erase the user data partition too"
     )
@@ -225,34 +193,44 @@ def parser():
                     help="write only these partitions (default: all)")
     ap.add_argument("--system", action=argparse.BooleanOptionalAction, default=True,
                     help="是否烧录 D1s 系统（默认全部分区）")
-    ap.add_argument("--wch", action=argparse.BooleanOptionalAction, default=False,
-                    help="是否烧录 WCH 触控固件（默认否）")
     ap.add_argument("--esp", action=argparse.BooleanOptionalAction, default=False,
                     help="是否烧录 ESP 应用（默认否，仅 USB）")
-    ap.add_argument("--wch-image", type=Path, help="默认 images/ch32-touch.bin")
     ap.add_argument("--esp-image", type=Path, help="ESP 应用 bin，默认 images/esp/epass_bmc.bin")
+    ap.add_argument("--boot-logo", type=Path, help="通过同一 USB 桥写入 ESP 的开机 Logo 资产")
     ap.add_argument("--esp-bootloader", type=Path, help="同时更新 ESP bootloader，默认保留")
     ap.add_argument("--esp-port", help="uopbridge CDC 串口，如 /dev/ttyACM0")
-    ap.add_argument("--bridge-bin", type=Path, help="默认 images/uopbridge/bridge-n0.5.bin")
-    ap.add_argument("--openocd", help="指定 WCH 版 OpenOCD；默认用 Buildroot 主机工具链")
+    ap.add_argument("--factory", action="store_true", help="整片擦写 D1s NAND、ESP NOR 和 CH32")
+    ap.add_argument("--bridge-bin", type=Path, help="默认 images/uopbridge/bridge-srgncity.bin")
+    ap.add_argument("--initial-model", help="仅在初始化空片或出厂全擦时写入 BMC NVS 的型号")
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--dry-run", action="store_true", help="验证文件并显示计划，不连接设备")
     return ap
 
 
 def prepare(args):
-    if not (args.system or args.wch or args.esp):
-        raise ValueError("至少选择 --system、--wch、--esp 中的一项")
+    if args.factory:
+        if not args.system or args.only:
+            raise ValueError("--factory 必须完整刷写系统")
+        args.wipe = args.scrub = args.esp = True
+        args.esp_bootloader = args.esp_bootloader or args.images / "esp/bootloader.bin"
+        args.boot_logo = args.boot_logo or args.images / "boot-logo.c8.gz"
+        args.touch_image = args.images / "ch32-touch.bin"
+        args.openocd = args.images.resolve().parent / "host/opt/wch-riscv-toolchain/openocd/bin/openocd"
+    esp_access = bool(args.esp or args.boot_logo)
+    if not (args.system or esp_access):
+        raise ValueError("至少选择 --system、--esp 或 --boot-logo 中的一项")
     if not args.system and (args.only or args.wipe or args.scrub):
         raise ValueError("--no-system 不能与 --only/--wipe/--scrub 同用")
     if args.timeout <= 0:
         raise ValueError("timeout 必须为正数")
-    if args.wch_image and not args.wch:
-        raise ValueError("--wch-image 需要 --wch")
-    if (args.esp_image or args.esp_bootloader or args.esp_port) and not args.esp:
+    if (args.esp_image or args.esp_bootloader) and not args.esp:
         raise ValueError("ESP 参数需要 --esp")
-    if args.esp and not args.esp_port:
-        raise ValueError("--esp 需要 --esp-port")
+    if args.initial_model is not None and not args.esp_bootloader:
+        raise ValueError("--initial-model 需要 ESP bootloader 和初始分区表")
+    if args.esp_port and not esp_access:
+        raise ValueError("--esp-port 需要 --esp 或 --boot-logo")
+    if esp_access and not args.esp_port:
+        raise ValueError("访问 ESP 需要 --esp-port")
     if args.esp:
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
     selected = args.only
@@ -260,51 +238,85 @@ def prepare(args):
     files = [args.images / name for _, name in stages]
     if args.system:
         files += [args.images / name for name in required_images(stages)]
-    if args.wch:
-        args.wch_image = args.wch_image or args.images / "ch32-touch.bin"
-        args.openocd = args.openocd or default_openocd(args.images)
-        files += [args.wch_image, WCH_OPENOCD_CONFIG]
+    if esp_access:
+        files.append(HERE / "flash_esp.py")
     if args.esp:
-        files += [args.esp_image, HERE / "flash_esp.py"]
-        if args.esp_bootloader:
-            files.append(args.esp_bootloader)
-    if args.wch or args.esp:
-        args.bridge_bin = args.bridge_bin or args.images / "uopbridge/bridge-n0.5.bin"
+        files.append(args.esp_image)
+    if args.esp_bootloader:
+        files.append(args.esp_bootloader)
+    if args.boot_logo:
+        files.extend([args.boot_logo, args.images / "srgnboot.bin"])
+    if args.factory:
+        files.extend([args.touch_image, WCH_OPENOCD_CONFIG])
+    args.bridge_bin = args.bridge_bin or args.images / "uopbridge/bridge-srgncity.bin"
+    if esp_access or getattr(args, "model", None):
         files.append(args.bridge_bin)
     for path in dict.fromkeys(files):
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"镜像或工具不存在/为空：{path}")
-    limits = {"spl": 256 << 10, "uboot": 1 << 20, "boot": 10 << 20, "rootfs": 28 << 20}
+    args.ram_bridge = None
+    if args.system and esp_access:
+        bridge = args.bridge_bin.read_bytes()
+        if valid_ram_bridge(bridge) and b"mstmfinish" in (args.images / "u-boot.itb").read_bytes():
+            args.ram_bridge = bridge
+    if args.factory and (args.touch_image.stat().st_size > CH32_FLASH_SIZE or args.touch_image.stat().st_size % 4):
+        raise ValueError("CH32 镜像必须为 4 字节对齐、最多 62 KiB 的 raw bin")
+    limits = {"opensbi": 1 << 20, "boot": 10 << 20, "rootfs": 28 << 20}
     for target, name in stages:
         size = (args.images / name).stat().st_size
         if size > limits[target] or (target == "rootfs" and size % (128 << 10)):
             raise ValueError(f"{name} 大小越界或未按 128 KiB 对齐")
-    if args.wch and (args.wch_image.stat().st_size > 63488 or args.wch_image.stat().st_size % 4):
-        raise ValueError("WCH 镜像必须为非空、4 字节对齐、最多 63488 字节的 raw bin")
+        if target == "opensbi":
+            with (args.images / name).open("rb") as image:
+                head = image.read(512)
+            if len(head) < 40 or struct.unpack_from(">II", head) != (0xd00dfeed, size) or b"ePass Next OpenSBI\0" not in head:
+                raise ValueError("opensbi 分区需要独立的 opensbi.itb")
     if args.esp_bootloader and args.esp_bootloader.stat().st_size > 0x8000:
         raise ValueError("ESP bootloader 超出 0x8000 字节")
-    if args.esp:
+    if esp_access:
         spec = importlib.util.spec_from_file_location("flash_esp", HERE / "flash_esp.py")
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
-        helper.validate_firmware(args.esp_image)
+        if args.boot_logo:
+            logo = helper.validate_logo(args.boot_logo, args.images / "srgnboot.bin")
+        if args.esp:
+            app = helper.validate_firmware(args.esp_image)
         if args.esp_bootloader:
-            helper.validate_firmware(args.esp_bootloader)
+            bootloader = helper.validate_firmware(args.esp_bootloader)
+        if args.initial_model is not None:
+            table, _, _ = helper.initial_layout(args.esp_bootloader)
+            helper.initial_model_image(table, args.initial_model, args.esp_bootloader)
+        if args.factory:
+            _, slots, _, _, _ = helper.factory_layout(args.esp_bootloader, check_logo=True)
+            helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
+            helper.logo_for_app(app, logo)
     if args.system:
-        fel = (args.images / "u-boot-fel.bin").read_bytes()
-        dtb_size = (args.images / "u-boot.dtb").stat().st_size
-        if dtb_size > len(fel) or fel[len(fel) - dtb_size:][:4] != b"\xd0\x0d\xfe\xed":
-            raise ValueError("u-boot-fel.bin does not end in its device tree")
-        if (args.images / "sunxi-spl.bin").read_bytes()[4:12] != b"eGON.BT0":
-            raise ValueError("sunxi-spl.bin 缺少 eGON.BT0 头")
+        fit = (args.images / "u-boot.itb").read_bytes()
+        if not 40 <= len(fit) <= 4 << 20 or struct.unpack_from(">II", fit) != (0xd00dfeed, len(fit)):
+            raise ValueError("u-boot.itb 无效或大小超过 4 MiB")
+        if (args.images / "srgnboot.bin").read_bytes()[4:12] != b"eGON.BT0":
+            raise ValueError("srgnboot.bin 缺少 eGON.BT0 头")
     return stages
 
 
-def esp_command(args):
-    cmd = [sys.executable, str(HERE / "flash_esp.py"), "--port", args.esp_port,
-           "--app", str(args.esp_image), "--connect-mode", "default-reset"]
+def esp_command(args, *, logo_result=None, model_result=None):
+    cmd = [sys.executable, str(HERE / "flash_esp.py"), "--port", args.esp_port]
+    if args.factory:
+        cmd += ["--factory-port", args.usb_location, "--after", "no-reset"]
+    else:
+        cmd += ["--usb-bridge", "--connect-mode", "no-reset", "--after", "no-reset"]
+    if args.esp:
+        cmd += ["--app", str(args.esp_image)]
+    if args.boot_logo:
+        cmd += ["--boot-logo", str(args.boot_logo), "--srgnboot", str(args.images / "srgnboot.bin")]
+        if logo_result:
+            cmd += ["--logo-result", str(logo_result)]
     if args.esp_bootloader:
         cmd += ["--bootloader", str(args.esp_bootloader)]
+    if getattr(args, "initial_model", None) is not None:
+        cmd += [f"--initial-model={args.initial_model}"]
+        if model_result:
+            cmd += ["--model-result", str(model_result)]
     if getattr(args, "esp_baud", None):
         cmd += ["--baud", str(args.esp_baud)]
     return cmd
@@ -343,7 +355,7 @@ def bridge_present():
     return bridge_device() is not None
 
 
-def request_rescue_fel(port):
+def bridge_control(port, request, value, index):
     import usb.core
     import usb.util
 
@@ -352,57 +364,123 @@ def request_rescue_fel(port):
                            bus=int((port / "busnum").read_text()),
                            address=int((port / "devnum").read_text()))
     if device is None:
-        raise RuntimeError("救援 USB 桥已断开")
+        raise OSError(errno.ENODEV, "救援 USB 桥已断开")
     try:
-        device.ctrl_transfer(0x40, 0x52, 0x4645, 0x4c, b"", timeout=2000)
+        device.ctrl_transfer(0x40, request, value, index, b"", timeout=2000)
     except usb.core.USBError as error:
         if error.errno == errno.EPIPE:
-            raise RuntimeError("当前 USB 桥不支持切换 FEL；请使用带 USB 切换功能的齿轮救援固件") from error
+            raise RuntimeError(f"当前 USB 桥不支持维护请求 {request:#04x}，请检查桥固件版本") from error
         raise
     finally:
         usb.util.dispose_resources(device)
 
 
-def is_bridge_port(port):
+def request_rescue_fel(port):
+    bridge_control(port, 0x52, 0x4645, 0x4c)
+
+
+def bridge_serial_device(port):
     interface = (Path("/sys/class/tty") / Path(port).resolve().name / "device").resolve()
     try:
-        return ((interface / "bInterfaceNumber").read_text().strip() == "01"
-                and is_bridge_device(interface.parent))
+        if (interface / "bInterfaceNumber").read_text().strip() == "01" and is_bridge_device(interface.parent):
+            return interface.parent
     except OSError:
-        return False
+        pass
+    return None
 
 
-def flash_wch(args):
-    device = bridge_device()
-    if device is None or not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", device.name):
-        sys.exit("无法确定 uopbridge 的 USB 位置，停止 WCH 烧录")
-    executable = shutil.which(args.openocd)
-    if executable is None:
-        sys.exit(f"找不到 WCH OpenOCD：{args.openocd}")
-    command = [str(Path(executable).resolve()), "-f", str(WCH_OPENOCD_CONFIG),
-               "-c", f"adapter serial {BRIDGE_SERIAL}", "-c", f"adapter usb location {device.name}",
+def is_bridge_port(port):
+    return bridge_serial_device(port) is not None
+
+
+def finish_fel(port, images, timeout, bridge_bin=None):
+    """Resume the embedded srgnboot through the same physical USB connector."""
+    bridge = bridge_bin or images / "uopbridge/bridge-srgncity.bin"
+    deadline = time.monotonic() + timeout
+    injected = None
+    bridge_generation = None
+    signals_sent = 0
+    next_action = 0.0
+    reset_sent = False
+    while time.monotonic() < deadline:
+        kind = usb_id(port)
+        if kind in EPASS_RUNTIME_USB_MODES:
+            mode = EPASS_RUNTIME_USB_MODES[kind]
+            print(f"{port.name}：ePass 已重新枚举（{mode}，{':'.join(kind)}）。", flush=True)
+            return
+        if kind == FEL_USB_ID and usb_accessible(port):
+            generation = (port / "devnum").read_text().strip()
+            if injected != generation:
+                if unique_fel_port() != port:
+                    raise RuntimeError("FEL 设备位置已变化，停止启动")
+                if not bridge.is_file() or not bridge.stat().st_size:
+                    raise ValueError(f"缺少 uopbridge 镜像：{bridge}；使用 --bridge-bin 指定")
+                if not shutil.which("xfel"):
+                    raise ValueError("缺少 xfel，无法从 D1s FEL 加载 USB 桥")
+                if not d1_fel_present():
+                    raise RuntimeError(f"{port.name}：xfel 未确认设备为 D1/F133")
+                subprocess.run(["xfel", "write", hex(SPL_ADDR), str(bridge)], check=True, timeout=5)
+                subprocess.run(["xfel", "exec", hex(SPL_ADDR)], capture_output=True, timeout=5)
+                injected = generation
+        elif kind == BRIDGE_USB_ID and is_bridge_device(port) and usb_accessible(port):
+            try:
+                generation = (port / "devnum").read_text().strip()
+                if bridge_generation != generation:
+                    bridge_generation = generation
+                    signals_sent = 0
+                if time.monotonic() >= next_action:
+                    if signals_sent >= 2 and not reset_sent:
+                        bridge_control(port, 0x53, 0x4550, 2)
+                        reset_sent = True
+                        signals_sent = 0
+                        print(f"{port.name}：已请求 USB 桥复位 BMC，等待 BMC 启动后重发。", flush=True)
+                    else:
+                        bridge_control(port, 0x53, 0x4550, 1)
+                        signals_sent += 1
+                        if signals_sent <= 2:
+                            print(f"{port.name}：已请求 USB 桥发送结束维护帧，等待 ePass 枚举。", flush=True)
+                    next_action = time.monotonic() + BRIDGE_FINISH_INTERVAL
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.ENODEV, errno.ENOENT):
+                    raise
+        time.sleep(0.15)
+    raise RuntimeError(f"USB 端口 {port.name} 在维护结束后未检测到 ePass 的正常 USB 模式")
+
+
+def flash_touch(args, port):
+    if not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", port.name):
+        raise ValueError("无法确定 CH32 烧录的 USB 物理端口")
+    if [device for device in USB_DEVICES.iterdir() if usb_id(device) == BRIDGE_USB_ID] != [port]:
+        raise RuntimeError("请断开其他同 USB 标识的 WCH-Link 或 ePass，再烧录 CH32")
+    command = [str(args.openocd), "-f", str(WCH_OPENOCD_CONFIG),
+               "-c", f"adapter serial {BRIDGE_SERIAL}", "-c", f"adapter usb location {port.name}",
                "-c", "gdb_port disabled; tcl_port disabled; telnet_port disabled", "-c", "init"]
-    image = args.wch_image.read_bytes()
+    image = args.touch_image.read_bytes()
+    print("CH32 主 Flash 全片擦除、重写和回读", flush=True)
     with tempfile.TemporaryDirectory(prefix="epass-wch-") as directory:
-        # Use fixed names so user paths never enter the OpenOCD Tcl commands.
-        (Path(directory) / "image.bin").write_bytes(image)
-        readback = Path(directory) / "readback.bin"
+        # 固定文件名避免把用户路径当成 Tcl 代码。
+        work = Path(directory)
+        (work / "image.bin").write_bytes(image)
         run(*command, "-c", "halt", "-c", "program image.bin 0x00000000",
-            "-c", f"dump_image readback.bin 0x00000000 {len(image)}", "-c", "shutdown",
-            cwd=directory, timeout=args.timeout)
-        if not readback.is_file() or readback.read_bytes() != image:
-            sys.exit("WCH 回读不一致，停止烧录")
+            "-c", f"dump_image readback.bin 0x00000000 {CH32_FLASH_SIZE}", "-c", "shutdown",
+            cwd=work, timeout=args.timeout)
+        if (work / "readback.bin").read_bytes() != image.ljust(CH32_FLASH_SIZE, b"\xff"):
+            raise ValueError("CH32 主 Flash 回读不一致")
+    if bridge_device() != port:
+        raise RuntimeError("USB 桥设备位置已变化，停止 CH32 复位")
     run(*command, "-c", "wlink_reset_resume",
         "-c", 'set status [riscv dmi_read 0x11]; if {($status & 0xc0f) != 0xc02} '
               '{echo "CH32 did not resume after reset"; shutdown error}',
         "-c", "shutdown", timeout=args.timeout)
-    print("WCH 烧录及完整回读通过，CH32 已恢复运行")
 
 
 def flash_peripherals(args):
     if not bridge_present():
         print("请让 D1s 重新进入 FEL，将加载 uopbridge（不操作串口 RTS/DTR 复位 D1s）。", flush=True)
         wait_for_fel(args.timeout)
+        port = unique_fel_port()
+        if getattr(args, "usb_location", port.name) != port.name or not d1_fel_present():
+            raise RuntimeError("外设桥加载前未在目标端口确认 D1/F133")
         run("xfel", "write", hex(SPL_ADDR), str(args.bridge_bin))
         # USB ownership changes inside exec, so its return code cannot prove boot success.
         subprocess.run(["xfel", "exec", hex(SPL_ADDR)])
@@ -411,17 +489,48 @@ def flash_peripherals(args):
             if time.monotonic() >= deadline:
                 sys.exit("uopbridge 未枚举，停止烧录")
             time.sleep(.2)
-    if args.esp:
+    if args.esp or args.boot_logo:
         deadline = time.monotonic() + args.timeout
         while not is_bridge_port(args.esp_port):
             if time.monotonic() >= deadline:
                 sys.exit(f"{args.esp_port} 不是已枚举的 uopbridge CDC 串口，停止烧录")
             time.sleep(.2)
-    if args.wch:
-        flash_wch(args)
-    if args.esp:
-        run(*esp_command(args))
-    print("外设烧录完成；若 D1s 仍运行 uopbridge，请正常复位启动系统。")
+    if getattr(args, "usb_location", None):
+        expected = USB_DEVICES / args.usb_location
+        if bridge_device() != expected or bridge_serial_device(args.esp_port) != expected.resolve():
+            raise RuntimeError("外设桥或 CDC 不在原 USB 端口，停止刷写")
+    if args.factory:
+        port = bridge_device()
+        if port is None or port.name != args.usb_location or bridge_serial_device(args.esp_port) != port.resolve():
+            raise RuntimeError("USB 桥设备位置已变化，停止外设烧录")
+        flash_touch(args, port)
+    receipt = None
+    if args.boot_logo or args.esp:
+        with tempfile.TemporaryDirectory(prefix="epass-logo-") as directory:
+            result = Path(directory) / "verified.json"
+            model_result = Path(directory) / "model"
+            run(*esp_command(args, logo_result=result, model_result=model_result))
+            if model_result.exists():
+                if model_result.read_text(encoding="ascii") != args.initial_model:
+                    raise ValueError("NVS 型号回读凭据不匹配")
+                args.model_initialized = True
+            if args.boot_logo:
+                receipt = json.loads(result.read_text())
+        if args.boot_logo:
+            fields = ("gzip_len", "egon_len", "egon_checksum")
+            if not isinstance(receipt, dict) or any(type(receipt.get(key)) is not int for key in fields):
+                raise ValueError("未收到有效的 Logo 回读凭据")
+            length = receipt["egon_len"]
+            if (receipt["gzip_len"] != args.boot_logo.stat().st_size or
+                    not 2048 + receipt["gzip_len"] <= length <= 0x1e000 or
+                    length % 1024 or not 0 <= receipt["egon_checksum"] <= 0xffffffff):
+                raise ValueError("Logo 回读凭据与所选资产或 SRAM 布局不符")
+    if args.factory:
+        if bridge_device() != port:
+            raise RuntimeError("USB 桥设备位置已变化，停止 ESP 复位")
+        bridge_control(port, 0x53, 0x4550, 2)
+    print("外设写入和回读完成。")
+    return receipt
 
 
 def main():
@@ -431,94 +540,126 @@ def main():
         stages = prepare(args)
     except (ValueError, OSError) as error:
         ap.error(str(error))
-    print(f"通道=USB，系统={[name for name, _ in stages]}，WCH={args.wch}，ESP={args.esp}")
+    print(f"通道=USB，系统={[name for name, _ in stages]}，ESP={args.esp}")
     if args.dry_run:
+        if args.system:
+            print(f"DFU {args.dfu_speed.upper()}, Mostima flags={mailbox_flags(args):#04x}")
+            print(f"FEL SRAM: {args.images / 'srgnboot.bin'}；RAM 维护载荷: {args.images / 'u-boot.itb'}")
         for target, filename in stages:
             print(f"USB FEL/DFU: {target} <- {args.images / filename}")
         if args.wipe or args.scrub:
             print(f"擦除用户数据：wipe={args.wipe}, scrub={args.scrub}")
-        if args.wch or args.esp:
-            print(f"USB FEL -> uopbridge: {args.bridge_bin}；系统烧录后需重新进入 FEL")
-        if args.wch:
-            print(f"WCH: {args.wch_image}，使用 {args.openocd} 写入并完整回读")
-        if args.esp:
+        if stages:
+            print(dfu_exit_plan(args))
+        if args.esp or args.boot_logo:
+            print(f"外设桥：{args.bridge_bin}")
+        if args.factory:
+            print(f"CH32 主 Flash 全片擦写：{args.touch_image}")
+            print("ESP NOR 全片擦除，重写 bootloader、分区表、OTA 数据、BMC 应用及 Logo")
+        elif args.esp or args.boot_logo:
             print(shlex.join(esp_command(args)))
-            print("ESP 读取现有分区/OTA 状态选择应用槽，写后回读；保留 NVS/SPL/storage")
+            if args.boot_logo:
+                print(f"ESP boot_logo <- {args.boot_logo}")
         return
-    for command in ["xfel"] + (["dfu-util"] if args.system else []) + ([args.openocd] if args.wch else []):
+    for command in ["xfel"] + (["dfu-util"] if args.system else []) + ([args.openocd] if args.factory else []):
         if shutil.which(command) is None:
             ap.error(f"找不到工具：{command}")
-    if args.esp and importlib.util.find_spec("esptool") is None:
+    if (args.esp or args.boot_logo) and importlib.util.find_spec("esptool") is None:
         ap.error("当前 Python 缺少 esptool，请先安装再运行")
     if args.system:
-        flash_usb(args, stages)
-    if args.wch or args.esp:
+        port = flash_usb(args, stages)
+        if args.ram_bridge:
+            wait_ram_bridge(port, args.timeout)
+    else:
+        port = bridge_device()
+        if port is None:
+            wait_for_fel(args.timeout)
+            port = unique_fel_port()
+    if args.factory:
+        args.usb_location = port.name
+    if args.esp or args.boot_logo:
+        if port is not None:
+            args.usb_location = port.name
         flash_peripherals(args)
+    finish_fel(port, args.images, args.timeout, args.bridge_bin)
 
 
-def flash_usb(args, stages):
+def unique_fel_port():
+    devices = [p for p in USB_DEVICES.iterdir() if usb_id(p) == FEL_USB_ID]
+    if len(devices) != 1:
+        raise RuntimeError("未找到唯一的 D1s FEL USB 端口")
+    return devices[0]
 
-    flags = 0
+
+def mailbox_flags(args):
+    flags = FLAG_DFU_FULL_SPEED if args.dfu_speed == "fs" else 0
+    if args.ram_bridge:
+        flags |= FLAG_RAM_BRIDGE
+    elif not (args.esp or args.boot_logo):
+        flags |= FLAG_COLD_BOOT
     if args.wipe:
         flags |= FLAG_WIPE_USERDATA
     if args.scrub:
         flags |= FLAG_NAND_SCRUB | FLAG_WIPE_USERDATA
+    return flags
 
+
+def wait_ram_bridge(port, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_bridge_device(port) and usb_accessible(port):
+            if bridge_device() != port:
+                raise RuntimeError("检测到多个外设桥，停止刷写")
+            print(f"{port.name}：DFU 已直接切换到 uopbridge。", flush=True)
+            return True
+        if usb_id(port) == FEL_USB_ID and usb_accessible(port):
+            print(f"{port.name}：维护引导回到 FEL，将核对端口再加载外设桥。", flush=True)
+            return False
+        time.sleep(.15)
+    raise TimeoutError(f"{port.name}：等待 DFU 切换到外设桥超时")
+
+
+def flash_usb(args, stages):
+    flags = mailbox_flags(args)
     img = args.images
     missing = missing_images(img, stages)
     if missing:
         sys.exit(f"missing in {img}: {', '.join(missing)}")
 
-    # u-boot-fel.bin is u-boot-nodtb.bin with u-boot.dtb appended, which is how
-    # CONFIG_OF_SEPARATE expects to find its tree, so the dtb is the tail of the
-    # image. The magic check is what keeps this honest if the build ever stops
-    # appending it.
-    fel = (img / "u-boot-fel.bin").read_bytes()
-    dtb_off = len(fel) - (img / "u-boot.dtb").stat().st_size
-    if fel[dtb_off:dtb_off + 4] != b"\xd0\x0d\xfe\xed":
-        sys.exit("u-boot-fel.bin does not end in its device tree")
-    dtb_addr = UBOOT_ADDR + dtb_off
+    with tempfile.TemporaryDirectory(prefix="epass-fel-") as directory:
+        work = Path(directory)
+        fit = img / "u-boot.itb"
+        data = fit.read_bytes()
+        (work / "fit-info.bin").write_bytes(struct.pack("<I", len(data)) + hashlib.sha256(data).digest())
+        make_mailbox(BOOT_TYPE_NAND, flags, work / "mailbox.bin", img, stages, args.ram_bridge)
+        make_spl_fel(img / "srgnboot.bin", work / "srgnboot-fel.bin")
 
-    work = img / ".flash"
-    work.mkdir(exist_ok=True)
-    make_mailbox(args.rev, args.screen, BOOT_TYPE_NAND, flags, work / "mailbox.bin")
-    make_shim(work / "shim.bin", dtb_addr)
-    make_fw_info(work / "fw_info.bin")
-    make_spl_fel(img / "sunxi-spl.bin", work / "spl-fel.bin")
-
-    print(f"刷 {args.rev} / {args.screen}, flags={flags:#04x}")
-    wait_for_fel(args.timeout)
-
-    print("--- DRAM init (SPL, returns to FEL) ---")
-    run("xfel", "write", hex(SPL_ADDR), str(work / "spl-fel.bin"))
-    run("xfel", "exec", hex(SPL_ADDR))
-    time.sleep(1)
-    wait_for_fel(timeout=10)
-
-    # Only now, with DRAM alive and the SPL out of the way, is it safe to put
-    # anything there. The SPL runs entirely out of SRAM, so nothing it does
-    # touches these addresses afterwards.
-    print(f"--- payloads -> DRAM (u-boot dtb at {dtb_addr:#x}) ---")
-    for addr, f in (
-        (MSTM_ADDR, work / "mailbox.bin"),
-        (SBI_ADDR, img / "fw_dynamic.bin"),
-        (UBOOT_ADDR, img / "u-boot-fel.bin"),
-        (INFO_ADDR, work / "fw_info.bin"),
-        (SHIM_ADDR, work / "shim.bin"),
-    ):
-        run("xfel", "write", hex(addr), str(f))
-
-    print("--- jump ---")
-    run("xfel", "exec", hex(SHIM_ADDR))
+        print(f"刷写 NAND, DFU {args.dfu_speed.upper()}, flags={flags:#04x}")
+        wait_for_fel(args.timeout)
+        port = unique_fel_port()
+        if getattr(args, "usb_location", port.name) != port.name:
+            raise RuntimeError("FEL 设备位置已变化，停止烧录")
+        run("xfel", "write", hex(SPL_ADDR), str(work / "srgnboot-fel.bin"))
+        run("xfel", "exec", hex(SPL_ADDR))
+        wait_for_fel(timeout=10)
+        run("xfel", "write", hex(MSTM_ADDR), str(work / "mailbox.bin"))
+        if args.ram_bridge:
+            path = work / "bridge.bin"
+            path.write_bytes(args.ram_bridge)
+            run("xfel", "write", hex(BRIDGE_ADDR), str(path))
+        run("xfel", "write", hex(FIT_INFO_ADDR), str(work / "fit-info.bin"))
+        run("xfel", "write", hex(FIT_ADDR), str(fit))
+        run("xfel", "exec", hex(FEL_MAINTENANCE_ENTRY))
 
     # One session for the selected stages: U-Boot's dfu loop only exits on DFU_DETACH, so
     # the gadget stays enumerated between downloads. The settle time is not
     # decoration -- back to back dfu-util runs fail without it.
-    location = getattr(args, "usb_location", None)
+    location = port.name
+    generation = wait_for_dfu(port, args.timeout)
     for i, (alt, fname) in enumerate(stages):
         if i:
             time.sleep(2)
-        wait_for_dfu()
+        check_dfu(port, generation)
         print(f"--- {alt} <- {fname} ---")
         run(*dfu_target(location), "-a", alt, "-D", str(img / fname))
 
@@ -526,8 +667,10 @@ def flash_usb(args, stages):
     # DFU_DETACH does. -e and -D override each other's mode, so the detach has
     # to be a run of its own.
     print("--- detach ---")
+    check_dfu(port, generation)
     subprocess.run(detach_command(stages, location))
-    print("烧录完成, 板子会自己复位并启动刚写进去的系统")
+    print(dfu_exit_plan(args), flush=True)
+    return port
 
 
 if __name__ == "__main__":
