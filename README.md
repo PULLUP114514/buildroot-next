@@ -1,5 +1,72 @@
 # ePass Next（Allwinner D1s）
 
+R0.5 新板可由 FEL 从 RAM 启动交互式出厂 QC。工位使用 srgnboot 的 QC 构建初始化 DDR2，读取 SRAM 回执后抽检内存，并按 SID 保存外设测试结果。参见 [工位包和运行说明](factory-qc/README.md)。
+工位只提供三芯片 RAM 自检。板端同屏显示 C3 被动扫描到的 BLE 广播和 C3 相对 D1s 的频偏（ppm）。正值表示 C3 更快。频偏以“已测”单独记录，供新板比对。板端操作区在屏幕右侧上半部，滑条上、中、下分别对应异常、跳过、通过。自检页长按上段可进入退出确认，工位也可用 `python3 qc.py --exit` 结束当前自检并读取报告。
+
+在已配置 `epass_next_defconfig` 的构建树运行 `make epass-factory-qc`，得到 `output/images/epass-srgncity-qc.zip`。也可在 menuconfig 的 Filesystem images 中启用 `BR2_TARGET_EPASS_FACTORY_QC`，以后普通构建会附带工位包。独立输出树使用同一个 `O=目录`，ZIP 位于该目录的 `images/`。若需比较已安装的发布固件，请在构建时指定 `EPASS_QC_REFERENCE_DIR=/绝对路径/发布镜像目录`，提供 opensbi.itb、boot.itb 和 rootfs.ubi；同时提供 release-manifest.json 时会校对发布清单。
+
+开发机加载对应输出树的 `host/environment-setup` 后，运行 `epntool qc` 即可用该 ZIP 从 FEL 启动自检。`epntool qc --auto` 等参数与包内 `python3 qc.py` 相同，报告默认保存在调用目录的 `qc-reports/`。
+
+快速上手与主程序「设置 → 日期和时间」支持手动设置和连接时自动校时。C3 提供保时，D1s 启动时由 `epnbmc time-sync` 导入有效时间。主菜单左上角只在打开菜单时显示 `HH:MM`，没有有效时间时显示 `--:--`。功能需要同时更新 BMC、Linux 启动镜像和 rootfs。
+
+`epntool sync-time` 默认通过 BLE 按设备自动校时开关提交电脑时间。`--usb` 切换到 USB，`--force` 直接校时并可附带指定日期时间。 [校时命令说明](package/epntool/README.md#日期和时间)
+
+D1s 的 [epass-remote-disp 配方](package/epass-remote-disp/epass-remote-disp.mk) 从独立仓库获取副屏源码。USB 模式选单启动 `/usr/bin/epass-remote-disp --usb`，应用列表中的「无线副屏」启动 `--wifi` 模式，手机管理器通过 BLE 请求启动 `--wifi-managed` 模式。`/usr/share/epass-remote-disp/drivers.iso` 提供 Windows EXE、Linux 可执行文件和 README，目标板直接把它作为 USB 光盘导出。
+
+文件管理器打开 MP3、WAV 或 FLAC 时会启动音乐播放器，自动列出同目录歌曲，通过 TinyALSA 输出音频，并显示歌词和专辑封面。
+
+默认 `epntool flash` 会通过 USB 将本次发布的 BOE 开机图写入 ESP 的
+`boot_logo` 分区。`--no-logo` 保留设备上的图，`--only logo` 单独更新开机图。
+
+R0.5 可通过 `epntool logo set` 单独更换开机图。BMC 把压缩图和调色板存入
+ESP Flash，在 D1s BootROM 读 SPI0 时与 srgnboot 合成一个 eGON。启动资产为
+480×480 C8 方图，srgnboot 将它按原像素大小画在面板中央。DE2 直接扫描
+720×1280 的 C8 索引，Linux 接管时保留当前画面和 CLUT，切到原生缓冲后回收
+904 KiB 启动帧缓冲。srgnboot 默认绘制黑底
+仿 BIOS 文字画面，上方显示机型、芯片型号、DDR、NAND、SID 和 srgnboot 版本。
+交接前显示 FIT 大小和 OpenSBI 入口，屏幕中央显示有效的
+自定义图。底部四段进度条依次显示 srgnboot 加载 FIT、OpenSBI 完成平台初始化、
+Linux 进入核心初始化，以及内核成功装入 PID 1 的用户态程序。上传、查询及清除图片的命令见
+[epntool 启动 Logo 说明](package/epntool/README.md)。
+
+R0.5 的日常启动使用 BMC 应用内嵌的 `srgnboot` 首级。D1s 从 SPI0 取得它，
+从物理 SPI1 NAND 加载平台设备树、OpenSBI 和 Linux 内核。独立 OpenSBI
+占用原 `uboot` 分区的 1 MiB，正常启动直接进入 Linux。USB DFU 和无线 OTA
+使用同一份由主机临时送入 RAM 的 `u-boot.itb`。更新管理固件时指定
+`--bmc`，首级随 ESP 应用更新。见 [刷写入口](FLASHING.md) 和
+[srgnboot 构建与启动说明](../srgnboot/README.md)。
+
+按电源键开机时，R0.5 的开机图一亮就能松键。srgnboot 打开背光后通过 SPI0 通知
+BMC。过早松键会取消开机，持续按满 5 秒仍进入救援。更新 BMC 应用即可部署。
+
+R0.5 的内核内建 BOE 面板和 sun4i 显示驱动。首张 YUV 视频帧就绪后，
+DE2 将原有开机图叠在视频上，在 18 次面板刷新内淡出。先启动的原生 UI
+可以直接接管。S01app 在检查应用目录时挂载 SD。更新这条启动路径
+需要配套的 boot 和 rootfs 镜像。
+正常开机的 srgnboot 同时将视频引擎的 MBUS QoS 设为最高档 3。
+可写 data 卷启用 UBIFS `bulk_read`，用于加快从 NAND 连续读取 MP4 码流。
+
+正常启动时，srgnboot 与 BMC 在 SPI0 上确认切速后，Linux 启动信息和
+ttyS3 登录终端使用 500000 baud。早期首级、FEL 和维护通道使用 115200。
+更新此功能时还需安装包含对应 srgnboot 的 BMC 应用。板级内核的模块放在
+`/lib/modules/7.1.6-epass1`，避免旧调试模块遮住随内核发布的模块索引。
+
+## D1s 无线网络
+
+主界面「设置 → 连接与设备 → 无线网络」提供 2.4 GHz 扫描、手动输入、试连保存和临时热点。STA 拿到 IP 后立即断开，设置页创建的热点在离开时释放。同组的飞行模式关闭 Wi-Fi、蓝牙和擦身通信，包括关机擦身。
+
+板端应用通过 `pkg-config epnetwork` 使用 `epnetwork_acquire()` 和 `epnetwork_release()`，只释放自己开启的会话。联网后可用 `epnetwork_http_get()` 经 SPI 让 C3 发出单路 HTTP GET，最多返回 4096 B 正文。配网 UI 由主界面提供。需一起更新 BMC、主界面及链接公共库的应用。
+
+手动启动无线副屏时选择已保存的 STA 或临时热点，退出时释放。手机启动的副屏使用手机管理的热点。等待页的 AP/STA 组合码通过 C3 的 `/v1/pair` 将一次性票据兑换为状态查询及投屏令牌。
+
+## R0.5 运行态文件通道
+
+Linux 通过 `/dev/epass-bmc-files` 与 C3 交换文件请求。小帧和控制使用 24 MHz，
+大帧使用 32 MHz，单片最多 4032 字节载荷。D1s 仍负责 SPI0 时钟。两端按事务
+编号和 CRC 校验文件结果，`epnfiles` 在每个逻辑写入完成 `fdatasync` 后回复。
+从 Wi-Fi 读写时，客户端按 C3 的可用内存协商逻辑帧长。连续文件块之间，
+`epnfiles` 先快速轮询，再用 1 ms 间隔等待无线数据。
+
 ## 内核体积与加固
 
 kallsyms 留在内核里。initrd 和解压器、perf、RISC-V IOMMU、多余的 cpufreq
@@ -19,6 +86,9 @@ U-Boot 将启动画面的帧缓冲交给 Linux，并为它保留 IOMMU 恒等映
 没有启动画面时，由 Linux 初始化显示。
 快速上手的设备自检显示 CMA 和显示引擎的 IOMMU 状态。CMA 为 0 且显示引擎
 未使用 IOMMU 地址转换时会告警。
+
+补丁 0038 修正 32 位 IOVA 高地址区的缓存失效范围回绕，并在局部解除映射时保留其他缓冲仍在使用的二级页表。
+
 ## 播放器前景与菜单
 
 D1s 速度档使用 128 行绘制缓冲、最多 256 KiB 的主菜单 C8 行缓存和 XTheadVector 加速。
@@ -27,17 +97,11 @@ D1s 速度档使用 128 行绘制缓冲、最多 256 KiB 的主菜单 C8 行缓�
 
 ## R0.5 触控启动恢复
 
-当前构建、FEL 桥和刷机入口使用 `n0.5`。APP 的 `boot.itb` 携带 FR4 侧键固件。
-正常开机时，U-Boot proper 读取 CH32 的 I²C 固件版本。
-同版或更新版直接启动 Linux；旧版或无有效应答时显示更新提示，通过 PG13 SWIO
-刷写并逐页回读，复位后再从 I²C 确认版本。失败时屏幕显示原因，5 秒后继续启动。
-首次采用此功能需要更新 `u-boot.itb` 和 `boot.itb`。
+当前构建、FEL 桥和刷机入口使用 `srgncity`。BMC 同时携带 srgnboot 和 FR4 固件。首级在启动 Linux 前检查 CH32 的 I²C 版本，按需通过 SPI0 向 BMC 取固件，校验后写入并重读版本。查看 `epntool package list` 中的触控版本和更新结果。
 
 ## 系统维护和充电电量
 
-`epass_applications` 使用 `-DEPASS_PLATFORM=d1s` 构建 eprv 版系统维护。
-该版本提供只读启动信息、FIDO 令牌管理、SD 数据卡格式化、恢复出厂设置和重启，
-移除了接口与扩展 Overlay、启动配置写入和 SD 启动维护入口。
+主界面设置包含 FIDO、SD 格式化、恢复出厂、重启及系统与应用更新。免签系统包位于 `output/images/packages/`，七个可选应用位于 `output/images/apps/`，扩展名统一为 `.eppk`。用 `epntool package list` 查询实际运行版本。
 `epass_drm_app` 充电时在右上角并排显示闪电和当前分档电池图标。
 
 ## USB 模式
@@ -57,31 +121,38 @@ R0.5 使用 D1s、SPI1 NAND、SPI0 BMC、侧键 FPC 和三条数据通道的 MIP
 
 ```sh
 make
-python3 flasher/flash.py --rev n0.5 --screen boe_035
+python3 flasher/flash.py
 ```
 
-R0.5 的 ESP32-C3 首次烧录通过 `BRIDGE_BOARD=n0.5 bash ../uopbridge/boot.sh`
+R0.5 的 ESP32-C3 首次烧录通过 `bash ../uopbridge/boot.sh`
 加载 SRAM 串口桥。空白 ESP 使用 `output/images/esp/flash_args.json` 中的首次安装布局。
+
+更换空白 ESP32-C3 后使用 `epntool flash --bmc --model "ArkEPassNext R0.5"`，由板载 USB 桥完成首刷。型号由 BMC NVS 保存，普通更新保留型号。
 
 ## 运行期无线文件通道
 
 Linux 补丁 0027 增加 BMC SPI 文件请求/回复接口，`epass-tools` 安装 `epnfiles`，
 `S98epnfiles` 随系统启动服务。配合本地新版 BMC 的 `/v1/files`，支持按路径读写、
 stat、列目录、mkdir、删除、重命名和 truncate，暂未增加图形入口或路径策略。
+Next 的 `epass-operators` 统一管理干员目录、缩略图、整包导出、安装、替换和删除。USB、Wi-Fi 通过固定管理消息协商暂存与校验，媒体文件按块传输。开机发布的 `/run/epass-operators/catalog.json` 包含完整播放配置，批传完成或连接失效时原子发布已成功条目，SD 插拔只重扫 SD。见[干员协议](package/epass-operators/README.md)。
 
 ## epntool 主机工具
 
 `epass_next_defconfig` 启用 `host-epntool`；已有配置需在 Host utilities 中启用。
 执行 `make host-epntool` 后 `source output/host/environment-setup` 即可使用 `epntool`。
+`epntool` 发起 BLE 连接时沿用首次扫描得到的设备对象，并在 GATT 服务解析完成后释放扫描。
 R0.5 用 `epntool flash` 统一处理刷机。主机先探测 FEL 和齿轮救援桥，
 没有这两种 USB 状态时才通过 BLE 请求进入 FEL。`epntool rescue` 是同一命令的别名。
-全量刷写默认包含 BMC bootloader，指定 `--no-bmc-bl` 可跳过。
-`flash` 默认更新 APP/BMC/touch；`ota-ble`、`ota-wifi` 默认更新协议支持的
-全部目标，可用 `--no-xxx` 排除。烧录命令要求当前目录为 Buildroot 根目录，
+`flash` 默认写 opensbi、boot、rootfs。`ota-ble` 和 `ota-wifi` 默认更新
+boot、rootfs。显式选择 `--bmc` 更新带 srgnboot 和触控的管理固件。USB 选择 BMC 时可用 `--no-bmc-bl` 保留 ESP bootloader。
+只写 NAND 时，DFU 完成后由维护 U-Boot 通知 BMC 启动系统。混合更新在首次 FEL 时预装桥，DFU 完成后直接进入桥接模式。
+外设回读完成后，`epntool flash` 会在等待 BMC 启动期间重发结束维护帧，
+APP USB 枚举后使用 `epntool verify` 单独回读所选 NAND 镜像并检查 `boot_ready`。
+烧录命令要求当前目录为 Buildroot 根目录，
 使用 `output/images`，先执行 `--dry-run`；`monitor` 提供 APP/BMC 分屏，
-`usb` 原样转发 usbaiohost，`uop` 进入 FEL 并注入桥接。
+`usb sid` 读取 D1s 和 C3 标识，其他 `usb` 命令转发给 usbaiohost，`uop` 进入 FEL 并注入桥接。
 `sync-apps` 重建并 USB 上传当前 local.mk 用户态 OVERRIDE 包（srgnvdec、
-epass_drm_app、epass_applications、usb_aio_handler），不涉及 BMC/touch。
+epass_drm_app、epass_applications、epass-remote-disp、usb_aio_handler），不涉及 BMC/touch。
 BLE 默认扫描后交互选择，也支持 `--mac`。完整用法、主机依赖及无 BLE
 路径见 [epntool 说明](package/epntool/README.md)。
 
@@ -90,21 +161,27 @@ BLE 默认扫描后交互选择，也支持 `--mac`。完整用法、主机依�
 `verify` 只读比较 APP NAND 与镜像的 SHA-256，排除 BMC/touch/data。
 设备操作加入进程互斥，USB/FEL/OTA 模式切换保守使用全局传输锁。
 
+板端 `S99usbaio` 在主程序就绪后监护 `usb_aio_handler`。进程退出时记录状态码，等待两秒后重启，电脑端重新枚举后可发起新的 USB 命令。`S99usbaio stop` 会同时停止监护进程和服务。
+
 ## 当前构建与仓库关系
 
 本仓库维护 D1s Linux/U-Boot 补丁、设备树、根文件系统、固件包和刷写工具。
-BMC 与触控固件分别维护于 `rhodesepass/bmc_fw`、`rhodesepass/tp_fw`；三个
-仓库独立提交，通过 Buildroot Git 包关联，不使用 submodule 或本地目录隐式依赖。
-两个固件包均从远端 Git 获取，版本由各自包配方中的提交号锁定。
+BMC 和触控固件分别维护于 `rhodesepass/bmc_fw` 和 `rhodesepass/tp_fw`。
+各组件由包配方锁定完整 Git 提交。应用和 USB 的 Next 分支是 `eprv`，主程序的 Next 分支是
+`libsrgnvdec`。三者都从 F1C 的原始历史分出。更新配方前先推送组件并确认提交在对应分支上，
+保留 F1C 的分支、标签和配方。已配置的开发树可用
+`make BR2_PACKAGE_OVERRIDE_FILE= epass_applications epass_drm_app usb_aio_handler`
+跳过 `local.mk` 验证锁定版本。
 
-BMC 的有屏救援由 Buildroot 内置的 `uopbridge` 包构建，再嵌入 ESP 应用。
-FEL 串口桥和有屏救援镜像都安装到 `output/images/uopbridge/`。
+从 Buildroot 根目录执行 `make srgnboot`，正常首级生成在 `output/images/srgnboot.bin`，
+供 BMC 嵌入和主机 FEL 初始化。执行 `make uopbridge`，USB 串口桥和齿轮救援镜像
+生成在 `output/images/uopbridge/`。BMC 应用内嵌正常首级与齿轮救援镜像。
 见 [BMC 固件包说明](package/epass-bmc-firmware/README.md)。
 
 `host-wch-riscv-toolchain` 从触控固件所用的 WCH 工具链归档安装 GCC 和 WCH
 OpenOCD。OpenOCD 和配套配置在 `output/host/opt/wch-riscv-toolchain/openocd/bin/`，
 可通过 `uopbridge` 烧录触控固件并完整回读。烧录仅选择 ePass 桥的 USB
-序列号与位置。同一桥也支持 MounRiver Studio 2 的 CH32V006 烧录。 [uopbridge 烧录说明](package/uopbridge/src/README.md)
+序列号与位置。同一桥也支持 MounRiver Studio 2 的 CH32V006 烧录。 [uopbridge 烧录说明](../uopbridge/README.md)
 
 ```sh
 make epass_next_defconfig
@@ -119,8 +196,7 @@ make O=/absolute/path/to/epass-next-build BR2_PACKAGE_OVERRIDE_FILE= -j8
 ```
 
 产物位于 `output/images/`；USB 使用 `flasher/flash.py`，无线升级使用
-`flasher/ota.py`，先加 `--dry-run` 核对更新范围。默认不更新 WCH/ESP，需分别
-指定 `--wch`、`--esp`；完整说明见 [FLASHING.md](FLASHING.md)。
+`flasher/ota.py`，先加 `--dry-run` 核对更新范围。默认保留 BMC，使用 `--esp` 选择 BMC 更新；完整说明见 [FLASHING.md](FLASHING.md)。
 
 先测试并推送组件源码，再更新 Buildroot 包配方中的提交号并构建。版本变更时，
 Buildroot 会使用新提交对应的下载归档。发布清单记录固件的 Git 提交号，产物通过长度、

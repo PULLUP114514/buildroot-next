@@ -1,3 +1,159 @@
+srgncity 出厂 QC
+------------
+构建入口为 make epass-factory-qc，成品在 images/epass-srgncity-qc.zip。
+加载输出树的 host/environment-setup 后，epntool qc 直接使用这个 ZIP，
+参数与包内的 python3 qc.py 相同，默认报告目录为调用目录下的 qc-reports/。
+Filesystem images 中的 BR2_TARGET_EPASS_FACTORY_QC 默认关闭，启用时 world
+也生成此 ZIP。独立 QC 内核、ESP-IDF 构建树和临时产物在输出目录的 factory-qc/。
+EPASS_QC_REFERENCE_DIR 选择已完成发布的镜像，仅影响已安装分区的只读哈希比对。
+factory-qc/ 使用 srgnboot 的带 SRAM 诊断回执的 DDR 入口、独立 initramfs 内核、
+内含 BOE 面板参数的 srgncity 设备树。
+默认通过本机 DRM 屏幕和 evdev 输入完成交互；480×480、60 帧 HEVC 片段由
+Cedrus 解码后逐帧写入 NV12 扫描缓冲，自动计数和操作员目视判定分别记录。
+耳机页滑过整条滑条后，每秒交替播放左低音、右高音，并显示当前声道。
+工位通过 FEL 下发并在同一 USB 端口使用 CDC ACM 测试。构建、测试范围和
+结果口径见 factory-qc/README.md。
+右侧滑条坐标 X=0～1023 映射到 720×1280 屏的 Y=0～640。C3 的 RAM 程序扫描
+附近 BLE 广播，并配合 D1s 测量两者的相对频偏。两项同屏显示，正值表示 C3 更快。
+报告的 xtal_ppm 状态 MEASURED 表示已取得读数，频偏数值仅供比对。
+板端确认退出或主机请求退出后进入保留报告的
+结束态；C3、CH32 的停测回执由临时程序返回，整个流程不复位至板载系统。
+
+日期和时间
+----------
+Linux 补丁 0045 通过现有 BMC SPI 控制点提供 time_status 与设时命令。S01app
+启动 epnbmc time-sync，首次收到有效时间及校时版本改变时更新 CLOCK_REALTIME，
+通过 /run/epass-time 向两套界面发布状态与 UTC 偏移。完全掉电后 C3 丢失计时，
+保存在 NVS 的自动校时开关在重新上电后仍有效。
+主机可运行 epntool sync-time 通过 BLE 校时，--usb 切换到 USB。--force 仅对本次
+校时跳过自动校时开关，可附带 ISO 8601 日期时间。
+
+srgnboot 仿 BIOS 启动画面
+------------------------
+R0.5 BOE 屏默认显示黑底点阵文字，左上角显示设备型号、芯片型号、DDR2、SPI1 NAND 型号
+和 SID。右上角在 RHODES megatrends 下分行显示 srgnboot v0.1 和 R.I.Eng.Dept 1097。
+正常启动交接前，左侧显示设备树、OpenSBI、内核三个 FIT 容器向上取整的 KiB 数，
+以及即将跳转的 OpenSBI 入口地址。触控板在 I²C 和 SWIO 均未
+回应时在板子信息下方显示两行仿 BIOS 提示，然后继续启动。已上传且校验有效的
+C8 图照常显示在屏幕中央。
+
+底部 80 行显示四段黄色进度条。srgnboot 从 Loading FIT 走到 FIT loaded，
+OpenSBI 冷启动完成设备树修正时点亮 Runtime ready，Linux 在 core_initcall
+点亮 Kernel online。内核成功装入 PID 1 的 /preinit 后，点亮 userspace 下的
+Init loaded 并清除页脚地址。若原生显示提前回收了启动缓冲，PID 1 更新自动跳过。
+设备树传递页脚范围和各阶段的隐藏色索引，未交接屏幕时跳过。
+部署整套显示需同时更新 BMC 应用内嵌的 srgnboot、opensbi 和 boot 分区。
+
+按键启动时，srgnboot 打开开机图背光后通过 SPI0 通知 BMC，松键即可继续启动。
+BMC 在松键消抖完成时仍未收到通知就取消本次开机。srgnboot 报告开机图不可用时，
+按满 1 秒可松键。持续按满 5 秒仍进入救援。更新 BMC 应用即可部署。
+
+有线及无线副屏系统包（2026-12-02）
+-----------------------------
+epass-remote-disp 安装 /usr/bin/epass-remote-disp 和
+/usr/share/epass-remote-disp/drivers.iso。插入 USB 后由主程序的
+USB 模式选单启动 --usb。应用列表的「无线副屏」启动 --wifi。
+手机管理器通过 BLE 请求启动 --wifi-managed，管理热点关闭后自动退出。
+Windows EXE 由 host-upx 压缩，原厂驱动作为独立 RCDATA 资源内置。
+设备端直接向 CD-ROM LUN 提供 ISO，无需在 D1s 上展开到 tmpfs 或数据卷。
+ISO 根目录包含 epass-cast.exe、epass-cast 和 README.md。
+
+R0.5 可替换 C8 开机图（2026-11-30）
+---------------------------------
+发布构建把板级 logo/boot-logo-480.rgb565.gz 转成独立的 boot-logo.c8.gz。
+epntool flash 默认经 USB 把它写入 ESP 的 boot_logo A/B 槽，写后回读，
+并在 APP 恢复时核对 SRAM 中的 eGON 长度和 checksum。--only logo 单独
+更新此分区，--no-logo 保留已有图。更新 BMC 应用仍须显式选择 --bmc。
+
+ESP 的 0x320000..0x39ffff 为启动图区域。上位机通过鉴权 Wi-Fi API 写入一个
+gzip 成员，最大 65,536 字节。解压内容依次为 256 项小端不透明 ARGB8888
+调色板和 480×480（230,400 字节）C8 索引。srgnboot 按 1:1 在 720×1280 面板中央绘制。
+原 BOE 图已裁去纯黑外沿，品牌图仍占面板中央 360×358。更新写非活动槽，回读校验，最后提交记录。
+记录缓存组合 eGON 的长度、32 位累加和及对应固件身份。BMC 按页从当前
+srgnboot 和所选资产响应 SPI0，D1s 复用 BootROM 已经放入 SRAM 的压缩图。
+
+首级和 NAND 的设备树 FIT 都不携带原开机图。Logo 为空或解压校验失败时，
+首级绘制自带的 BIOS 启动画面，旧全屏资产留在原槽。栈从 0x3e000
+起预留 8 KiB；打包时检查实际 ELF 的 BSS、资产尾部、1 KiB 对齐后的镜像
+长度和 BROM 最后一次 2 KiB 页读的边界。
+
+CLUT 在 0x43a00c00，C8 像素从 0x43a01000 开始，行距为 720 字节。
+DE2 UI1 的格式为 0x1b，硬件 CLUT 在 0x05103400。首级在图层生效后打开
+写窗口、写满 256 项、关闭窗口，等待一帧后开背光。DT 将 0x43a00000
+起的 0xe2000 字节保留并做 IOMMU 恒等映射。该索引画面由 ePass 私有
+framebuffer 节点描述。sun8i-mixer 从保留区读入实际调色板，硬件继续
+扫描原图，直到第一笔带可见图层的原生提交。Linux 补丁 0048 检查原生
+寄存器写入已替换旧缓冲地址或关闭旧图层，等待后续两次 TCON0 帧完成中断，
+撤销并刷新启动 IOMMU 恒等映射，再将 226 页（904 KiB）还给页分配器。
+成功时内核记录 "Reclaimed 904 KiB from the boot framebuffer"。没有完成
+原生切换，或 IOMMU 撤映射与刷新失败时，保留这些页。
+
+srgncity 正常启动和维护
+---------------------------
+Buildroot 的 srgnboot 包生成 output/images/srgnboot.bin，uopbridge 包生成 USB 桥和
+齿轮救援镜像。ESP 应用内嵌正常首级和救援镜像。正常上电时 D1s BootROM
+从 SPI0 读取 eGON，srgnboot 检查 BMC 更新状态，使用 eGON 中的 bootinfo，
+按 srgncity 的固定配置点亮 BOE 面板。首级从 BMC 按需读取 CH32 固件，核验后更新触控。
+再从 boot 分区加载 fdt-srgncity，将 BMC NVS 中的型号写入设备树根节点 model，
+将 opensbi.itb 中的固件和解压后的内核分别加载到
+0x40000000、0x40200000。Linux 最终设备树在 0x42000000，启动帧缓冲位于
+0x43a00000。独立 OpenSBI 占 0x40000 起的 1 MiB。分区起始地址见下文 Flash layout。
+
+USB 主机从 FEL 启动 srgnboot 的 DDR 初始化入口，再下发完整 u-boot.itb。
+无线维护由 BMC 接收同一 FIT，srgnboot 校验成功后在 RAM 交接给 U-Boot。
+USB 日常更新默认写 opensbi、boot、rootfs；无线默认写 boot、rootfs。
+两者均可显式更新 BMC 应用，含触控固件。USB 的 --only 选择 DFU 分区。
+ESP 新机工厂清单安装 bootloader、分区表、OTA 元数据和含 srgnboot 的应用。
+仅写 NAND 时，DFU 结束后由 U-Boot 直接通知 C3 冷启动。组合刷写时，主机在首次 FEL
+阶段将桥预装到 DDR，DFU 结束后由 U-Boot 校验并进入桥的 S 模式入口。
+外设烧录完成后，主机会在等待 APP 枚举期间每隔 4 秒重发结束维护帧，覆盖
+BMC 的默认启动延迟。两次发帧后仍停在串口桥时，主机复位 BMC 一次，再等
+4 秒继续发帧，直至 APP 枚举或超时。
+
+R0.5 BMC 文件传输（2026-11-30）
+--------------------------------
+0041 和 0042 配合新版 BMC 与 epass-tools。epnfiles 独占打开权限为 0600 的
+/dev/epass-bmc-files，一次系统调用传递一笔完整文件请求或回复。短帧按实际
+字节数传输。高速后端的逻辑帧上限为 12288 字节，每片最多有 4032 字节数据。
+控制与小帧使用 24 MHz，大帧使用 32 MHz。Linux 逐片提交，片选恢复间隔为
+80 µs。系统启动和 Linux 上线后的文件操作均由 D1s 提供 SPI0 时钟。
+
+root 在设备上用 epnbmc control file-bench 启动测试，完成后从
+/sys/class/power_supply/epass-bmc/ 读取 file_bench_status、
+file_bench_write_samples、file_bench_read_samples 及 file_burst_errors。
+状态查询本身会占用控制 SPI，正式测量只在计时区间结束后查询。
+BMC 与 Linux 需要配套构建。发布时使用 epass-bmc-firmware 包锁定的源码。
+
+R0.5 首帧启动路径（2026-12-06）
+--------------------------------
+正常开机由 srgnboot 留下正在扫描的 C8 图层。BOE 面板、D-PHY、TCON、
+混合器和 sun4i-drm 随内核注册。首个可见图层为 YUV 视频时，驱动将 VI0
+路由到下层 pipe 0，保留 UI1 overlay 0 原有开机图、文字及色表，路由到
+上层 pipe 1。每个 TRI_FINISH 降低一次 UI 全局 alpha，18 次刷新后关闭
+启动层，再等两帧回收 904 KiB。淡出期间 VI 可以继续换帧；首帧保持时
+动画也由面板刷新推进。原生 UI 优先接管时立即使用应用提供的图层。
+S01app 检测到卡时直接挂载 SD，同时检查应用目录；首次向导及主程序
+仍在 SD 挂载尝试结束、检查完 DSI connector 后启动。播放中按应用的退出码
+请求重新挂载时仍执行完整卸载与挂载。preinit 仅在修复 data 分区时挂载 sysfs。
+启动脚本与显示驱动应分别打入配套的 rootfs 和 boot 镜像。
+正常启动时 srgnboot 对 MBUS 端口 4 的配置寄存器 0x03102250 读改写，
+将视频引擎的 QoS 字段 [3:2] 设为 3。该设置随包含 srgnboot 的 BMC 固件更新。
+可写 data 卷在 preinit 中以 bulk_read 挂载。ClosureEP 720×1280/60 的
+冷启动中，解码线程会连续读取同一文件的压缩采样，UBIFS 可合并相邻页的读取。
+只读系统卷沿用原挂载选项。
+S10mdev 保留 netlink 热插拔和设备节点权限初始化。已装内核模块只需要
+USB 总线冷插识别时，它从 USB sysfs 读取 alias；遇到其他总线或缺少模块
+索引时，仍遍历完整 sysfs 处理冷插。
+preinit 将 procfs 随 devtmpfs 移入新根。BusyBox init 按 fstab 挂好 /run、
+/tmp、/sys 等文件系统后启动 S01app。守护进程运行时，init 继续准备全局
+设备链接、交换空间、主机名和 rcS 服务。仅这次 rcS 调用跳过已经启动的
+S01app，手工调用 rcS 仍按名称顺序执行所有启动脚本。
+C906 板级配置按实测选择高效标量非对齐访问，省去每次启动定时比较。
+正常启动时首级与 BMC 通过 SPI0 协商 500000 baud；维护、FEL 和协商
+回退沿用 115200。getty 继承内核已设置的速率。
+该内核的模块目录为 /lib/modules/7.1.6-epass1。上一版系统曾放入可写层的
+7.1.6 模块和 depmod 索引仍可保留，新内核按自己的 release 查找匹配模块。
+
 Building
 --------
   make epass_next_defconfig
@@ -21,11 +177,10 @@ Flash layout
 of erase blocks.
 
   0x0000000  boot0    256K  reserved legacy SPL copy (BROM now reads BMC)
-  0x0040000  uboot      1M  u-boot.itb (OpenSBI fw_dynamic + U-Boot proper)
-  0x0140000  bootenv  128K  one erase block, so a rewrite is one erase
-  0x0160000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
-  0x0B60000  rootfs    28M  ubi0, one 24M read-only volume
-  0x2760000  data    88.6M  ubi1, rootfs_data
+  0x0040000  opensbi    1M  opensbi.itb
+  0x0140000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
+  0x0B40000  rootfs    28M  ubi0, one 24M read-only volume
+  0x2740000  data    88.75M  ubi1, rootfs_data
 
 The same table appears in three places and nothing checks that they agree:
 the Linux board dts, the U-Boot board dts and post-image.sh.
@@ -66,15 +221,13 @@ The root is an overlay assembled by /preinit (init=/preinit), ported from
 the F1C board minus its SD path:
 
   lower    the read-only UBIFS the kernel mounted from ubi0
-  upper    on ubi1:rootfs_data, the separate data partition
-  work     likewise
+  upper    /overlay/system/current/upper on ubi1:rootfs_data
+  work     /overlay/system/current/work
 
-So the running system is writable while nothing ever writes to the system
-volume. preinit rebuilds the data partition in place if it will not mount --
-first flash, migration leftovers, damaged media -- which factory-resets the
-data and leaves the system alone; only a second failure is fatal. It also
-honours a .factory_reset flag in the upper, which has to be handled here
-because once the overlay is up the running root *is* that overlay.
+On a change of rootfs-id, epass-layout retires the old writable layer.
+User data lives in /overlay/persist and installed software in /overlay/packages.
+An unavailable data volume stops boot without formatting the partition.
+See docs/ota-and-packages.md in the eprv workspace.
 
 The kernel does not carry an initramfs. It did during bring-up, when the
 NAND was not fitted and UBI was unreachable, but an embedded initramfs *is*
@@ -91,12 +244,14 @@ through rcS in name order:
 
   S00zram     16M of compressed swap
   S00sdsetup  first-boot growth of an SD-booted rootfs, and the share partition
-  S01app      the app supervisor: picks app_720 or app_360 by the panel's
-              compatible, mounts the card, restarts the app forever and acts
+  S01app      the app supervisor: starts the 720p epass-drm-app,
+              mounts the card, restarts the app forever and acts
               on the exit code it asked to be restarted with
   S02sdwatch  the pulled-card daemon, for when the root filesystem is the card
   S99usbaio   usb_aio_handler, held back until the app is up so the gadget
-              enumeration does not race it for display and storage
+              enumeration does not race it for display and storage. The
+              supervisor logs child exit status and restarts it after two
+              seconds. The stop action shuts down both processes.
 
 S01app prepares /root/.epass (0700) before starting applications. This
 directory holds the UI settings, last file-browser directory, operator order,
@@ -155,10 +310,8 @@ Flashing
   ./flash.py                       keep user data
   ./flash.py --wipe                factory reset as well
   ./flash.py --scrub               and wipe the factory bad block markers
-  ./flash.py --rev n0.2 --screen boe_035
 
-This is the normal path and it needs nothing but xfel and dfu-util. See "The
-Mostima flashing mailbox" below for what it actually does.
+This is the normal path and it needs nothing but xfel and dfu-util. See "Board identity and maintenance" below for what it actually does.
 
 If U-Boot itself is too broken to come up and serve DFU, fall back to writing
 the chip directly from FEL:
@@ -199,6 +352,15 @@ kernel default and U-Boot command line reserve zero CMA. This lets DRM
 and V4L2 consume contiguous IOVAs backed by ordinary pages.
 Quick Start checks the display mixer's IOMMU group type. It warns when
 CmaTotal is zero and the mixer has no translated DMA domain.
+
+补丁 0038 处理换片时 DE 和 Cedrus 缓冲共享同一 1 MiB 页目录的情况。
+局部解除映射只清对应的 PTE，二级页表留到 domain 销毁时释放。扩展失效范围
+跨过 32 位 IOVA 上界时，驱动改为刷新全部 TLB 和页表遍历缓存，避免结束地址回绕。
+R0.5 先用原 NAND U-Boot 从 RAM 验证 Linux #3，再更新 BOOT 中从 0x100000
+起的内核 FIT。读回 SHA-256 为 1d45cccf58abfc47e6c373c9f6921a2544da7891a6e78213668dde6cd950ced6。
+NAND 重启后复测同一份 720×1280 H.264 开场，启动和两次手动切换的描线段
+最长可观测换帧间隔分别为 35.2、34.7、34.8 ms。内核未报告页表错误、Cedrus
+超时或 OOM。这组数字来自 DRM 平面采样，包含查询延迟。
 
 Firmware scanout uses physical addresses. U-Boot patch 0010 describes
 the splash framebuffer to Linux as an identity-mapped IOMMU region,
@@ -273,6 +435,10 @@ Missing/unsupported audio and PCM errors fall back to silent playback.
 The TinyALSA package also installs attributes.h, required by its public
 pcm.h but missing from the original Meson install list.
 
+Opening an MP3, WAV or FLAC file launches /app/music_player/music_player.
+It plays the containing directory in filename order using TinyALSA, with
+album art and synchronized lyrics from track metadata or adjacent files.
+
 The codec is one IP in two halves: the digital DAC/ADC and its FIFOs at
 0x02030000, driven by sun4i-codec, and the analog side -- PGA, headphone
 amp, mic bias -- at 0x02030300, driven by sun20i-d1-codec-analog. The dts
@@ -321,178 +487,23 @@ Known gaps
   PLIC: arch/riscv/Kconfig selects both unconditionally, so they cannot be
   switched off without patching it.
 
-Board identity: revisions, screens, and the bootenv partition
--------------------------------------------------------------
-One firmware image runs on every ePass Next. What differs between two boards
-is recorded on the board itself, in the bootenv partition: a plain text
-env.txt that U-Boot imports before it decides anything.
+Board identity and maintenance
+------------------------------
+BMC supplies bootinfo in the first page of the srgnboot eGON image. srgnboot
+selects the base DTB and panel overlay and appends extracmd to /chosen/bootargs.
+Linux exposes the BMC data as /proc/device-tree/chosen/srgn,bootinfo.
+The FEL host sends Mostima_ followed by one byte each for boot type and flags.
+The RAM U-Boot offers opensbi, boot and rootfs via DFU. Use --wipe when
+migrating from the previous partition map. See the workspace flashing guide.
 
-  device_rev=n0.2
-  screen=boe_035
-
-device_rev names a hardware revision. "n" is Next, as against "p" for the
-prev-generation F1C boards, whose revisions run p0.1 upward -- the two
-generations share a flasher and a device manager, so the letter is what keeps
-their revision numbers from colliding. screen names the panel; boe_035 is the
-same 3.5" BOE part the F1C boards use.
-
-bootenv is not U-Boot's environment. The environment itself is
-CONFIG_ENV_IS_NOWHERE: compiled in, never written back, identical on every
-board. That is deliberate. If the environment were writable, a board's
-identity and its boot logic would live in the same place, one "saveenv" could
-destroy either, and recovering a board would mean knowing what its
-environment used to say. Keeping them apart means the boot logic is a
-property of the firmware and the identity is a property of the board, and
-reflashing can rewrite one without touching the other.
-
-Device trees: four layers
--------------------------
-The tree the kernel gets is assembled at boot from up to four pieces, matching
-the F1C boards:
-
-  base       devicetree/linux/base/devicetree-<rev>.dts   one per revision
-  screen     devicetree/linux/screen/<panel>.dts          the panel
-  interface  devicetree/linux/interface/<name>.dts        optional
-  ext        devicetree/linux/ext/<name>.dts              optional
-
-The base is a full tree; the other three are overlays. mkdt.sh compiles them
-all into dtbs.itb, and generates the FIT source from whatever is actually
-present -- adding a panel is dropping a .dts in screen/ and rebuilding,
-nothing else. dtc gets -@ so the base carries __symbols__; without it the
-overlays' &panel and &backlight references have nothing to resolve against
-and "fdt apply" fails.
-
-The layering happens in U-Boot, not in the kernel and not at build time:
-
-  imxtract dtbs.itb fdt-base-n0.2     -> dtbaddr
-  fdt apply fdt-screen-boe_035
-  fdt apply fdt-iface-<each>          from ${interface}, if set
-  fdt apply fdt-ext-<each>            from ${ext}, if set
-
-It has to be U-Boot because the revision is only known once bootenv has been
-read, and it has to be at boot rather than at flash time because the same
-image is written to every board.
-
-The base layer holds everything true of the revision regardless of what is
-plugged into it: memory, regulators, the PMIC, pinctrl, the SPI NAND and its
-partitions, the display engine and DSI host, the video engine, the backlight
-PWM, the key GPIOs, and the panel node stripped down to reset-gpios and its
-supplies. The screen overlay fills in the rest of the panel -- compatible,
-backlight, rotation. So a panel swap is one file and never touches the base.
-
-U-Boot has its own, separate tree: devicetree/uboot/sun20i-d1s-epass-next.dts,
-minimal by design -- console UART, SPI NAND with the partition table DFU
-derives its alt settings from, USB for the flashing mailbox, and the CLINT
-node OpenSBI needs for its timer. It is not carried as a patch: buildroot
-copies it into arch/riscv/dts/ at build time
-(BR2_TARGET_UBOOT_CUSTOM_DTS_PATH), so a dts edit takes effect with plain
-"make uboot-rebuild", no dirclean. sync-patches.sh keeps it in step with the
-u-boot working tree the same way it regenerates the patches.
-
-The boot state machine
-----------------------
-bootcmd in uboot.env, in order:
-
-  mtdinit      force the SPI NAND to probe. Driver model probes on demand and
-               nothing has asked for it yet, so without this the partitions do
-               not exist and "mtd read boot" fails with -ENODEV.
-  load1env     read the Mostima mailbox; flash the board if that is why we are
-               here; then import bootenv, defaulting rev and screen if it is
-               blank so that a freshly flashed board still reaches a prompt
-  loaddtbs     read dtbs.itb, extract the base tree for this revision
-  applyscreen  layer the panel overlay; a missing one is not fatal, the board
-               just comes up headless
-  applyiface   ) space separated lists from bootenv, normally empty
-  applyext     )
-  loadkernel   read kernel.itb over the dtbs bundle at the same address --
-               which is why loaddtbs must finish extracting first
-  setbootargs  build the command line
-  bootm        inflate and go
-
-Anything that cannot be recovered from runs failsafe, which stops at the
-prompt rather than resetting: a board that reboot-loops is harder to rescue
-than one sitting still, and this one has a FEL button.
-
-All offsets into the boot partition are relative to the partition, so the MTD
-layer's bad-block skipping keeps them true. The F1C boards address the raw
-device instead and have to scan for the kernel FIT header.
-
-The Mostima flashing mailbox
-----------------------------
-flash.py does not write the SPI NAND from the host. It runs U-Boot on the
-board and lets U-Boot do it, which is both much faster over USB and the only
-way the board can be told who it is.
-
-  1. Load the SPL over FEL with its eGON magic altered from BT0 to FEL, so it
-     brings up DRAM and returns to the BROM instead of chaining onward. xfel
-     has no built-in DDR init for the D1s; this is that step.
-  2. Write the mailbox to DRAM, then OpenSBI, U-Boot, the U-Boot dtb and a
-     fw_dynamic_info saying "next stage is U-Boot, S-mode".
-  3. Jump via a seven-instruction shim. flash.py assembles it itself, so
-     flashing needs no cross toolchain -- only xfel and dfu-util.
-
-     The tree handed to OpenSBI must be the one appended to the U-Boot image,
-     not a copy of it. OpenSBI stamps its own PMP memory reservations into
-     whatever tree it is given, and U-Boot later copies them out of *its own*
-     fdt into the kernel's -- riscv_fdt_copy_resv_mem_node(gd->fdt_blob,
-     blob). Point OpenSBI at a separate copy and the reservations are silently
-     lost: the kernel then sees one unbroken 64M instead of two ranges either
-     side of a 384K hole, and faults as soon as it allocates inside OpenSBI's
-     region, which PMP denies S-mode entirely. Booting from flash never hits
-     this, because there the SPL hands OpenSBI the tree that came with U-Boot
-     in the first place.
-  4. That U-Boot's bootcmd runs mstmchk, finds the mailbox, writes the
-     identity to bootenv, honours the wipe flags, and serves DFU.
-  5. Four images go down in one DFU session. DFU_DETACH at the end makes
-     U-Boot leave DFU, and bootcmd resets the board.
-
-Mailbox layout, byte for byte the same as the F1C generation so that one
-host-side flasher drives both:
-
-  0x00  8  magic "Mostima_"
-  0x08  1  boot type: 1 = NAND flow, 2 = SD flow
-  0x09  1  flags
-  0x0a  2  padding
-  0x0c  4  u32 LE length of the env payload, including its NUL
-  0x10  n  env text for "env import -t", e.g. device_rev= / screen=
-
-Boot type 2 is reserved and unimplemented here: this board has no card slot
-fitted. The number is kept anyway so the two generations do not disagree
-about what 2 means when the slot arrives.
-
-Flags, handled by mstm_prep:
-
-  0x01  wipe user data. Flashing normally leaves the data partition alone,
-        which is what makes a full reflash a data-preserving upgrade.
-  0x02  full-chip force erase and bad block rescan. Wipes factory bad block
-        markers along with everything else and lets them be rediscovered from
-        the erase results. Implies 0x01. This also erases boot0, uboot and
-        bootenv -- U-Boot is running from DRAM at that point and the DFU run
-        rewrites them, but an interruption in between means FEL recovery.
-        Unlike the F1C generation this needs no U-Boot patch: 2026.07's
-        nanddev_erase() already drops the BBT entry and erases anyway, and a
-        block whose erase fails keeps its on-chip marker, so the table rebuilds
-        itself correctly on the next attach.
-
-U-Boot zeroes the magic once it has consumed the mailbox, so a plain reboot
-does not walk back into the flashing path.
-
-Where the mailbox goes is not arbitrary. It has to survive from the FEL write
-until bootcmd reads it, which rules out most of DRAM:
-
-  0x40000000  OpenSBI, up to _fw_end at 0x40045000, PMP-protected
-  0x40100000  the mailbox. This hole is structural -- OpenSBI cannot grow into
-              it and the kernel's load address is above it
-  0x40200000  the kernel
-  0x41000000  the FIT/dtb/env scratch addresses from uboot.env
-  0x42e00000  U-Boot proper, 0x43e00000 its pre-relocation stack
-  0x44000000  top of DRAM. U-Boot relocates itself to just below here, which
-              is why the mailbox cannot simply live at the end
-
-CONFIG_MSTMCHK_ADDR in the U-Boot defconfig and mstmaddr in uboot.env both
-carry this address and have to agree.
-
-DFU offers four alt settings: spl, uboot, boot, rootfs. bootenv is not one of
-them -- it comes from the mailbox, so the flasher cannot contradict the
-identity it just declared. data is not one either: it belongs to the user, and
-mstm_prep is the only thing allowed to touch it.
+epnetwork
+---------
+D1s uses the root-only epass-bmc/network_request attribute from Linux patch
+0046 for the Wi-Fi scan, connection status and HTTP request path. The library
+locks complete multi-command exchanges. The C3 handles IP and HTTP, with one
+plain GET in flight and a 4096-byte response limit. The shell owns provisioning and flight mode.
+STA trials disconnect after DHCP. Applications acquire a saved STA or a
+temporary AP through epnetwork and release their own session on exit.
+Manual wireless display offers both modes. Managed display uses the
+phone's existing hotspot. The waiting page shows the AP/STA pairing QR. C3 issues one-time tickets and serves POST /v1/pair,
+whose credentials grant status and display access only.

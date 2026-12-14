@@ -1,6 +1,4 @@
-See board/rhodesisland/epass-next/readme.txt for the current state of the project, and update it as you make changes.
-
-Also update the README.md file with the current state of the project, after each major change.
+在 eprv 工作区开发时，遵循[顶层开发约定](../AGENTS.md)。构建配置、包职责、镜像布局和维护流程的变更同步更新[工作区开发手册](../docs/README.md)对应主题，删除被取代的说明。若改动影响本仓库已有的使用说明，同时更正相关段落。
 
 ## 提交前检查
 

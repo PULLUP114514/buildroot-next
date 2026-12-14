@@ -1,7 +1,23 @@
 # ePass 烧录
 
-源码和完整说明已移至 [flasher/](flasher/README.md)。
+R0.5 通过 ESP 应用内嵌的 `srgnboot` 启动 Linux。USB 刷机使用
+`output/images/srgnboot.bin` 初始化 DDR。USB 和无线维护共用主机临时下发到
+RAM 的 `output/images/u-boot.itb`。
 
-- USB 首次/完整系统烧录：`python3 flasher/flash.py`。
-- BLE/Wi-Fi 升级：`python3 flasher/ota.py`。
-- rootfs OTA 更新只读 lower，保留可写 overlay；目前没有独立 overlay OTA 安装路径。
+- `epntool flash` 默认更新 D1s 的 opensbi、boot、rootfs，并把发布包中的
+  `boot-logo.c8.gz` 写入 ESP 的 `boot_logo` 分区，替换设备当前的开机图。
+  `--no-logo` 可保留自定义图，`--only logo` 只更新开机图。
+  `--only boot rootfs` 只选择这两个 DFU 分区。平台为 `srgncity`，面板由设备树确定。
+- 仅写 NAND 时 DFU 完成后直接启动系统。同时更新 ESP 或 Logo 时，DFU 直接切换到预装的外设桥。预检会显示实际选用的路径。
+- USB DFU 默认允许高速（`--dfu-speed hs`）。若枚举不稳定或传输中断，
+  用 `epntool flash --dfu-speed fs` 限制为全速（12 Mbps），其他刷写选项照常组合。
+- `epntool ota-ble` 和 `epntool ota-wifi --ap` 默认更新 boot、rootfs。
+- 首次切换到 srgncity 使用 `epntool flash --via usb --bmc --no-bmc-bl --only boot rootfs --model "ArkEPassNext R0.5"`（已有分区表和引导）。此后可单独用 `epntool model set "ArkEPassNext R0.6"` 修改型号，普通 OTA 保留 NVS。
+  CH32 固件由 BMC 携带，srgnboot 在启动时按版本检查并更新。
+- 空白 ESP 的首次安装使用 `output/images/esp/flash_args.json` 中的完整布局。
+  rootfs 内容变更时更换可写层，持久数据和已安装的 .eppk 软件 保留在 data 分区。
+- `epntool flash --factory --dry-run` 预检三芯片出厂重置。移除 `--dry-run` 后，
+  D1s NAND 执行 scrub 并重装系统，ESP NOR 和 CH32 主 Flash 全片擦除后重写。
+
+命令在 Buildroot 根目录执行。更多选项见 [epntool 使用说明](package/epntool/README.md)
+和 [底层维护工具](flasher/README.md)。
