@@ -1,0 +1,48 @@
+Subject: [PATCH] power: supply: epass-bmc: expose StreetPass unread counter
+
+BMC reply word 13 (byte offset 52) reports the number of unread StreetPass
+encounters queued in BMC RTC/flash storage so userspace can detect new
+encounters alongside periodic battery telemetry without polling ble_request.
+
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -140,6 +140,7 @@ struct epass_bmc {
+ 	u32 millivolts;
+ 	u32 capacity;
+ 	u32 ttf_encoded;
++	u32 pass_unread;
+ 	char version[33];
+ 	char control_reply[1024];
+ 	char network_reply[1024];
+@@ -233,6 +234,7 @@ static int bmc_exchange(struct epass_bmc *bmc, u32 op, const char *command)
+ 		bmc->millivolts = get_unaligned_le32(bmc->rx + 32);
+ 		bmc->capacity = get_unaligned_le32(bmc->rx + 36);
+ 		bmc->ttf_encoded = get_unaligned_le32(bmc->rx + 48);
++		bmc->pass_unread = get_unaligned_le32(bmc->rx + 52);
+ 		memcpy(bmc->version, bmc->rx + 64, 32);
+ 		bmc->version[32] = '\0';
+ 		bmc->updated = jiffies;
+@@ -357,6 +359,8 @@ static ssize_t bmc_attribute_show(struct device *dev,
+ 		ret = sysfs_emit(buf, "%u\n", bmc->epoch);
+ 	else if (!strcmp(attr->attr.name, "power_state"))
+ 		ret = sysfs_emit(buf, "%u\n", bmc->state);
++	else if (!strcmp(attr->attr.name, "ble_pass_unread"))
++		ret = sysfs_emit(buf, "%u\n", bmc->pass_unread);
+ 	else
+ 		ret = sysfs_emit(buf, "%u\n", bmc->ready);
+ 	mutex_unlock(&bmc->lock);
+@@ -1201,12 +1205,14 @@ static DEVICE_ATTR(bmc_version, 0444, bmc_attribute_show, NULL);
+ static DEVICE_ATTR(boot_epoch, 0444, bmc_attribute_show, NULL);
+ static DEVICE_ATTR(power_state, 0444, bmc_attribute_show, NULL);
+ static DEVICE_ATTR(boot_ready, 0644, bmc_attribute_show, boot_ready_store);
++static DEVICE_ATTR(ble_pass_unread, 0444, bmc_attribute_show, NULL);
+ 
+ static struct attribute *bmc_attrs[] = {
+ 	&dev_attr_bmc_version.attr,
+ 	&dev_attr_boot_epoch.attr,
+ 	&dev_attr_power_state.attr,
+ 	&dev_attr_boot_ready.attr,
++	&dev_attr_ble_pass_unread.attr,
+ 	&dev_attr_bmc_control.attr,
+ 	&dev_attr_network_request.attr,
+ 	&dev_attr_ble_request.attr,

@@ -1,0 +1,58 @@
+Subject: [PATCH] power: supply: report ePass backlight PWM in status requests
+
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -1,3 +1,4 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/backlight.h>
+ #include <linux/crc32.h>
+ #include <linux/delay.h>
+@@ -7,4 +8,5 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/random.h>
+@@ -109,4 +111,5 @@
+ 	struct spi_device *spi;
+ 	struct power_supply *psy;
++	struct backlight_device *backlight;
+ 	struct mutex lock;
+ 	struct delayed_work poll;
+@@ -175,4 +178,20 @@
+ }
+ 
++/* GET has no epoch input. Reserve zero for a missing backlight hint. */
++static u32 bmc_backlight_hint(struct epass_bmc *bmc)
++{
++	struct backlight_device *bl = bmc->backlight;
++	u32 pwm;
++	int level;
++
++	if (!bl)
++		return 0;
++	level = backlight_get_brightness(bl);
++	if (of_property_read_u32_index(bl->dev.parent->of_node, "brightness-levels",
++				       level, &pwm) || pwm > 255)
++		return 0;
++	return pwm + 1;
++}
++
+ /* The slave publishes replies asynchronously; zero frames never issue commands. */
+ static int bmc_exchange_data(struct epass_bmc *bmc, u32 op,
+@@ -193,5 +212,6 @@
+ 	put_unaligned_le32(sequence, bmc->tx + 8);
+ 	put_unaligned_le32(op, bmc->tx + 12);
+-	put_unaligned_le32(op == BMC_GET ? 0 : epoch, bmc->tx + 16);
++	put_unaligned_le32(op == BMC_GET ? bmc_backlight_hint(bmc) : epoch,
++			   bmc->tx + 16);
+ 	if (length) {
+ 		if (length > BMC_FILE_SIZE)
+@@ -1327,4 +1347,7 @@
+ 	if (ret)
+ 		return ret;
++	bmc->backlight = devm_of_find_backlight(&spi->dev);
++	if (IS_ERR(bmc->backlight))
++		return dev_err_probe(&spi->dev, PTR_ERR(bmc->backlight), "backlight lookup failed\n");
+ 	bmc->file_packet = kvmalloc(BMC_BURST_SIZE + BMC_FILE_ENVELOPE, GFP_KERNEL);
+ 	bmc->stream_buf = kvmalloc(BMC_STM_MAX, GFP_KERNEL);

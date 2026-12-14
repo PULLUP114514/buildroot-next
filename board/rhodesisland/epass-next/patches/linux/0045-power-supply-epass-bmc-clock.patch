@@ -1,0 +1,30 @@
+Subject: [PATCH] power: supply: expose ePass BMC clock controls
+
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -387,7 +387,9 @@ static ssize_t bmc_control_store(struct device *dev, struct device_attribute *attr,
+ 	if (strcmp(command, "otg-on") && strcmp(command, "otg-off") &&
+ 	    strcmp(command, "file-bench") && strcmp(command, "file-bench-cancel") &&
+ 	    strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
++	    strncmp(command, "date ", 5) && strncmp(command, "time ", 5) &&
++	    strncmp(command, "time-policy ", 12) &&
+ 	    strncmp(command, "wifi-sta ", 9))
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
+@@ -1105,6 +1107,7 @@ static DEVICE_ATTR(file_burst_errors, 0400, file_burst_errors_show, NULL);
+ 		.command = _command,						\
+ 	}
+ BMC_STATUS_ATTR(wifi_status, "wifi-status");
++BMC_STATUS_ATTR(time_status, "time-status");
+ BMC_STATUS_ATTR(file_bench_status, "file-bench-status");
+ BMC_STATUS_ATTR(file_bench_write_samples, "file-bench-write-samples");
+ BMC_STATUS_ATTR(file_bench_read_samples, "file-bench-read-samples");
+@@ -1123,6 +1126,7 @@ static struct attribute *bmc_attrs[] = {
+ 	&dev_attr_bmc_control.attr,
+ 	&dev_attr_file_burst_errors.attr,
+ 	&status_wifi_status.attr.attr,
++	&status_time_status.attr.attr,
+ 	&status_file_bench_status.attr.attr,
+ 	&status_file_bench_write_samples.attr.attr,
+ 	&status_file_bench_read_samples.attr.attr,

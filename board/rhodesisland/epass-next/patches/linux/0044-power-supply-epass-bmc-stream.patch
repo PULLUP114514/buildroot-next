@@ -1,0 +1,413 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: add ePass BMC display stream transport
+
+Upstream: Not applicable [board-specific ePass display stream transport]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -8,6 +8,7 @@
+ #include <linux/power_supply.h>
+ #include <linux/random.h>
+ #include <linux/reboot.h>
++#include <linux/sched/signal.h>
+ #include <linux/spi/spi.h>
+ #include <linux/unaligned.h>
+ #include <linux/uaccess.h>
+@@ -40,6 +41,16 @@
+ #define BMC_BURST_PIECES DIV_ROUND_UP(BMC_BURST_SIZE, BMC_BURST_CHUNK)
+ #define BMC_FILE_ENVELOPE 8
+ static_assert(BMC_BURST_CHUNK + BMC_BURST_HEADER + 4 <= BMC_BURST_STRIDE);
++#define BMC_EFS_MAGIC 0x31534645
++#define BMC_STM_MAGIC 0x314d5453
++#define BMC_STM_HEADER 32
++#define BMC_STM_MAX (BMC_BURST_SIZE - BMC_STM_HEADER)
++#define BMC_STM_BEGIN 1
++#define BMC_STM_DATA 2
++#define BMC_STM_END 3
++#define BMC_STM_POLL_ACK 4
++#define BMC_STM_FLAG_ACK BIT(0)
++#define BMC_STM_FLAG_NO_ACK BIT(1)
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+@@ -93,6 +104,7 @@
+ struct epass_bmc {
+ 	struct kref ref;
+ 	struct miscdevice files_dev;
++	struct miscdevice stream_dev;
+ 	struct spi_device *spi;
+ 	struct power_supply *psy;
+ 	struct mutex lock;
+@@ -100,6 +112,7 @@
+ 	u8 *tx;
+ 	u8 *rx;
+ 	u8 *file_packet;
++	u8 *stream_buf;
+ 	u8 *burst_tx[BMC_BURST_PIECES];
+ 	u8 *burst_rx[BMC_BURST_PIECES];
+ 	struct spi_transfer burst_xfers[BMC_BURST_PIECES];
+@@ -107,6 +120,18 @@
+ 	bool file_burst;
+ 	u32 file_serial;
+ 	u32 file_epoch;
++	bool stream_open;
++	bool stream_eof;
++	bool stream_boundary;
++	bool stream_reader_dirty;
++	bool stream_ack_ready;
++	bool stream_no_ack;
++	u32 stream_session;
++	u32 stream_epoch;
++	u32 stream_active_id;
++	u32 stream_pos;
++	u32 stream_len;
++	u32 stream_ack;
+ 	struct bmc_burst_errors burst_errors;
+ 	u32 sequence;
+ 	u32 epoch;
+@@ -663,6 +688,7 @@
+ {
+ 	struct epass_bmc *bmc = container_of(ref, struct epass_bmc, ref);
+ 
++	kvfree(bmc->stream_buf);
+ 	kvfree(bmc->file_packet);
+ 	kfree(bmc);
+ }
+@@ -716,7 +742,12 @@
+ 
+ 	mutex_lock(&bmc->lock);
+ 	bmc->file_serial = 0;
+-	ret = bmc->stopping ? -ESHUTDOWN : bmc_read_file_request(bmc, buf, &bmc->file_burst);
++	if (bmc->stopping)
++		ret = -ESHUTDOWN;
++	else if (bmc->stream_open)
++		ret = 0;
++	else
++		ret = bmc_read_file_request(bmc, buf, &bmc->file_burst);
+ 	if (ret > 0) {
+ 		if (capacity < ret)
+ 			ret = -EMSGSIZE;
+@@ -743,6 +774,8 @@
+ 	mutex_lock(&bmc->lock);
+ 	if (bmc->stopping)
+ 		ret = -ESHUTDOWN;
++	else if (bmc->stream_open)
++		ret = -EBUSY;
+ 	else if (!bmc->file_burst && count > BMC_FILE_SIZE + 4)
+ 		ret = -EMSGSIZE;
+ 	else if (copy_from_user(buf, in, count))
+@@ -771,6 +804,283 @@
+ 	misc_deregister(data);
+ }
+ 
++static int bmc_stream_notify_locked(struct epass_bmc *bmc, bool open)
++{
++	char cmd[40];
++	int ret;
++
++	ret = bmc_command(bmc, BMC_GET);
++	if (ret)
++		return ret;
++	if (open)
++		snprintf(cmd, sizeof(cmd), "stream-open %u", bmc->stream_session);
++	else
++		strscpy(cmd, "stream-close", sizeof(cmd));
++	ret = bmc_exchange(bmc, BMC_CONTROL, cmd);
++	if (!ret)
++		bmc->stream_epoch = open ? bmc->epoch : 0;
++	return ret;
++}
++
++static int bmc_stream_poll_locked(struct epass_bmc *bmc)
++{
++	u8 reply[BMC_STM_HEADER] = {};
++	const u8 *req;
++	size_t req_len;
++	bool burst = false;
++	u32 serial, sess, stream_id, payload_len, status = 0, flags = 0;
++	u16 op;
++	int ret;
++
++	if (bmc->stopping)
++		return -ESHUTDOWN;
++	if (bmc->stream_open && bmc->stream_epoch != bmc->epoch) {
++		ret = bmc_stream_notify_locked(bmc, true);
++		if (ret)
++			return ret;
++	}
++	ret = bmc_read_file_request(bmc, bmc->file_packet, &burst);
++	if (ret <= 0)
++		return ret;
++	if (ret < BMC_FILE_ENVELOPE + BMC_STM_HEADER)
++		return -EPROTO;
++
++	serial = get_unaligned_le32(bmc->file_packet + 4);
++	req = bmc->file_packet + BMC_FILE_ENVELOPE;
++	req_len = ret - BMC_FILE_ENVELOPE;
++
++	/* Reject any file request that raced with stream-open so the caller gets EBUSY. */
++	if (get_unaligned_le32(req) == BMC_EFS_MAGIC) {
++		memcpy(reply, req, BMC_STM_HEADER);
++		put_unaligned_le32(EBUSY, reply + 12);
++		put_unaligned_le32(0, reply + 24);
++		put_unaligned_le32(0, reply + 28);
++		if (burst) {
++			bmc->file_serial = serial;
++			ret = bmc_write_burst(bmc, reply, sizeof(reply));
++			bmc->file_serial = 0;
++		} else {
++			u8 small[4 + BMC_STM_HEADER];
++
++			put_unaligned_le32(serial, small);
++			memcpy(small + 4, reply, sizeof(reply));
++			ret = bmc_write_file_reply(bmc, small, sizeof(small));
++		}
++		return ret < 0 ? ret : 0;
++	}
++
++	if (!burst || get_unaligned_le32(req) != BMC_STM_MAGIC ||
++	    get_unaligned_le16(req + 4) != 1)
++		return -EPROTO;
++
++	op = get_unaligned_le16(req + 6);
++	sess = get_unaligned_le32(req + 8);
++	stream_id = get_unaligned_le32(req + 12);
++	payload_len = get_unaligned_le32(req + 16);
++	if (payload_len > BMC_STM_MAX || BMC_STM_HEADER + payload_len != req_len)
++		return -EPROTO;
++
++	put_unaligned_le32(BMC_STM_MAGIC, reply);
++	put_unaligned_le16(1, reply + 4);
++	put_unaligned_le16(op, reply + 6);
++
++	if (!bmc->stream_open || sess != bmc->stream_session || !stream_id) {
++		status = EPIPE;
++	} else if (op == BMC_STM_BEGIN && !payload_len) {
++		bmc->stream_pos = 0;
++		bmc->stream_len = 0;
++		bmc->stream_eof = false;
++		bmc->stream_ack_ready = false;
++		bmc->stream_no_ack = false;
++		bmc->stream_ack = 0;
++		if (bmc->stream_reader_dirty)
++			bmc->stream_boundary = true;
++		bmc->stream_active_id = stream_id;
++	} else if (op == BMC_STM_DATA && payload_len) {
++		if (stream_id != bmc->stream_active_id || bmc->stream_eof ||
++		    bmc->stream_pos != bmc->stream_len) {
++			status = EPIPE;
++		} else {
++			memcpy(bmc->stream_buf, req + BMC_STM_HEADER, payload_len);
++			bmc->stream_pos = 0;
++			bmc->stream_len = payload_len;
++		}
++	} else if (op == BMC_STM_END && !payload_len) {
++		if (stream_id == bmc->stream_active_id) {
++			bmc->stream_eof = true;
++			if (bmc->stream_reader_dirty)
++				bmc->stream_boundary = true;
++		} else {
++			status = EPIPE;
++		}
++	} else if (op == BMC_STM_POLL_ACK && !payload_len) {
++		if (stream_id != bmc->stream_active_id)
++			status = EPIPE;
++	} else {
++		status = EINVAL;
++	}
++
++	if (!status && stream_id == bmc->stream_active_id) {
++		if (bmc->stream_ack_ready) {
++			flags |= BMC_STM_FLAG_ACK;
++			put_unaligned_le32(bmc->stream_ack, reply + 16);
++		}
++		if (bmc->stream_no_ack)
++			flags |= BMC_STM_FLAG_NO_ACK;
++	}
++	put_unaligned_le32(status, reply + 8);
++	put_unaligned_le32(flags, reply + 12);
++
++	bmc->file_serial = serial;
++	ret = bmc_write_burst(bmc, reply, sizeof(reply));
++	bmc->file_serial = 0;
++	return ret < 0 ? ret : 1;
++}
++
++static int bmc_stream_open(struct inode *inode, struct file *file)
++{
++	struct epass_bmc *bmc = container_of(file->private_data, struct epass_bmc, stream_dev);
++	int ret;
++
++	mutex_lock(&bmc->lock);
++	if (bmc->stopping) {
++		ret = -ENODEV;
++	} else if (bmc->stream_open) {
++		ret = -EBUSY;
++	} else {
++		if (!++bmc->stream_session)
++			++bmc->stream_session;
++		bmc->stream_active_id = 0;
++		bmc->stream_pos = 0;
++		bmc->stream_len = 0;
++		bmc->stream_eof = false;
++		bmc->stream_boundary = false;
++		bmc->stream_reader_dirty = false;
++		bmc->stream_ack_ready = false;
++		bmc->stream_no_ack = false;
++		bmc->stream_ack = 0;
++		ret = bmc_stream_notify_locked(bmc, true);
++		if (!ret) {
++			kref_get(&bmc->ref);
++			bmc->stream_open = true;
++			file->private_data = bmc;
++			stream_open(inode, file);
++		}
++	}
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static int bmc_stream_release(struct inode *inode, struct file *file)
++{
++	struct epass_bmc *bmc = file->private_data;
++
++	mutex_lock(&bmc->lock);
++	bmc->stream_open = false;
++	bmc->stream_pos = 0;
++	bmc->stream_len = 0;
++	if (!bmc->stopping)
++		(void)bmc_stream_notify_locked(bmc, false);
++	mutex_unlock(&bmc->lock);
++	bmc_put(bmc);
++	return 0;
++}
++
++static ssize_t bmc_stream_read(struct file *file, char __user *out, size_t count,
++			       loff_t *pos)
++{
++	struct epass_bmc *bmc = file->private_data;
++
++	if (!count)
++		return 0;
++	for (;;) {
++		ssize_t ret = 0;
++		bool have_data = false, have_eof = false, active_stream = false;
++
++		mutex_lock(&bmc->lock);
++		if (bmc->stopping || !bmc->stream_open) {
++			ret = -ESHUTDOWN;
++		} else if (bmc->stream_pos < bmc->stream_len) {
++			size_t n = min_t(size_t, count, bmc->stream_len - bmc->stream_pos);
++
++			if (copy_to_user(out, bmc->stream_buf + bmc->stream_pos, n)) {
++				ret = -EFAULT;
++			} else {
++				bmc->stream_pos += n;
++				bmc->stream_reader_dirty = true;
++				ret = n;
++				have_data = true;
++			}
++		} else if (bmc->stream_boundary) {
++			bmc->stream_boundary = false;
++			bmc->stream_reader_dirty = false;
++			if (bmc->stream_eof && !bmc->stream_ack_ready)
++				bmc->stream_no_ack = true;
++			have_eof = true;
++		} else {
++			int poll_rc;
++
++			if (bmc->stream_eof && !bmc->stream_ack_ready)
++				bmc->stream_no_ack = true;
++			poll_rc = bmc_stream_poll_locked(bmc);
++			if (poll_rc > 0) {
++				mutex_unlock(&bmc->lock);
++				continue;
++			}
++			if (poll_rc < 0 && poll_rc != -EBADMSG && poll_rc != -EPROTO &&
++			    poll_rc != -ETIMEDOUT)
++				ret = poll_rc;
++		}
++		active_stream = bmc->stream_active_id && !bmc->stream_eof;
++		mutex_unlock(&bmc->lock);
++
++		if (ret || have_data || have_eof)
++			return ret;
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		if (signal_pending(current))
++			return -ERESTARTSYS;
++		if (active_stream)
++			usleep_range(150, 300);
++		else
++			usleep_range(3000, 5000);
++	}
++}
++
++static ssize_t bmc_stream_write(struct file *file, const char __user *in,
++				size_t count, loff_t *pos)
++{
++	struct epass_bmc *bmc = file->private_data;
++	u8 raw[4];
++	int ret = 0;
++
++	if (count != sizeof(raw))
++		return -EINVAL;
++	if (copy_from_user(raw, in, sizeof(raw)))
++		return -EFAULT;
++	mutex_lock(&bmc->lock);
++	if (bmc->stopping || !bmc->stream_open) {
++		ret = -ESHUTDOWN;
++	} else {
++		bmc->stream_ack = get_unaligned_le32(raw);
++		bmc->stream_ack_ready = true;
++		bmc->stream_boundary = false;
++		bmc->stream_reader_dirty = false;
++		if (bmc->stream_pos == bmc->stream_len)
++			(void)bmc_stream_poll_locked(bmc);
++	}
++	mutex_unlock(&bmc->lock);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct file_operations bmc_stream_fops = {
++	.owner = THIS_MODULE,
++	.open = bmc_stream_open,
++	.release = bmc_stream_release,
++	.read = bmc_stream_read,
++	.write = bmc_stream_write,
++};
++
+ static DEVICE_ATTR_WO(bmc_control);
+ static ssize_t file_burst_errors_show(struct device *dev, struct device_attribute *attr,
+ 				      char *buf)
+@@ -904,7 +1214,8 @@
+ 	if (ret)
+ 		return ret;
+ 	bmc->file_packet = kvmalloc(BMC_BURST_SIZE + BMC_FILE_ENVELOPE, GFP_KERNEL);
+-	if (!bmc->file_packet)
++	bmc->stream_buf = kvmalloc(BMC_STM_MAX, GFP_KERNEL);
++	if (!bmc->file_packet || !bmc->stream_buf)
+ 		return -ENOMEM;
+ 	for (i = 0; i < BMC_BURST_PIECES; ++i) {
+ 		bmc->burst_tx[i] = (void *)devm_get_free_pages(&spi->dev, GFP_KERNEL,
+@@ -961,6 +1272,19 @@
+ 	ret = devm_add_action_or_reset(&spi->dev, bmc_files_deregister, &bmc->files_dev);
+ 	if (ret)
+ 		return ret;
++	bmc->stream_dev = (struct miscdevice) {
++		.minor = MISC_DYNAMIC_MINOR,
++		.name = "epass-bmc-stream",
++		.mode = 0600,
++		.parent = &spi->dev,
++		.fops = &bmc_stream_fops,
++	};
++	ret = misc_register(&bmc->stream_dev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(&spi->dev, bmc_files_deregister, &bmc->stream_dev);
++	if (ret)
++		return ret;
+ 	schedule_delayed_work(&bmc->poll, 0);
+ 	return 0;
+ }

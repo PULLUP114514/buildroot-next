@@ -1,0 +1,260 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: clock BMC file frames at their actual length
+
+Upstream: Not applicable [board-specific ePass file transport]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -21,7 +21,11 @@
+ #define BMC_FILE_POLL 6
+ #define BMC_FILE_REPLY 7
+ #define BMC_FILE_SIZE 1952
+-#define BMC_FILE_MAGIC 0x31465342
++#define BMC_FILE_REQUEST_MAGIC 0x32465342
++#define BMC_FILE_REPLY_MAGIC 0x32525342
++#define BMC_FILE_HEADER 16
++#define BMC_FILE_FRAME_LEN(n) (BMC_FILE_HEADER + ALIGN(n, 4) + 4)
++static_assert(BMC_FILE_FRAME_LEN(BMC_FILE_SIZE) <= BMC_FRAME_SIZE);
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+@@ -55,12 +59,12 @@
+ 	return bmc->valid && time_before(jiffies, bmc->updated + 6 * HZ);
+ }
+ 
+-static int bmc_transfer(struct epass_bmc *bmc)
++static int bmc_transfer(struct epass_bmc *bmc, size_t length)
+ {
+ 	struct spi_transfer transfer = {
+ 		.tx_buf = bmc->tx,
+ 		.rx_buf = bmc->rx,
+-		.len = BMC_FRAME_SIZE,
++		.len = length,
+ 	};
+ 
+ 	return spi_sync_transfer(bmc->spi, &transfer, 1);
+@@ -92,7 +96,7 @@
+ 	}
+ 	put_unaligned_le32(crc32_le(~0, bmc->tx, BMC_CRC_OFFSET) ^ ~0,
+ 			   bmc->tx + BMC_CRC_OFFSET);
+-	ret = bmc_transfer(bmc);
++	ret = bmc_transfer(bmc, BMC_FRAME_SIZE);
+ 	if (ret)
+ 		return ret;
+ 	memset(bmc->tx, 0, BMC_FRAME_SIZE);
+@@ -104,7 +108,7 @@
+ 		} else {
+ 			msleep(20);
+ 		}
+-		ret = bmc_transfer(bmc);
++		ret = bmc_transfer(bmc, BMC_FRAME_SIZE);
+ 		if (ret)
+ 			return ret;
+ 		if (get_unaligned_le32(bmc->rx) != BMC_MAGIC ||
+@@ -282,6 +286,7 @@
+ 	command[count] = 0;
+ 	strim(command);
+ 	if (strcmp(command, "otg-on") && strcmp(command, "otg-off") &&
++	    strcmp(command, "file-bench") && strcmp(command, "file-bench-cancel") &&
+ 	    strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
+ 	    strncmp(command, "wifi-sta ", 9))
+ 		return -EINVAL;
+@@ -293,16 +298,22 @@
+ 	return ret ? ret : count;
+ }
+ 
+-static ssize_t wifi_status_show(struct device *dev, struct device_attribute *attr,
+-				char *buf)
++struct bmc_status_attribute {
++	struct device_attribute attr;
++	const char *command;
++};
++
++static ssize_t bmc_status_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
+ {
+ 	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	struct bmc_status_attribute *status = container_of(attr, struct bmc_status_attribute, attr);
+ 	int ret;
+ 
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
+ 	if (!ret)
+-		ret = bmc_exchange(bmc, BMC_CONTROL, "wifi-status");
++		ret = bmc_exchange(bmc, BMC_CONTROL, status->command);
+ 	if (!ret)
+ 		ret = sysfs_emit(buf, "%s\n", bmc->control_reply);
+ 	mutex_unlock(&bmc->lock);
+@@ -335,20 +346,74 @@
+ 	return ret ? ret : count;
+ }
+ 
+-static int bmc_file_transfer(struct epass_bmc *bmc, const void *data, size_t length)
++static u32 bmc_file_crc(const u8 *data, size_t size)
+ {
+-	memset(bmc->tx, 0, BMC_FRAME_SIZE);
+-	put_unaligned_le32(BMC_FILE_MAGIC, bmc->tx);
+-	put_unaligned_le32(1, bmc->tx + 4);
+-	put_unaligned_le32(length ? get_unaligned_le32(data) : 0, bmc->tx + 8);
+-	put_unaligned_le32(length ? 2 : 1, bmc->tx + 12);
+-	put_unaligned_le32(bmc->epoch, bmc->tx + 16);
+-	put_unaligned_le32(length, bmc->tx + 20);
+-	if (length)
+-		memcpy(bmc->tx + 96, data, length);
+-	put_unaligned_le32(crc32_le(~0, bmc->tx, BMC_CRC_OFFSET) ^ ~0,
+-			   bmc->tx + BMC_CRC_OFFSET);
+-	return bmc_transfer(bmc);
++	return crc32_le(~0, data, size) ^ ~0;
++}
++
++static int bmc_read_file_request(struct epass_bmc *bmc, char *buf)
++{
++	u8 *rx = bmc->rx;
++	u32 serial, length;
++	size_t wire_size;
++	int ret, attempt;
++
++	put_unaligned_le32(BMC_FILE_REQUEST_MAGIC, bmc->tx);
++	put_unaligned_le32(bmc->epoch, bmc->tx + 4);
++	put_unaligned_le32(0, bmc->tx + 8);
++	put_unaligned_le32(bmc_file_crc(bmc->tx, 12), bmc->tx + 12);
++	/* The first probe arms a request for the following chip select. */
++	for (attempt = 0; attempt < 2; ++attempt) {
++		ret = bmc_transfer(bmc, BMC_FILE_HEADER);
++		if (ret)
++			return ret;
++		if (get_unaligned_le32(rx) == BMC_FILE_REQUEST_MAGIC)
++			break;
++	}
++	if (attempt == 2)
++		return 0;
++	if (get_unaligned_le32(rx + 4) != bmc->epoch)
++		return -ESTALE;
++	serial = get_unaligned_le32(rx + 8);
++	length = get_unaligned_le32(rx + 12);
++	if (!serial || length < 4 || length > BMC_FILE_SIZE)
++		return -EPROTO;
++
++	wire_size = BMC_FILE_FRAME_LEN(length);
++	memset(bmc->tx + BMC_FILE_HEADER, 0, wire_size - BMC_FILE_HEADER);
++	ret = bmc_transfer(bmc, wire_size);
++	if (ret)
++		return ret;
++	/* Cancellation can replace the selected frame between chip selects. */
++	if (get_unaligned_le32(rx) != BMC_FILE_REQUEST_MAGIC ||
++	    get_unaligned_le32(rx + 4) != bmc->epoch ||
++	    get_unaligned_le32(rx + 8) != serial ||
++	    get_unaligned_le32(rx + 12) != length)
++		return 0;
++	if (get_unaligned_le32(rx + wire_size - 4) != bmc_file_crc(rx, wire_size - 4) ||
++	    get_unaligned_le32(rx + BMC_FILE_HEADER) != serial ||
++	    memchr_inv(rx + BMC_FILE_HEADER + length, 0, ALIGN(length, 4) - length))
++		return -EBADMSG;
++	put_unaligned_le32(bmc->epoch, buf);
++	memcpy(buf + 4, rx + BMC_FILE_HEADER, length);
++	return length + 4;
++}
++
++static int bmc_write_file_reply(struct epass_bmc *bmc, const u8 *data, size_t length)
++{
++	size_t wire_size = BMC_FILE_FRAME_LEN(length);
++	u32 serial = get_unaligned_le32(data);
++
++	if (!serial)
++		return -EINVAL;
++	put_unaligned_le32(BMC_FILE_REPLY_MAGIC, bmc->tx);
++	put_unaligned_le32(bmc->epoch, bmc->tx + 4);
++	put_unaligned_le32(serial, bmc->tx + 8);
++	put_unaligned_le32(length, bmc->tx + 12);
++	memcpy(bmc->tx + BMC_FILE_HEADER, data, length);
++	memset(bmc->tx + BMC_FILE_HEADER + length, 0, ALIGN(length, 4) - length);
++	put_unaligned_le32(bmc_file_crc(bmc->tx, wire_size - 4), bmc->tx + wire_size - 4);
++	return bmc_transfer(bmc, wire_size);
+ }
+ 
+ static ssize_t file_request_read(struct file *file, struct kobject *kobj,
+@@ -357,43 +422,12 @@
+ {
+ 	struct device *dev = kobj_to_dev(kobj);
+ 	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
+-	int ret = 0, attempt;
+-	u32 length;
++	int ret;
+ 
+ 	if (offset || count < BMC_FILE_SIZE + 4)
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);
+-	for (attempt = 0; attempt < 3; ++attempt) {
+-		if (bmc->stopping) { ret = -ESHUTDOWN; break; }
+-		ret = bmc_file_transfer(bmc, NULL, 0);
+-		if (ret)
+-			break;
+-		if (get_unaligned_le32(bmc->rx) == BMC_FILE_MAGIC) {
+-			if (get_unaligned_le32(bmc->rx + 4) != 1 ||
+-			    get_unaligned_le32(bmc->rx + 12) != 1 ||
+-			    get_unaligned_le32(bmc->rx + BMC_CRC_OFFSET) !=
+-			    (crc32_le(~0, bmc->rx, BMC_CRC_OFFSET) ^ ~0)) {
+-				ret = -EBADMSG;
+-				break;
+-			}
+-			if (get_unaligned_le32(bmc->rx + 16) != bmc->epoch) {
+-				ret = -ESTALE;
+-				break;
+-			}
+-			length = get_unaligned_le32(bmc->rx + 20);
+-			if (length < 4 || length > BMC_FILE_SIZE ||
+-			    !get_unaligned_le32(bmc->rx + 8) ||
+-			    get_unaligned_le32(bmc->rx + 96) != get_unaligned_le32(bmc->rx + 8)) {
+-				ret = -EPROTO;
+-				break;
+-			}
+-			put_unaligned_le32(bmc->epoch, buf);
+-			memcpy(buf + 4, bmc->rx + 96, length);
+-			ret = length + 4;
+-			break;
+-		}
+-		usleep_range(300, 600);
+-	}
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_read_file_request(bmc, buf);
+ 	mutex_unlock(&bmc->lock);
+ 	return ret;
+ }
+@@ -411,7 +445,7 @@
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc->stopping ? -ESHUTDOWN :
+ 		get_unaligned_le32(buf) != bmc->epoch ? -ESTALE :
+-		bmc_file_transfer(bmc, buf + 4, count - 4);
++		bmc_write_file_reply(bmc, buf + 4, count - 4);
+ 	mutex_unlock(&bmc->lock);
+ 	return ret ? ret : count;
+ }
+@@ -425,7 +459,15 @@
+ };
+ 
+ static DEVICE_ATTR_WO(bmc_control);
+-static DEVICE_ATTR(wifi_status, 0400, wifi_status_show, NULL);
++#define BMC_STATUS_ATTR(_name, _command)					\
++	static struct bmc_status_attribute status_##_name = {			\
++		.attr = __ATTR(_name, 0400, bmc_status_show, NULL),		\
++		.command = _command,						\
++	}
++BMC_STATUS_ATTR(wifi_status, "wifi-status");
++BMC_STATUS_ATTR(file_bench_status, "file-bench-status");
++BMC_STATUS_ATTR(file_bench_write_samples, "file-bench-write-samples");
++BMC_STATUS_ATTR(file_bench_read_samples, "file-bench-read-samples");
+ static DEVICE_ATTR(reboot_fel, 0600, reboot_fel_show, reboot_fel_store);
+ 
+ static DEVICE_ATTR(bmc_version, 0444, bmc_attribute_show, NULL);
+@@ -439,7 +481,10 @@
+ 	&dev_attr_power_state.attr,
+ 	&dev_attr_boot_ready.attr,
+ 	&dev_attr_bmc_control.attr,
+-	&dev_attr_wifi_status.attr,
++	&status_wifi_status.attr.attr,
++	&status_file_bench_status.attr.attr,
++	&status_file_bench_write_samples.attr.attr,
++	&status_file_bench_read_samples.attr.attr,
+ 	&dev_attr_reboot_fel.attr,
+ 	NULL,
+ };

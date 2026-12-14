@@ -1,0 +1,508 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: exchange multi-frame ePass BMC file operations
+
+Upstream: Not applicable [board-specific ePass file transport]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/crc32.h>
+ #include <linux/delay.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/power_supply.h>
+@@ -8,6 +10,7 @@
+ #include <linux/reboot.h>
+ #include <linux/spi/spi.h>
+ #include <linux/unaligned.h>
++#include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+ 
+ #define BMC_FRAME_SIZE 2052
+@@ -26,19 +29,85 @@
+ #define BMC_FILE_HEADER 16
+ #define BMC_FILE_FRAME_LEN(n) (BMC_FILE_HEADER + ALIGN(n, 4) + 4)
+ static_assert(BMC_FILE_FRAME_LEN(BMC_FILE_SIZE) <= BMC_FRAME_SIZE);
++#define BMC_BURST_REQUEST 0x33514642
++#define BMC_BURST_FETCH 0x33464642
++#define BMC_BURST_REPLY 0x33524642
++#define BMC_BURST_ACK 0x33414642
++#define BMC_BURST_SIZE 12288
++#define BMC_BURST_CHUNK 4032
++#define BMC_BURST_HEADER 20
++#define BMC_BURST_STRIDE 4096
++#define BMC_BURST_PIECES DIV_ROUND_UP(BMC_BURST_SIZE, BMC_BURST_CHUNK)
++#define BMC_FILE_ENVELOPE 8
++static_assert(BMC_BURST_CHUNK + BMC_BURST_HEADER + 4 <= BMC_BURST_STRIDE);
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+ #define BMC_FULL BIT(3)
+ #define BMC_EXTERNAL_POWER BIT(4)
+ 
++#define BMC_CONTROL_HZ 24000000U
++#define BMC_BURST_HIGH_HZ 32000000U
++static unsigned int burst_speed_hz = BMC_BURST_HIGH_HZ;
++static unsigned int burst_gap_us = 80;
++
++static int set_burst_gap(const char *value, const struct kernel_param *kp)
++{
++	return param_set_uint_minmax(value, kp, 0, 500);
++}
++
++static const struct kernel_param_ops burst_gap_ops = {
++	.set = set_burst_gap,
++	.get = param_get_uint,
++};
++module_param_cb(burst_gap_us, &burst_gap_ops, &burst_gap_us, 0644);
++MODULE_PARM_DESC(burst_gap_us, "Minimum CS recovery after a burst fragment in microseconds (0..500)");
++
++static int set_burst_speed(const char *value, const struct kernel_param *kp)
++{
++	unsigned int hz;
++	int ret = kstrtouint(value, 0, &hz);
++
++	if (ret)
++		return ret;
++	if (hz != BMC_CONTROL_HZ && hz != BMC_BURST_HIGH_HZ)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, hz);
++	return 0;
++}
++
++static const struct kernel_param_ops burst_speed_ops = {
++	.set = set_burst_speed,
++	.get = param_get_uint,
++};
++module_param_cb(burst_speed_hz, &burst_speed_ops, &burst_speed_hz, 0644);
++MODULE_PARM_DESC(burst_speed_hz, "Burst fragment clock in Hz (24000000 or 32000000)");
++
++struct bmc_burst_errors {
++	u32 header, crc, padding, ack;
++	u32 small_hz, fetch_hz, reply_hz;
++	u32 expected_offset;
++	u32 received[5];
++};
++
+ struct epass_bmc {
++	struct kref ref;
++	struct miscdevice files_dev;
+ 	struct spi_device *spi;
+ 	struct power_supply *psy;
+ 	struct mutex lock;
+ 	struct delayed_work poll;
+ 	u8 *tx;
+ 	u8 *rx;
++	u8 *file_packet;
++	u8 *burst_tx[BMC_BURST_PIECES];
++	u8 *burst_rx[BMC_BURST_PIECES];
++	struct spi_transfer burst_xfers[BMC_BURST_PIECES];
++	bool files_open;
++	bool file_burst;
++	u32 file_serial;
++	u32 file_epoch;
++	struct bmc_burst_errors burst_errors;
+ 	u32 sequence;
+ 	u32 epoch;
+ 	u32 flags;
+@@ -65,9 +134,14 @@
+ 		.tx_buf = bmc->tx,
+ 		.rx_buf = bmc->rx,
+ 		.len = length,
++		.speed_hz = min_t(u32, bmc->spi->max_speed_hz, BMC_CONTROL_HZ),
+ 	};
++	int ret;
+ 
+-	return spi_sync_transfer(bmc->spi, &transfer, 1);
++	ret = spi_sync_transfer(bmc->spi, &transfer, 1);
++	if (!ret)
++		bmc->burst_errors.small_hz = transfer.effective_speed_hz;
++	return ret;
+ }
+ 
+ /* The slave publishes replies asynchronously; zero frames never issue commands. */
+@@ -351,7 +425,103 @@
+ 	return crc32_le(~0, data, size) ^ ~0;
+ }
+ 
+-static int bmc_read_file_request(struct epass_bmc *bmc, char *buf)
++static int bmc_burst_transfer(struct epass_bmc *bmc, u32 serial, u32 total,
++			      const u8 *reply_data)
++{
++	unsigned int gap = READ_ONCE(burst_gap_us);
++	u32 speed = min_t(u32, bmc->spi->max_speed_hz, READ_ONCE(burst_speed_hz));
++	u32 pieces = DIV_ROUND_UP(total, BMC_BURST_CHUNK);
++	struct spi_transfer *xfers = bmc->burst_xfers;
++	u32 i;
++	int ret;
++
++	for (i = 0; i < pieces; ++i) {
++		u32 offset = i * BMC_BURST_CHUNK;
++		u32 n = min_t(u32, BMC_BURST_CHUNK, total - offset);
++		u32 end = BMC_BURST_HEADER + ALIGN(n, 4);
++		u8 *tx = bmc->burst_tx[i];
++
++		put_unaligned_le32(reply_data ? BMC_BURST_REPLY : BMC_BURST_FETCH, tx);
++		put_unaligned_le32(bmc->epoch, tx + 4);
++		put_unaligned_le32(serial, tx + 8);
++		if (reply_data) {
++			put_unaligned_le32(total, tx + 12);
++			put_unaligned_le32(offset, tx + 16);
++			memcpy(tx + BMC_BURST_HEADER, reply_data + offset, n);
++			memset(tx + BMC_BURST_HEADER + n, 0, ALIGN(n, 4) - n);
++			put_unaligned_le32(bmc_file_crc(tx, end), tx + end);
++		} else {
++			put_unaligned_le32(offset + n, tx + 12);
++			put_unaligned_le32(bmc_file_crc(tx, 16), tx + 16);
++			memset(tx + BMC_BURST_HEADER, 0, end + 4 - BMC_BURST_HEADER);
++		}
++		xfers[i] = (struct spi_transfer) {
++			.tx_buf = tx,
++			.rx_buf = bmc->burst_rx[i],
++			.len = end + 4,
++			.speed_hz = speed,
++		};
++	}
++	/* The ESP rearms GDMA after CS rises, including after the final fragment. */
++	for (i = 0; i < pieces; ++i) {
++		ret = spi_sync_transfer(bmc->spi, &xfers[i], 1);
++		udelay(gap);
++		if (ret)
++			return ret;
++	}
++	if (reply_data)
++		bmc->burst_errors.reply_hz = xfers[0].effective_speed_hz;
++	else
++		bmc->burst_errors.fetch_hz = xfers[0].effective_speed_hz;
++	return 0;
++}
++
++static int bmc_bad_fragment(struct epass_bmc *bmc, u32 *counter, u32 offset, const u8 *rx)
++{
++	struct bmc_burst_errors *errors = &bmc->burst_errors;
++	unsigned int i;
++
++	++*counter;
++	errors->expected_offset = offset;
++	for (i = 0; i < ARRAY_SIZE(errors->received); i++)
++		errors->received[i] = get_unaligned_le32(rx + 4 * i);
++	return -EBADMSG;
++}
++
++static int bmc_read_burst(struct epass_bmc *bmc, u8 *buf, u32 serial, u32 total)
++{
++	u32 offset = 0;
++	int ret;
++
++	if (total < 32 || total > BMC_BURST_SIZE)
++		return -EPROTO;
++	put_unaligned_le32(bmc->epoch, buf);
++	put_unaligned_le32(serial, buf + 4);
++	ret = bmc_burst_transfer(bmc, serial, total, NULL);
++	if (ret)
++		return ret;
++	while (offset < total) {
++		const u8 *rx = bmc->burst_rx[offset / BMC_BURST_CHUNK];
++		u32 n = min_t(u32, BMC_BURST_CHUNK, total - offset);
++		u32 end = BMC_BURST_HEADER + ALIGN(n, 4);
++
++		if (get_unaligned_le32(rx) != BMC_BURST_REQUEST ||
++		    get_unaligned_le32(rx + 4) != bmc->epoch ||
++		    get_unaligned_le32(rx + 8) != serial ||
++		    get_unaligned_le32(rx + 12) != total ||
++		    get_unaligned_le32(rx + 16) != offset)
++			return bmc_bad_fragment(bmc, &bmc->burst_errors.header, offset, rx);
++		if (get_unaligned_le32(rx + end) != bmc_file_crc(rx, end))
++			return bmc_bad_fragment(bmc, &bmc->burst_errors.crc, offset, rx);
++		if (memchr_inv(rx + BMC_BURST_HEADER + n, 0, ALIGN(n, 4) - n))
++			return bmc_bad_fragment(bmc, &bmc->burst_errors.padding, offset, rx);
++		memcpy(buf + BMC_FILE_ENVELOPE + offset, rx + BMC_BURST_HEADER, n);
++		offset += n;
++	}
++	return BMC_FILE_ENVELOPE + total;
++}
++
++static int bmc_read_file_request(struct epass_bmc *bmc, u8 *buf, bool *burst)
+ {
+ 	u8 *rx = bmc->rx;
+ 	u32 serial, length;
+@@ -367,7 +537,8 @@
+ 		ret = bmc_transfer(bmc, BMC_FILE_HEADER);
+ 		if (ret)
+ 			return ret;
+-		if (get_unaligned_le32(rx) == BMC_FILE_REQUEST_MAGIC)
++		if (get_unaligned_le32(rx) == BMC_FILE_REQUEST_MAGIC ||
++		    (burst && get_unaligned_le32(rx) == BMC_BURST_REQUEST))
+ 			break;
+ 	}
+ 	if (attempt == 2)
+@@ -376,7 +547,14 @@
+ 		return -ESTALE;
+ 	serial = get_unaligned_le32(rx + 8);
+ 	length = get_unaligned_le32(rx + 12);
+-	if (!serial || length < 4 || length > BMC_FILE_SIZE)
++	if (!serial)
++		return -EPROTO;
++	if (burst) {
++		*burst = get_unaligned_le32(rx) == BMC_BURST_REQUEST;
++		if (*burst)
++			return bmc_read_burst(bmc, buf, serial, length);
++	}
++	if (length < 4 || length > BMC_FILE_SIZE)
+ 		return -EPROTO;
+ 
+ 	wire_size = BMC_FILE_FRAME_LEN(length);
+@@ -416,6 +594,27 @@
+ 	return bmc_transfer(bmc, wire_size);
+ }
+ 
++static int bmc_write_burst(struct epass_bmc *bmc, const u8 *data, u32 total)
++{
++	u32 offset;
++	int ret = bmc_burst_transfer(bmc, bmc->file_serial, total, data);
++
++	if (ret)
++		return ret;
++	/* A full-duplex reply carries the acknowledgement of its predecessor. */
++	for (offset = BMC_BURST_CHUNK; offset < total; offset += BMC_BURST_CHUNK) {
++		const u8 *rx = bmc->burst_rx[offset / BMC_BURST_CHUNK];
++
++		if (get_unaligned_le32(rx) != BMC_BURST_ACK ||
++		    get_unaligned_le32(rx + 4) != bmc->epoch ||
++		    get_unaligned_le32(rx + 8) != bmc->file_serial ||
++		    get_unaligned_le32(rx + 12) != offset ||
++		    get_unaligned_le32(rx + 16) != bmc_file_crc(rx, 16))
++			return bmc_bad_fragment(bmc, &bmc->burst_errors.ack, offset, rx);
++	}
++	return 0;
++}
++
+ static ssize_t file_request_read(struct file *file, struct kobject *kobj,
+ 				const struct bin_attribute *attr, char *buf,
+ 				loff_t offset, size_t count)
+@@ -427,7 +626,8 @@
+ 	if (offset || count < BMC_FILE_SIZE + 4)
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);
+-	ret = bmc->stopping ? -ESHUTDOWN : bmc_read_file_request(bmc, buf);
++	ret = bmc->stopping ? -ESHUTDOWN : bmc->files_open ? -EBUSY :
++		bmc_read_file_request(bmc, buf, NULL);
+ 	mutex_unlock(&bmc->lock);
+ 	return ret;
+ }
+@@ -444,6 +644,7 @@
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc->stopping ? -ESHUTDOWN :
++		bmc->files_open ? -EBUSY :
+ 		get_unaligned_le32(buf) != bmc->epoch ? -ESTALE :
+ 		bmc_write_file_reply(bmc, buf + 4, count - 4);
+ 	mutex_unlock(&bmc->lock);
+@@ -458,7 +659,136 @@
+ 	NULL,
+ };
+ 
++static void bmc_free(struct kref *ref)
++{
++	struct epass_bmc *bmc = container_of(ref, struct epass_bmc, ref);
++
++	kvfree(bmc->file_packet);
++	kfree(bmc);
++}
++
++static void bmc_put(void *data)
++{
++	struct epass_bmc *bmc = data;
++
++	kref_put(&bmc->ref, bmc_free);
++}
++
++static int bmc_files_open(struct inode *inode, struct file *file)
++{
++	struct epass_bmc *bmc = container_of(file->private_data, struct epass_bmc, files_dev);
++	int ret = 0;
++
++	mutex_lock(&bmc->lock);
++	if (bmc->stopping)
++		ret = -ENODEV;
++	else if (bmc->files_open)
++		ret = -EBUSY;
++	else {
++		kref_get(&bmc->ref);
++		bmc->files_open = true;
++		bmc->file_serial = 0;
++		file->private_data = bmc;
++		stream_open(inode, file);
++	}
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static int bmc_files_release(struct inode *inode, struct file *file)
++{
++	struct epass_bmc *bmc = file->private_data;
++
++	mutex_lock(&bmc->lock);
++	bmc->files_open = false;
++	bmc->file_serial = 0;
++	mutex_unlock(&bmc->lock);
++	bmc_put(bmc);
++	return 0;
++}
++
++static ssize_t bmc_files_read(struct file *file, char __user *out, size_t capacity,
++			      loff_t *pos)
++{
++	struct epass_bmc *bmc = file->private_data;
++	u8 *buf = bmc->file_packet;
++	int ret;
++
++	mutex_lock(&bmc->lock);
++	bmc->file_serial = 0;
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_read_file_request(bmc, buf, &bmc->file_burst);
++	if (ret > 0) {
++		if (capacity < ret)
++			ret = -EMSGSIZE;
++		else if (copy_to_user(out, buf, ret))
++			ret = -EFAULT;
++		else {
++			bmc->file_epoch = get_unaligned_le32(buf);
++			bmc->file_serial = get_unaligned_le32(buf + 4);
++		}
++	}
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static ssize_t bmc_files_write(struct file *file, const char __user *in, size_t count,
++			       loff_t *pos)
++{
++	struct epass_bmc *bmc = file->private_data;
++	u8 *buf = bmc->file_packet;
++	int ret;
++
++	if (count < BMC_FILE_ENVELOPE + 32 || count > BMC_FILE_ENVELOPE + BMC_BURST_SIZE)
++		return -EMSGSIZE;
++	mutex_lock(&bmc->lock);
++	if (bmc->stopping)
++		ret = -ESHUTDOWN;
++	else if (!bmc->file_burst && count > BMC_FILE_SIZE + 4)
++		ret = -EMSGSIZE;
++	else if (copy_from_user(buf, in, count))
++		ret = -EFAULT;
++	else if (!bmc->file_serial || get_unaligned_le32(buf) != bmc->epoch ||
++		 bmc->file_epoch != bmc->epoch || get_unaligned_le32(buf + 4) != bmc->file_serial)
++		ret = -ESTALE;
++	else if (bmc->file_burst)
++		ret = bmc_write_burst(bmc, buf + BMC_FILE_ENVELOPE, count - BMC_FILE_ENVELOPE);
++	else
++		ret = bmc_write_file_reply(bmc, buf + 4, count - 4);
++	mutex_unlock(&bmc->lock);
++	return ret ? ret : count;
++}
++
++static const struct file_operations bmc_files_fops = {
++	.owner = THIS_MODULE,
++	.open = bmc_files_open,
++	.release = bmc_files_release,
++	.read = bmc_files_read,
++	.write = bmc_files_write,
++};
++
++static void bmc_files_deregister(void *data)
++{
++	misc_deregister(data);
++}
++
+ static DEVICE_ATTR_WO(bmc_control);
++static ssize_t file_burst_errors_show(struct device *dev, struct device_attribute *attr,
++				      char *buf)
++{
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	struct bmc_burst_errors e;
++
++	mutex_lock(&bmc->lock);
++	e = bmc->burst_errors;
++	mutex_unlock(&bmc->lock);
++	return sysfs_emit(buf, "read_header=%u read_crc=%u read_padding=%u reply_ack=%u "
++			  "small_hz=%u fetch_hz=%u reply_hz=%u "
++			  "last_expected_offset=%u last_rx=%08x,%08x,%08x,%08x,%08x\n",
++			  e.header, e.crc, e.padding, e.ack, e.small_hz, e.fetch_hz, e.reply_hz,
++			  e.expected_offset,
++			  e.received[0], e.received[1], e.received[2], e.received[3], e.received[4]);
++}
++static DEVICE_ATTR(file_burst_errors, 0400, file_burst_errors_show, NULL);
+ #define BMC_STATUS_ATTR(_name, _command)					\
+ 	static struct bmc_status_attribute status_##_name = {			\
+ 		.attr = __ATTR(_name, 0400, bmc_status_show, NULL),		\
+@@ -481,6 +811,7 @@
+ 	&dev_attr_power_state.attr,
+ 	&dev_attr_boot_ready.attr,
+ 	&dev_attr_bmc_control.attr,
++	&dev_attr_file_burst_errors.attr,
+ 	&status_wifi_status.attr.attr,
+ 	&status_file_bench_status.attr.attr,
+ 	&status_file_bench_write_samples.attr.attr,
+@@ -506,7 +837,9 @@
+ {
+ 	struct epass_bmc *bmc = data;
+ 
++	mutex_lock(&bmc->lock);
+ 	WRITE_ONCE(bmc->stopping, true);
++	mutex_unlock(&bmc->lock);
+ 	cancel_delayed_work_sync(&bmc->poll);
+ }
+ 
+@@ -561,11 +894,26 @@
+ {
+ 	struct power_supply_config config = {};
+ 	struct epass_bmc *bmc;
+-	int ret;
++	int ret, i;
+ 
+-	bmc = devm_kzalloc(&spi->dev, sizeof(*bmc), GFP_KERNEL);
++	bmc = kzalloc(sizeof(*bmc), GFP_KERNEL);
+ 	if (!bmc)
+ 		return -ENOMEM;
++	kref_init(&bmc->ref);
++	ret = devm_add_action_or_reset(&spi->dev, bmc_put, bmc);
++	if (ret)
++		return ret;
++	bmc->file_packet = kvmalloc(BMC_BURST_SIZE + BMC_FILE_ENVELOPE, GFP_KERNEL);
++	if (!bmc->file_packet)
++		return -ENOMEM;
++	for (i = 0; i < BMC_BURST_PIECES; ++i) {
++		bmc->burst_tx[i] = (void *)devm_get_free_pages(&spi->dev, GFP_KERNEL,
++							       get_order(BMC_BURST_STRIDE));
++		bmc->burst_rx[i] = (void *)devm_get_free_pages(&spi->dev, GFP_KERNEL,
++							       get_order(BMC_BURST_STRIDE));
++		if (!bmc->burst_tx[i] || !bmc->burst_rx[i])
++			return -ENOMEM;
++	}
+ 	bmc->tx = devm_kzalloc(&spi->dev, BMC_FRAME_SIZE, GFP_KERNEL);
+ 	bmc->rx = devm_kzalloc(&spi->dev, BMC_FRAME_SIZE, GFP_KERNEL);
+ 	if (!bmc->tx || !bmc->rx)
+@@ -600,6 +948,19 @@
+ 	ret = devm_add_action_or_reset(&spi->dev, bmc_stop, bmc);
+ 	if (ret)
+ 		return ret;
++	bmc->files_dev = (struct miscdevice) {
++		.minor = MISC_DYNAMIC_MINOR,
++		.name = "epass-bmc-files",
++		.mode = 0600,
++		.parent = &spi->dev,
++		.fops = &bmc_files_fops,
++	};
++	ret = misc_register(&bmc->files_dev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(&spi->dev, bmc_files_deregister, &bmc->files_dev);
++	if (ret)
++		return ret;
+ 	schedule_delayed_work(&bmc->poll, 0);
+ 	return 0;
+ }

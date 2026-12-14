@@ -1,0 +1,45 @@
+Subject: [PATCH] power: supply: epass-bmc: report estimated time to full
+
+BMC reply word 12 holds remaining seconds plus one. Zero means that the
+charger has no reliable estimate or the firmware predates this field.
+
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -139,6 +139,7 @@
+ 	u32 state;
+ 	u32 millivolts;
+ 	u32 capacity;
++	u32 ttf_encoded;
+ 	char version[33];
+ 	char control_reply[1024];
+ 	char network_reply[1024];
+@@ -230,6 +231,7 @@
+ 		bmc->flags = get_unaligned_le32(bmc->rx + 28);
+ 		bmc->millivolts = get_unaligned_le32(bmc->rx + 32);
+ 		bmc->capacity = get_unaligned_le32(bmc->rx + 36);
++		bmc->ttf_encoded = get_unaligned_le32(bmc->rx + 48);
+ 		memcpy(bmc->version, bmc->rx + 64, 32);
+ 		bmc->version[32] = '\0';
+ 		bmc->updated = jiffies;
+@@ -280,6 +282,7 @@
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
+ };
+ 
+ static int bmc_get_property(struct power_supply *psy,
+@@ -313,6 +316,13 @@
+ 	switch (property) {
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		value->intval = bmc->capacity;
++		break;
++	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
++		if (!bmc->ttf_encoded || bmc->ttf_encoded > INT_MAX ||
++		    !(bmc->flags & (BMC_CHARGING | BMC_FULL)))
++			ret = -ENODATA;
++		else
++			value->intval = bmc->ttf_encoded - 1;
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+ 		value->intval = bmc->millivolts * 1000;
