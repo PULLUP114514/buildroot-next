@@ -5,4 +5,4 @@ config BR2_PACKAGE_CH32_TOUCH_FIRMWARE
 	  Build the latest CH32V006 touch-controller firmware with its
 	  own WCH bare-metal toolchain. Installs ch32-touch.bin and
 	  its version/hash manifest into images, not the Linux rootfs.
-	  The R0.5 boot FIT also carries this image for automatic touch recovery.
+	  The BMC supplies the matching FR4 image to srgnboot over SPI0.

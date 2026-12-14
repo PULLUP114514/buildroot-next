@@ -91,7 +91,8 @@ def build(args):
                     "-DIDF_TARGET=esp32c3", f"-DSDKCONFIG={work / 'sdkconfig'}",
                     f"-DSDKCONFIG_DEFAULTS={source / 'sdkconfig.defaults'}",
                     f"-DPROJECT_VER={project_version(revision)}", "-DPYTHON_DEPS_CHECKED=1",
-                    f"-DEPASS_UOPBRIDGE_IMAGE={args.uopbridge_image.resolve()}"],
+                    f"-DEPASS_UOPBRIDGE_IMAGE={args.uopbridge_image.resolve()}",
+                    f"-DEPASS_SRGNBOOT_IMAGE={args.srgnboot_image.resolve()}"],
                    env=env, check=True)
     subprocess.run([args.cmake, "--build", str(work), "--parallel", str(args.jobs)], env=env, check=True)
 
@@ -118,28 +119,25 @@ def prepare_install(args, output):
             raise ValueError(f"Missing BMC build product: {path}")
         shutil.copyfile(path, output / name)
     helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
-    helper.validate_firmware(output / "epass_bmc.bin")
+    app = helper.validate_firmware(output / "epass_bmc.bin")
+    srgnboot = (images / "srgnboot.bin").read_bytes()
+    if (len(srgnboot) < 0x400 or len(srgnboot) > 0x20000 or len(srgnboot) % 0x400 or
+            srgnboot[4:12] != b"eGON.BT0" or struct.unpack_from("<I", srgnboot, 16)[0] != len(srgnboot)
+            or srgnboot not in app):
+        raise ValueError("BMC app does not contain the current srgnboot image")
+    touch = (images / "ch32-touch.bin").read_bytes()
+    touch_hash = hashlib.sha256(touch).digest()
+    if (not touch or touch not in app or touch_hash not in srgnboot):
+        raise ValueError("BMC and srgnboot must contain matching FR4 firmware and digest")
     helper.validate_firmware(output / "bootloader.bin")
     if (output / "bootloader.bin").stat().st_size > 0x8000:
         raise ValueError("ESP bootloader overlaps partition table")
     table = (output / "partition-table.bin").read_bytes().ljust(4096, b"\xff")
     slots, (ota_offset, ota_size) = helper.parse_layout(table)
-    spl_partitions = []
-    for position in range(0, len(table), 32):
-        magic, kind, subtype, offset, size = struct.unpack_from("<HBBII", table, position)
-        if magic != 0x50AA:
-            break
-        if kind == 1 and subtype == 0x40:
-            spl_partitions.append((offset, size))
-    if spl_partitions != [(0x320000, 0x80000)]:
-        raise ValueError("BMC SPL binary partition layout changed")
     if (output / "epass_bmc.bin").stat().st_size > min(size for _, size in slots.values()):
         raise ValueError("BMC application exceeds an OTA slot")
     if (output / "ota_data_initial.bin").stat().st_size != ota_size:
         raise ValueError("Initial OTA metadata has unexpected size")
-    packer = load_module("bmc_pack_spl", source / "tools/pack_spl.py")
-    packed_spl = packer.pack_spls([(images / "sunxi-spl.bin").read_bytes()])
-    (output / "d1s_spl.bin").write_bytes(packed_spl)
     layout = json.loads((build_dir / "flasher_args.json").read_text())
     built_files = {built: name for name, built in files.items()}
     flash_files = {address: built_files[path] for address, path in layout["flash_files"].items()}
@@ -147,18 +145,11 @@ def prepare_install(args, output):
                        ota_offset: "ota_data_initial.bin", slots[0][0]: "epass_bmc.bin"}
     if {int(address, 0): name for address, name in flash_files.items()} != expected_layout:
         raise ValueError("ESP flasher_args.json does not match partition layout")
-    # This partition is part of the board contract; reject layout drift before publishing it.
-    partition_lines = (source / "partitions.csv").read_text().splitlines()
-    spl = next([field.strip() for field in line.split(",")] for line in partition_lines
-               if line.strip().startswith("d1s_spl,"))
-    if int(spl[3], 0) != 0x320000 or int(spl[4], 0) != len(packed_spl):
-        raise ValueError("BMC SPL partition layout changed")
-    flash_files["0x320000"] = "d1s_spl.bin"
     initial = {"chip": "esp32c3", "initial_install_only": True,
                "flash_files": flash_files, "write_flash_args": layout["write_flash_args"]}
     (output / "flash_args.json").write_text(json.dumps(initial, indent=2) + "\n")
     artifacts = {}
-    for name in [*files, "d1s_spl.bin", "flash_args.json"]:
+    for name in [*files, "flash_args.json"]:
         path = output / name
         artifacts[name] = {"bytes": path.stat().st_size, "sha256": digest(path)}
     manifest = {"schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
@@ -167,6 +158,9 @@ def prepare_install(args, output):
                 "sdk_lock_sha256": digest(args.sdk_lock),
                 "sdkconfig_sha256": digest(build_dir / "sdkconfig"),
                 "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
+                "touch_sha256": touch_hash.hex(),
+                "touch_version": struct.unpack_from("<I", touch, len(touch)-8)[0],
+                "srgnboot_sha256": hashlib.sha256(srgnboot).hexdigest(),
                 "requires_explicit_selection": True, "artifacts": artifacts}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     print(f"BMC images: {output}, app {artifacts['epass_bmc.bin']['bytes']} bytes")
@@ -183,6 +177,7 @@ def install(args):
         # Publish metadata last so interrupted copies cannot validate as a complete new release.
         for path in sorted(staging.iterdir(), key=lambda path: path.name == "manifest.json"):
             path.replace(output / path.name)
+        (output / "d1s_spl.bin").unlink(missing_ok=True)
 
 
 def main():
@@ -194,6 +189,7 @@ def main():
     compile.add_argument("--cmake", required=True)
     compile.add_argument("--ninja", required=True)
     compile.add_argument("--uopbridge-image", type=Path, required=True)
+    compile.add_argument("--srgnboot-image", type=Path, required=True)
     compile.add_argument("--jobs", type=int, default=1)
     output = commands.add_parser("install")
     output.add_argument("--source", type=Path, required=True)

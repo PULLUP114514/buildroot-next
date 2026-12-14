@@ -74,7 +74,7 @@ def main():
                    if line.startswith('sha256') and '.tar.xz' in line)
     manifest = {
         'schema_version': 1, 'firmware_version': str(fw_version),
-        'chip': 'CH32V006', 'ota_target': 'touch', 'wire_target': 6,
+        'chip': 'CH32V006', 'ota_target': None, 'parent': 'bmc',
         'file': args.image.name, 'bytes': size, 'sha256': sha256(args.image),
         'protocol_version': wire['TOUCH_PROTOCOL_VERSION'],
         'frame_size': wire['TOUCH_FRAME_SIZE'], 'i2c_address': wire['TOUCH_I2C_ADDRESS'],
@@ -83,7 +83,7 @@ def main():
         'compiler': 'riscv-wch-elf-gcc', 'compiler_version': version,
         'compiler_sha256': sha256(args.compiler),
         'toolchain_archive': archive[2], 'toolchain_archive_sha256': archive[1],
-        'update_policy': 'explicit-touch-target',
+        'update_policy': 'srgnboot',
     }
     args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 

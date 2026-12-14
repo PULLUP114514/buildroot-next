@@ -16,20 +16,21 @@ make -j8
 
 `output/images/` 包含：
 
-- `ch32-touch.bin`：可传给 OTA `touch` 目标的 raw 固件。
+- `ch32-touch.bin`：供 BMC 内嵌和 srgnboot 生成摘要的原始触控镜像。
 - `ch32-touch.elf`、`ch32-touch.map`：调试/定位产物。
 - `ch32-touch.json`：固件版本、长度、SHA256、Git 引用与仓库地址、协议及工具链哈希。
 - `release-manifest.json`：本次 Linux/U-Boot/触控镜像的统一清单。
 
-发布清单中默认 OTA 目标仍是 boot/rootfs；touch 为明确选择的可选目标。
-R0.5 的 boot FIT 含同一份 `ch32-touch.bin`。正常开机时 U-Boot 读取寄存器 0x90，按需烧录并复核版本。
-从工作区根目录显式更新触控：
+发布清单中触控位于 `touch_firmware`，随 BMC 应用下发。R0.5 的 srgnboot 先检查版本，按需向 BMC 取镜像并写入。维护 FIT 和 boot 不携带触控更新。更新触控后在 Buildroot 根目录执行以下命令。
 
 ```sh
-uv run --project epass_bmc/tools python epass_bmc/tools/bmc_ota.py \
-  --uboot-fit buildroot-next/output/images/u-boot.itb \
-  --image touch=buildroot-next/output/images/ch32-touch.bin --boot
+make ch32-touch-firmware-rebuild srgnboot-rebuild epass-bmc-firmware-rebuild
+make
+. output/host/environment-setup
+epntool ota-ble --bmc --no-boot --no-rootfs --dry-run
 ```
+
+确认升级范围后去掉 `--dry-run`。重启后用 `epntool package list` 核对目标与实际版本。
 
 ## 源码版本与兼容性
 

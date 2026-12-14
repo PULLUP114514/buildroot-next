@@ -26,17 +26,19 @@ class ReleaseManifestTests(unittest.TestCase):
         self.images = Path(self.temporary.name)
         self.esp = self.images / "esp"
         self.esp.mkdir()
-        for name in ("sunxi-spl.bin", "u-boot.itb", "boot.itb", "rootfs.ubi"):
+        for name in ("srgnboot.bin", "u-boot.itb", "opensbi.itb", "boot.itb", "rootfs.ubi",
+                     "boot-logo.c8.gz"):
             (self.images / name).write_bytes(name.encode())
         artifacts = {}
         for name in ("epass_bmc.bin", "bootloader.bin", "partition-table.bin", "ota_data_initial.bin",
-                     "d1s_spl.bin", "flash_args.json"):
+                     "flash_args.json"):
             data = ("fixture " + name).encode()
             (self.esp / name).write_bytes(data)
             artifacts[name] = {"bytes": len(data), "sha256": digest(data)}
         self.manifest = {
             "schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
             "source_lock_sha256": None,
+            "srgnboot_sha256": digest(b"srgnboot.bin"),
             "sdk_lock_sha256": digest((PACKAGE.parent / "esp-idf/esp-idf.hash").read_bytes()),
             "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
             "requires_explicit_selection": True, "artifacts": artifacts,
@@ -46,6 +48,22 @@ class ReleaseManifestTests(unittest.TestCase):
 
     def write_manifest(self):
         (self.esp / "manifest.json").write_text(json.dumps(self.manifest))
+
+    def test_release_includes_independent_usb_boot_logo(self):
+        for config in ("", ENABLED):
+            with self.subTest(config=config):
+                manifest = release.generate(self.images, config)
+                asset = self.images / "boot-logo.c8.gz"
+                self.assertEqual(manifest["artifacts"][asset.name], {
+                    "bytes": asset.stat().st_size, "sha256": digest(asset.read_bytes()),
+                    "usb_target": "boot_logo", "ota_target": None})
+                self.assertNotIn("boot_logo", manifest["default_ota_targets"])
+                self.assertNotIn("boot_logo", manifest["optional_ota_targets"])
+
+    def test_release_requires_boot_logo(self):
+        (self.images / "boot-logo.c8.gz").unlink()
+        with self.assertRaises(FileNotFoundError):
+            release.generate(self.images, ENABLED)
 
     def test_disabled_ignores_even_stale_esp_artifacts(self):
         (self.esp / "manifest.json").write_text("invalid stale manifest")
@@ -61,7 +79,9 @@ class ReleaseManifestTests(unittest.TestCase):
     def test_enabled_includes_verified_esp_as_optional_only(self):
         result = release.generate(self.images, ENABLED)
         self.assertEqual(result["default_ota_targets"], ["boot", "rootfs"])
-        self.assertEqual(result["optional_ota_targets"], ["uboot", "bmc"])
+        self.assertEqual(result["optional_ota_targets"], ["opensbi", "bmc"])
+        self.assertIsNone(result["artifacts"]["u-boot.itb"]["ota_target"])
+        self.assertEqual(result["artifacts"]["opensbi.itb"]["ota_target"], "opensbi")
         self.assertEqual(result["esp_firmware"], self.manifest)
         for name, artifact in self.manifest["artifacts"].items():
             expected = dict(artifact, requires_explicit_selection=True,

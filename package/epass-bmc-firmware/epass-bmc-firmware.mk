@@ -4,12 +4,12 @@
 #
 ################################################################################
 
-EPASS_BMC_FIRMWARE_VERSION = e988b4c4b530e2fe16da4709947c1ecb6a6e285a
+EPASS_BMC_FIRMWARE_VERSION = 14836d7df0d1efd55c4968d51ae44c40fa342e55
 EPASS_BMC_FIRMWARE_SITE = ssh://git@github.com/rhodesepass/bmc_fw.git
 EPASS_BMC_FIRMWARE_SITE_METHOD = git
 EPASS_BMC_FIRMWARE_LICENSE = Proprietary
 EPASS_BMC_FIRMWARE_REDISTRIBUTE = NO
-EPASS_BMC_FIRMWARE_DEPENDENCIES = host-esp-idf uboot uopbridge
+EPASS_BMC_FIRMWARE_DEPENDENCIES = host-esp-idf srgnboot uopbridge ch32-touch-firmware
 EPASS_BMC_FIRMWARE_INSTALL_TARGET = NO
 EPASS_BMC_FIRMWARE_INSTALL_IMAGES = YES
 
@@ -19,6 +19,7 @@ define EPASS_BMC_FIRMWARE_BUILD_CMDS
 		--revision $(EPASS_BMC_FIRMWARE_DL_VERSION) --source-url $(EPASS_BMC_FIRMWARE_SITE) \
 		--cmake $(BR2_CMAKE) --ninja $(HOST_DIR)/bin/ninja \
 		--uopbridge-image "$(BINARIES_DIR)/uopbridge/d1s-recovery-spl.bin" \
+		--srgnboot-image "$(BINARIES_DIR)/srgnboot.bin" \
 		--jobs $(PARALLEL_JOBS)
 endef
 

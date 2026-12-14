@@ -18,11 +18,14 @@ builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
 
 
-def firmware():
+def firmware(data=bytes(256)):
     header = bytearray(24)
     header[:2] = b"\xe9\x01"
     struct.pack_into("<H", header, 12, 5)
-    return header + struct.pack("<II", 0x3C000000, 256) + bytes(271) + b"\xef"
+    checksum = 0xef
+    for value in data:
+        checksum ^= value
+    return header + struct.pack("<II", 0x3C000000, len(data)) + data + bytes(15) + bytes([checksum])
 
 
 def partition(kind, subtype, offset, size, name):
@@ -94,15 +97,20 @@ class BuildTests(unittest.TestCase):
         spl = bytearray(1024)
         spl[4:12] = b"eGON.BT0"
         struct.pack_into("<II", spl, 12, 0x5F0A6C39, len(spl))
+        touch = b"dataTKV1" + struct.pack("<I", 123) + b"FR4\0"
+        (self.images / "ch32-touch.bin").write_bytes(touch)
+        spl[96:128] = hashlib.sha256(touch).digest()
         checksum = sum(struct.unpack("<256I", spl)) & 0xFFFFFFFF
         struct.pack_into("<I", spl, 12, checksum)
-        (self.images / "sunxi-spl.bin").write_bytes(spl)
+        (self.images / "srgnboot.bin").write_bytes(spl)
+        (self.work / "epass_bmc.bin").write_bytes(firmware(spl + touch))
         self.args = SimpleNamespace(source=self.source, images=self.images, sdk=self.sdk,
                                     sdk_lock=self.sdk_lock, cmake="/private/bin/cmake",
                                     ninja="/private/bin/ninja", jobs=3,
                                     source_lock=self.source_lock, revision=self.revision,
                                     source_url=self.source_url,
-                                    uopbridge_image=self.images / "uopbridge/d1s-recovery-spl.bin")
+                                    uopbridge_image=self.images / "uopbridge/d1s-recovery-spl.bin",
+                                    srgnboot_image=self.images / "srgnboot.bin")
 
     def lock_source(self):
         entries = []
@@ -160,7 +168,8 @@ class BuildTests(unittest.TestCase):
 
     def test_cli_passes_external_source_identity_to_both_actions(self):
         for action, extra in (("build", ["--sdk", str(self.sdk), "--cmake", "cmake", "--ninja", "ninja",
-                                        "--uopbridge-image", str(self.args.uopbridge_image)]),
+                                        "--uopbridge-image", str(self.args.uopbridge_image),
+                                        "--srgnboot-image", str(self.args.srgnboot_image)]),
                               ("install", ["--images", str(self.images), "--sdk-lock", str(self.sdk_lock)])):
             argv = ["build.py", action, "--source", str(self.source),
                     "--source-lock", str(self.source_lock), "--revision", self.revision.upper(),
@@ -253,6 +262,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("-DIDF_TARGET=esp32c3", command)
         self.assertIn("-DPROJECT_VER=br-" + self.revision[:12], command)
         self.assertIn(f"-DEPASS_UOPBRIDGE_IMAGE={self.args.uopbridge_image}", command)
+        self.assertIn(f"-DEPASS_SRGNBOOT_IMAGE={self.args.srgnboot_image}", command)
         self.assertEqual(compile.args[0], [self.args.cmake, "--build", str(self.work), "--parallel", "3"])
         for call in run.call_args_list:
             self.assertTrue(call.kwargs["check"])
@@ -280,7 +290,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "br-" + self.revision[:12])
         self.assertEqual((manifest["ota_target"], manifest["wire_target"], manifest["ota_file"]), ("bmc", 7, "epass_bmc.bin"))
         self.assertTrue(manifest["requires_explicit_selection"])
-        expected = {"epass_bmc.bin", "bootloader.bin", "partition-table.bin", "ota_data_initial.bin", "d1s_spl.bin", "flash_args.json"}
+        expected = {"epass_bmc.bin", "bootloader.bin", "partition-table.bin", "ota_data_initial.bin", "flash_args.json"}
         self.assertEqual(set(manifest["artifacts"]), expected)
         for name, entry in manifest["artifacts"].items():
             data = (output / name).read_bytes()
@@ -290,14 +300,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(layout["chip"], "esp32c3")
         self.assertEqual({int(address, 0): name for address, name in layout["flash_files"].items()},
                          {0: "bootloader.bin", 0x8000: "partition-table.bin", 0xF000: "ota_data_initial.bin",
-                          0x20000: "epass_bmc.bin", 0x320000: "d1s_spl.bin"})
+                          0x20000: "epass_bmc.bin"})
         self.assertEqual(layout["write_flash_args"], self.layout["write_flash_args"])
-        spl = (self.images / "sunxi-spl.bin").read_bytes()
-        packed = (output / "d1s_spl.bin").read_bytes()
-        self.assertEqual(len(packed), 0x80000)
-        self.assertEqual(packed[:len(spl)], spl)
-        self.assertEqual(packed[0x20000:0x20000 + len(spl)], spl)
-        self.assertEqual(packed[0x40000:], b"\xff" * 0x40000)
+        self.assertEqual(manifest["srgnboot_sha256"], sha(self.args.srgnboot_image.read_bytes()))
+        self.assertNotIn("d1s_spl.bin", layout["flash_files"].values())
 
     def test_invalid_app_and_bootloader_rejected(self):
         for name in ("epass_bmc.bin", "bootloader/bootloader.bin"):
@@ -316,7 +322,8 @@ class BuildTests(unittest.TestCase):
             builder.install(self.args)
 
     def test_app_larger_than_ota_slot_rejected(self):
-        (self.work / "epass_bmc.bin").write_bytes(firmware().ljust(0x180001, b"\xff"))
+        path = self.work / "epass_bmc.bin"
+        path.write_bytes(path.read_bytes().ljust(0x180001, b"\xff"))
         with self.assertRaisesRegex(ValueError, "OTA slot"):
             builder.install(self.args)
 
@@ -339,16 +346,13 @@ class BuildTests(unittest.TestCase):
                     builder.install(self.args)
 
     def test_invalid_spl_rejected(self):
-        (self.images / "sunxi-spl.bin").write_bytes(b"not a sunxi SPL")
+        self.args.srgnboot_image.write_bytes(b"not a sunxi SPL")
         with self.assertRaises(ValueError):
             builder.install(self.args)
 
-    def test_binary_spl_partition_must_match_exported_address(self):
-        path = self.work / "partition_table/partition-table.bin"
-        table = bytearray(path.read_bytes())
-        struct.pack_into("<II", table, 5 * 32 + 4, 0x330000, 0x70000)
-        path.write_bytes(table)
-        with self.assertRaisesRegex(ValueError, "SPL|spl"):
+    def test_app_missing_srgnboot_rejected(self):
+        (self.work / "epass_bmc.bin").write_bytes(firmware())
+        with self.assertRaisesRegex(ValueError, "srgnboot"):
             builder.install(self.args)
 
     def test_missing_build_product_does_not_publish(self):

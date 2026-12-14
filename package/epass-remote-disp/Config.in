@@ -1,0 +1,12 @@
+config BR2_PACKAGE_EPASS_REMOTE_DISP
+	bool "epass-remote-disp"
+	depends on BR2_riscv
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_USE_MMU
+	depends on BR2_USE_WCHAR
+	select BR2_PACKAGE_EPASS_APPLICATIONS
+	select BR2_PACKAGE_EPASS_TOOLS
+	select BR2_PACKAGE_USB_AIO_HANDLER
+	help
+	  ePass Next USB and Wi-Fi remote display receiver and its virtual
+	  USB driver disc. Use --usb or --wifi to select a transport.

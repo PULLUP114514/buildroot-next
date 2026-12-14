@@ -1,9 +1,0 @@
-*.o
-*.elf
-*.bin
-*.map
-test-platform
-test-usb
-test-debug
-test-swio
-/build-recovery/

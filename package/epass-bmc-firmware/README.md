@@ -1,5 +1,7 @@
 # ESP32-C3 BMC 固件
 
+BMC 提供 BLE 文件浏览、受限写入、热点挑战校验和手机端设备操作。显示救援桥使用 `EPASS_DISPLAY_RESCUE` 构建。BLE GATT 0008/0009 的请求和回包分片见 BMC 仓库的 `docs/wifi-files.md`。
+
 `BR2_PACKAGE_EPASS_BMC_FIRMWARE=y` 将 BMC 纳入普通 Buildroot 构建，
 ePass 默认配置已启用。包只安装到 `output/images/esp/`，不进入 Linux rootfs。
 
@@ -12,19 +14,33 @@ make epass-bmc-firmware
 `host-esp-idf` 自动下载固定 ESP-IDF 6.0.2、配套 RISC-V 工具链和锁定的
 Python 依赖，全部进入 Buildroot 下载缓存。运行环境位于
 `output/host/opt/esp-idf/`，不使用用户的 IDF_PATH、venv 或 ~/.espressif。
-支持 Linux x86_64 构建主机。固件包依赖正常 U-Boot，以同次构建的
-`sunxi-spl.bin` 生成 ESP 的两份正常 SPL 分区镜像。
+支持 Linux x86_64 构建主机。BMC 应用从独立的 `srgnboot` 包嵌入正常启动
+首级 `output/images/srgnboot.bin`，另将同目录 `ch32-touch.bin` 作为 SPI0 维护数据。发布时会校验其内容与本次构建一致。
+修改首级后，在 Buildroot 根目录依次运行 `make srgnboot-rebuild` 和
+`make epass-bmc-firmware-rebuild`。
 
-BMC 固件包依赖 Buildroot 内置的 `uopbridge` 包，并嵌入其生成的
-`output/images/uopbridge/d1s-recovery-spl.bin`。源码位于 `package/uopbridge/src`，
-FEL 用的 `bridge-n0.5.bin` 也安装在同一个输出目录。
+BMC 固件包依赖 `uopbridge`，并嵌入其生成的
+`output/images/uopbridge/d1s-recovery-spl.bin`。桥源码由 [uopbridge 配方](../uopbridge/uopbridge.mk) 锁定，
+救援首级内嵌的 `bridge-srgncity.bin` 同时安装在这个输出目录，供主机从 FEL 加载。
 修改桥接或救援源码后，先执行 `make uopbridge-rebuild`，再执行
 `make epass-bmc-firmware-rebuild`。
 
 ## 源码与维护
 
-源码通过 Buildroot 的 Git 下载机制获取，不再保留 `src/` 副本，也不读取
-工作区 `epass_bmc/` 的未提交改动。
+普通构建直接下载配方锁定的 Git 提交。BMC 和 `epass-remote-disp` 的锁定版本共同支持无线副屏流会话、BLE 启动与键鼠回传。开发时可设置 `EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR` 使用本地源码。执行 `make BR2_PACKAGE_OVERRIDE_FILE= epass-bmc-firmware` 可跳过 `local.mk` 构建锁定版本。
+
+BMC 使用固定平台 `srgncity`，从 NVS 的 `bootinfo/model` 读取显示型号。空值或无效名称使用 `ArkEPassNext`。首级按平台加载含固定面板的设备树。首次切换到这一版启动链时，应同时刷写带新首级的 BMC 和带 `fdt-srgncity` 的 `boot.itb`。
+
+BLE 命令
+`material-capacity` 在开 Wi-Fi 前通过 SPI 向 Linux 的 `epnfiles`
+查询实时容量，Linux 需支持 EFS1 操作 14。手机从 BLE、USB 或管理
+Wi-Fi 会话发送 `time` 时遵守设备自动校时开关，显式发送 `date`
+可强制校时。`time-status` 可读取开关及当前时钟。
+
+BMC 自身 OTA 进行中或镜像已提交后，手机可通过 BLE 发送 `wifi-stop`。
+该命令释放热点和当前 Wi-Fi 连接；镜像提交和重启仍分别由 `ota-finish`、`ota-reboot` 控制。
+
+BMC 在 `device-info.capabilities` 声明 `wifi_ap_owned`。手机通过 BLE 发送 `wifi-ap-owned` 启动或认领当前设备热点，同一 AP 反复认领会沿用已有 SSID、密码与管理令牌。冷启动手机热点会使用基于设备标识的稳定 SSID、保存在 NVS 的独立随机 WPA2 密码，并生成新的管理令牌。`wifi-stop-owned` 立即释放当前连接认领的热点。意外断开 BLE 后，BMC 在约 20 秒后回收原热点。此间如果另一条 BLE 连接重新认领，或者板端另行开启网络，新会话继续运行。
 
 - 仓库：`ssh://git@github.com/rhodesepass/bmc_fw.git`。
 - 下载包配方的 `EPASS_BMC_FIRMWARE_VERSION` 指定的 Git 提交。
@@ -47,9 +63,8 @@ FEL 用的 `bridge-n0.5.bin` 也安装在同一个输出目录。
 
 - `epass_bmc.bin`：ESP 应用，唯一的 ESP OTA 输入，wire target 7。
 - `bootloader.bin`、`partition-table.bin`、`ota_data_initial.bin`：初始安装产物。
-- `d1s_spl.bin`：同次构建的正常 SPL 双槽分区镜像。
 - `flash_args.json`：完整初始布局与地址，明确标记 initial_install_only。
-- `manifest.json`：各文件长度/哈希、Git 仓库与下载引用、SDK 锁哈希和配置哈希。
+- `manifest.json` 记录各文件长度和哈希、内嵌首级的 `srgnboot_sha256`、Git 来源、SDK 锁哈希和配置哈希。
 
 主发布清单 `release-manifest.json` 核验 ESP 产物，并把 bmc 标为显式可选目标。
 完整初始布局会写分区表和 OTA 元数据，不可当普通应用更新包使用。
@@ -59,16 +74,16 @@ FEL 用的 `bridge-n0.5.bin` 也安装在同一个输出目录。
 首次启用 APP 关机深睡时，必须部署同次构建的 bootloader 和应用。
 仅应用 OTA 会保留旧 bootloader，固件此时报告 `sleep=bootloader_required`。
 不要用完整初始布局覆盖现有设备；USB 更新可通过 `--esp-bootloader` 显式选择
-配套 bootloader，并保留现有分区表、OTA 元数据与 SPL。
+配套 bootloader，并保留现有分区表与 OTA 元数据。
 
 ```sh
 # 仅升级 ESP，BLE
 python3 flasher/ota.py --address AA:BB:CC:DD:EE:FF --no-system --esp
-# 同一 Wi-Fi 会话升级系统、WCH 和 ESP
-python3 flasher/ota.py --transport wifi --url http://192.168.4.1 --wch --esp
+# 同一 Wi-Fi 会话升级系统和 ESP
+python3 flasher/ota.py --transport wifi --url http://192.168.4.1 --esp
 ```
 
 ESP 自身 OTA 需要设备已安装支持 bmc target 7 的版本；首次启用仍需 USB。
-组合升级先暂存 ESP 备用槽，再更新系统/WCH，全部成功才提交并重启 ESP。
-这不是三芯片原子更新：D1s/WCH 是原地写入，需要保持跨版本兼容。
+组合升级先暂存 ESP 备用槽，再更新选定的 NAND 分区，全部成功才提交并重启 ESP。
+触控固件随 ESP 应用下发，由 srgnboot 在下次启动时检查并按需更新。NAND 分区原地写入，ESP 提交失败不会撤销已写入的分区。
 ESP 重启后重新 BLE 配网获取新 token，再查询运行分区和版本验证启动结果。
