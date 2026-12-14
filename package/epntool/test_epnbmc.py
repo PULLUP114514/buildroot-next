@@ -20,7 +20,10 @@ class TargetHelperTest(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / "board/rhodesisland/epass-next/src/epnbmc.c"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                         f'-DBMC_SYSFS="{cls.root}/"', f'-DBMC_MTD_TABLE="{cls.table}"',
-                        f'-DBMC_MTD_PREFIX="{cls.root}/mtd"', str(source), "-o", str(cls.binary)], check=True)
+                        f'-DBMC_MTD_PREFIX="{cls.root}/mtd"',
+                        f'-DEPASS_BLE_LOCK="{cls.root}/epble.lock"',
+                        f'-DEPASS_PASS_DIR="{cls.root}/streetpass"',
+                        str(source), "-lz", "-o", str(cls.binary)], check=True)
         cls.nanddump = cls.root / "nanddump"
         cls.environment = dict(os.environ, PATH=f"{cls.root}:{os.environ['PATH']}")
 
@@ -46,6 +49,20 @@ class TargetHelperTest(unittest.TestCase):
         result = self.run_helper("wifi-status")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '{"state":"ready"}\n')
+        ble_req = self.root / "ble_request"
+        ble_req.write_text("")
+        res_ble = self.run_helper("ble", "ble-name")
+        self.assertEqual(res_ble.returncode, 0, res_ble.stderr)
+        self.assertEqual(res_ble.stdout, "ble-name")
+        res_pass = self.run_helper("pass-status")
+        self.assertEqual(res_pass.returncode, 0, res_pass.stderr)
+        self.assertEqual(res_pass.stdout, "ble-pass-status")
+        res_mode = self.run_helper("pass-mode", "auto")
+        self.assertEqual(res_mode.returncode, 0, res_mode.stderr)
+        self.assertEqual(res_mode.stdout, "ble-pass-mode auto")
+        self.assertEqual(self.run_helper("pass-enable", "off").stdout, "ble-pass-enable off")
+        self.assertEqual(self.run_helper("pass-enable", "on", "--confirm").stdout,
+                         "ble-pass-enable on confirm")
 
     def test_hash_checks_bytes_count_and_child_status(self):
         data = b"NAND readback data"

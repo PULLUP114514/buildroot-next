@@ -81,7 +81,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 inspection = asyncio.create_task(inspect_panes())
                 return Attachment()
 
-            with patch.object(epntool, "ble_api", return_value=(factory, None)), patch("epntool_monitor.asyncio.create_subprocess_exec", side_effect=attach):
+            with patch.object(epntool, "connect_device", factory), patch("epntool_monitor.asyncio.create_subprocess_exec", side_effect=attach):
                 await asyncio.wait_for(monitor(args), 10)
                 await inspection
             factory.assert_called_once()

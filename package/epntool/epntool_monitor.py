@@ -42,9 +42,7 @@ def pane(endpoint, channel):
 
 
 async def monitor(args):
-    from epntool import ble_api, control, LOG, UART_RX, UART_TX
-
-    client_type, _ = ble_api()
+    from epntool import connect_device, control, LOG, UART_RX, UART_TX
     session = f"epntool-{os.getpid()}"
 
     def tmux(*arguments, check=True):
@@ -68,8 +66,7 @@ async def monitor(args):
             for name in endpoints:
                 sinks[name] = stack.enter_context(open(args.log_dir / f"{stamp}-{name}.log", "ab", buffering=0))
 
-        async with client_type(args.mac, timeout=args.timeout,
-                               disconnected_callback=lambda _client: stop.set()) as client:
+        async with connect_device(args, disconnected_callback=lambda _client: stop.set()) as client:
             async def serve(reader, writer, channel):
                 task = asyncio.current_task()
                 tasks.add(task)
@@ -87,10 +84,14 @@ async def monitor(args):
 
                 output_task = asyncio.create_task(output())
                 try:
-                    while data := await reader.read(244):
+                    while data := await reader.read(224):
                         if channel == "app":
-                            characteristic = client.services.get_characteristic(UART_RX)
-                            maximum = min(244, characteristic.max_write_without_response_size)
+                            max_chunk = getattr(client, "max_plaintext_chunk", None)
+                            if callable(max_chunk):
+                                maximum = max_chunk(UART_RX)
+                            else:
+                                characteristic = client.services.get_characteristic(UART_RX)
+                                maximum = min(224, max(1, characteristic.max_write_without_response_size - 20))
                             for offset in range(0, len(data), maximum):
                                 await client.write_gatt_char(UART_RX, data[offset:offset + maximum], response=True)
                 except Exception as error:

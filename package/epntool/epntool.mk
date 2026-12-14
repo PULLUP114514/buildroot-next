@@ -4,13 +4,15 @@
 #
 ################################################################################
 
-HOST_EPNTOOL_VERSION = 0.1.0
+HOST_EPNTOOL_VERSION = 0.2.0
 HOST_EPNTOOL_SOURCE =
-HOST_EPNTOOL_DEPENDENCIES = host-python3 host-python-pip \
-	host-usb_aio_handler host-dfu-util host-environment-setup host-wch-riscv-toolchain
+HOST_EPNTOOL_DEPENDENCIES = host-python3 host-python-pip host-patchelf \
+	host-usb_aio_handler host-dfu-util host-environment-setup host-wch-riscv-toolchain \
+	host-epass-apk host-fakeroot
 HOST_EPNTOOL_ROOT = $(HOST_DIR)/lib/epntool
 
 HOST_EPNTOOL_EXTRA_DOWNLOADS = \
+	https://files.pythonhosted.org/packages/70/f1/f14d5b8eeb4b2cd62b9f9f847eb6605f103df89ef619ac68f92f748614ea/pillow-12.1.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl \
 	https://files.pythonhosted.org/packages/e8/f3/5d43ffc866b4398080452bc301ad39bacc87b608f9fa83ec55bce94b8b6d/bitarray-3.10.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl \
 	https://files.pythonhosted.org/packages/bf/02/1a870bab76f2896d827aa4963be95e56675ffa1453e53525d13c43036edf/bitstring-4.4.0-py3-none-any.whl \
 	https://files.pythonhosted.org/packages/e9/02/4e7d553a7ac4b4238b38b3c1b80d486e9d4436f8d2acbf87a0997fe3f402/cffi-2.1.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl \
@@ -41,6 +43,7 @@ HOST_EPNTOOL_ENV = env -u PYTHONHOME -u PYTHONPATH \
 define HOST_EPNTOOL_INSTALL_CMDS
 	$(HOST_MAKE_ENV) $(HOST_EPNTOOL_ENV) $(HOST_DIR)/bin/python3 -m venv \
 		--without-pip $(HOST_EPNTOOL_ROOT)/venv
+	ln -sfr $(HOST_DIR)/bin/python3 $(HOST_EPNTOOL_ROOT)/venv/bin/python3
 	$(HOST_MAKE_ENV) $(HOST_EPNTOOL_ENV) $(HOST_DIR)/bin/python3 -m pip \
 		--isolated --no-cache-dir --python $(HOST_EPNTOOL_ROOT)/venv/bin/python install \
 		--no-index --find-links $(HOST_EPNTOOL_DL_DIR) --no-deps --require-hashes \
@@ -48,14 +51,25 @@ define HOST_EPNTOOL_INSTALL_CMDS
 	$(HOST_MAKE_ENV) $(HOST_EPNTOOL_ENV) $(HOST_EPNTOOL_ROOT)/venv/bin/python -m pip \
 		--isolated --no-cache-dir install --no-index --find-links $(HOST_EPNTOOL_DL_DIR) \
 		--no-build-isolation --no-deps --require-hashes -r $(HOST_EPNTOOL_PKGDIR)/requirements.lock
+	# host-finalize converts the wheel's inherited RPATH to a non-transitive RUNPATH.
+	for lib in $(HOST_EPNTOOL_ROOT)/venv/lib/python*/site-packages/pillow.libs/*.so*; do \
+		$(HOST_DIR)/bin/patchelf --set-rpath '$$ORIGIN' "$$lib" || exit 1; \
+	done
 	$(HOST_MAKE_ENV) $(HOST_EPNTOOL_ENV) $(HOST_EPNTOOL_ROOT)/venv/bin/python -m pip check
+	$(HOST_EPNTOOL_ROOT)/venv/bin/python -c 'from PIL import Image'
 	$(INSTALL) -D -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool.py $(HOST_DIR)/lib/epntool/epntool.py
+	ln -sfr "$(BINARIES_DIR)/epass-srgncity-qc.zip" "$(HOST_EPNTOOL_ROOT)/epass-srgncity-qc.zip"
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_monitor.py $(HOST_DIR)/lib/epntool/epntool_monitor.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_device.py $(HOST_DIR)/lib/epntool/epntool_device.py
+	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_repository.py $(HOST_DIR)/lib/epntool/epntool_repository.py
+	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_compat.py $(HOST_DIR)/lib/epntool/epntool_compat.py
+	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_packages.py $(HOST_DIR)/lib/epntool/epntool_packages.py
+	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_pack.py $(HOST_DIR)/lib/epntool/epntool_pack.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/entry.py $(HOST_DIR)/lib/epntool/entry.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/README.md $(HOST_DIR)/lib/epntool/README.md
 	mkdir -p $(HOST_DIR)/lib/epntool/flasher
 	$(INSTALL) -m 0644 $(TOPDIR)/flasher/*.py $(HOST_DIR)/lib/epntool/flasher/
+	$(INSTALL) -m 0644 $(TOPDIR)/board/rhodesisland/epass-next/scripts/srgnlogo.py $(HOST_DIR)/lib/epntool/flasher/
 	$(INSTALL) -m 0644 $(TOPDIR)/flasher/wch-uopbridge.cfg $(HOST_DIR)/lib/epntool/flasher/
 	$(INSTALL) -D -m 0755 $(HOST_EPNTOOL_PKGDIR)/epntool $(HOST_DIR)/bin/epntool
 endef

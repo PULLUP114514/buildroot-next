@@ -67,14 +67,18 @@ class UsbSession:
         serial = getattr(args, "serial", None)
         if serial:
             devices = [device for device in devices if device.serial_number == serial]
-        if len(devices) != 1:
-            raise RuntimeError("无法唯一确定 USB APP 设备；请连接一台设备或使用 --serial 指定")
         port = getattr(args, "usb_port", None)
         if port is not None:
-            expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
-            if (devices[0].bus, devices[0].address) != expected:
-                raise RuntimeError("正常 APP USB 设备位置与救援端口不一致")
-        self.client = module.UsbResponderClient(0x1d6b, 0x0203, serial=serial,
+            try:
+                expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
+            except FileNotFoundError:
+                raise RuntimeError(f"USB 端口 {port.name} 上未发现 APP 设备") from None
+            devices = [device for device in devices if (device.bus, device.address) == expected]
+            if not devices:
+                raise RuntimeError(f"USB APP 设备与指定端口 {port.name} 不一致")
+        if len(devices) != 1:
+            raise RuntimeError("无法唯一确定 USB APP 设备；请仅连接一台设备或指定目标")
+        self.client = module.UsbResponderClient(0x1d6b, 0x0203, device=devices[0],
                                                timeout_ms=int(args.timeout * 1000))
         self.timeout_ms = int(args.timeout * 1000)
 
@@ -118,10 +122,10 @@ def provision_usb(args, request):
     raise TimeoutError("USB 配网等待 Wi-Fi 就绪超时")
 
 
-def verify_system(args, images, *, boot_ready=False):
-    filenames = {"spl": ("boot0", "sunxi-spl.bin"), "uboot": ("uboot", "u-boot.itb"),
+def verify_system(args, images, *, boot_ready=False, logo_result=None):
+    filenames = {"opensbi": ("opensbi", "opensbi.itb"),
                  "boot": ("boot", "boot.itb"), "rootfs": ("rootfs", "rootfs.ubi")}
-    selected = list(dict.fromkeys(args.only or filenames))
+    selected = list(dict.fromkeys(filenames if args.only is None else args.only))
     expected = []
     for name in selected:
         partition, filename = filenames[name]
@@ -142,6 +146,20 @@ def verify_system(args, images, *, boot_ready=False):
             if actual != digest:
                 raise RuntimeError(f"{partition} 校验失败：设备={actual}，镜像={digest}")
             print(f"VERIFIED {partition} {length} SHA256={digest}")
+        if logo_result is not None:
+            # The ROM stamps boot_media, but leaves the selected image checksum and lengths intact.
+            output = session.command("for a in 0x2000c 0x20010 0x2003c; do devmem \"$a\" 32 || exit 1; done")
+            actual = [int(word, 16) for word in output.splitlines()]
+            expected_logo = [logo_result[key] for key in ("egon_checksum", "egon_len", "gzip_len")]
+            dump = session.command("od -An -v -tu1 /proc/device-tree/chosen/srgn,bootinfo")
+            info = bytes(int(byte) for byte in dump.split())
+            if not 1 < len(info) <= 768 or info[-1] or b"\x00" in info[:-1]:
+                raise RuntimeError("SRAM bootinfo 回读无效")
+            info_sum = sum(byte << (8 * (i % 4)) for i, byte in enumerate(info))
+            expected_logo[0] = (expected_logo[0] + info_sum) & 0xffffffff
+            if actual != expected_logo:
+                raise RuntimeError(f"Logo 已写入，但启动 SRAM 头不匹配：设备={actual}，期望={expected_logo}")
+            print(f"VERIFIED boot_logo {actual[2]} B，启动 eGON {actual[1]} B，checksum={actual[0]:#010x}")
         if boot_ready:
             status = session.command("cd /sys/class/power_supply/epass-bmc && cat boot_ready bmc_version")
             ready, _, version = status.partition("\n")

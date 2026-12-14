@@ -40,6 +40,42 @@ class UsbTest(unittest.TestCase):
                 device.UsbSession(SimpleNamespace(serial=None, timeout=10))
         module.UsbResponderClient.assert_not_called()
 
+    def test_usb_port_opens_only_the_matching_device(self):
+        module = Mock()
+        d1s = Mock(bus=1, address=12)
+        f1c = Mock(bus=7, address=24)
+        module.usb.core.find.return_value = [f1c, d1s]
+        with tempfile.TemporaryDirectory() as directory, patch.object(device, "usb_client_module", return_value=module):
+            port = Path(directory)
+            (port / "busnum").write_text("1\n")
+            (port / "devnum").write_text("12\n")
+            with device.UsbSession(SimpleNamespace(usb_port=port, timeout=10)):
+                pass
+        module.UsbResponderClient.assert_called_once_with(0x1d6b, 0x0203, device=d1s, timeout_ms=10000)
+
+    def test_sync_time_obeys_policy_and_force_uses_explicit_time(self):
+        session = Mock()
+        session.client.devinfo.return_value = {"model": "Arbitrary Model", "platform": "srgncity", "arch": "riscv64"}
+        parser = epntool.parser()
+        with patch.object(device, "UsbSession") as constructor:
+            constructor.return_value.__enter__.return_value = session
+            session.command.side_effect = ["1 0 480 12 1796250000", "1 0 480 12 1796250001"]
+            args = parser.parse_args(["sync-time", "--usb"])
+            self.assertEqual(args.via, "usb")
+            self.assertIsNone(epntool.sync_time_usb(args))
+            self.assertRegex(session.control.call_args.args[0], r"^time [0-9]+ -?[0-9]+$")
+
+            args = parser.parse_args(["sync-time", "--usb", "--force", "2026-12-03T09:30:00+08:00"])
+            session.command.side_effect = ["1 0 480 12 1796250000", "1 0 480 13 1796261400"]
+            self.assertEqual(epntool.sync_time_usb(args)[3], 13)
+            self.assertEqual(session.control.call_args.args[0], "date 1796261400 480")
+
+            session.reset_mock()
+            session.client.devinfo.return_value = {"model": "ArkEPassNext R0.5", "platform": "other", "arch": "riscv64"}
+            with self.assertRaisesRegex(RuntimeError, "需要 D1s"):
+                epntool.sync_time_usb(args)
+            session.control.assert_not_called()
+
     def test_command_error_and_timeout_never_accepted(self):
         session = object.__new__(device.UsbSession)
         session.timeout_ms = 1000
@@ -90,6 +126,73 @@ class UsbTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 device.verify_system(args, images)
             constructor.assert_not_called()
+
+    def test_verify_logo_receipt_against_bootrom_sram_and_ready(self):
+        args = SimpleNamespace(only=[], dry_run=False)
+        receipt = {"gzip_len": 512, "egon_len": 0x10000, "egon_checksum": 0xf1234567}
+        header = "0xF12345C8\n0x00010000\n0x00000200\n"
+        with tempfile.TemporaryDirectory() as directory, patch.object(device, "UsbSession") as constructor:
+            session = constructor.return_value.__enter__.return_value
+            session.command.side_effect = [header, "97 0", "1\nbr-test"]
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                device.verify_system(args, Path(directory), boot_ready=True, logo_result=receipt)
+            self.assertIn("VERIFIED boot_logo", output.getvalue())
+            session.execute.assert_not_called()
+            query = session.command.call_args_list[0].args[0]
+            offsets = [int(word.rstrip(";"), 16) for word in query.split() if word.startswith("0x")]
+            self.assertEqual(offsets, [0x2000c, 0x20010, 0x2003c])
+            for incorrect in ("0xBADC0DE\n0x10000\n0x200", "0xF1234567\n0x8000\n0x200",
+                              "0xF1234567\n0x10000\n0x0"):
+                with self.subTest(header=incorrect):
+                    session.command.side_effect = [incorrect, "97 0"]
+                    with self.assertRaisesRegex(RuntimeError, "SRAM"):
+                        device.verify_system(args, Path(directory), boot_ready=True, logo_result=receipt)
+
+
+class ModelTest(unittest.IsolatedAsyncioTestCase):
+    async def test_set_waits_for_same_port_then_checks_model(self):
+        usb = epntool.backend("flash")
+        args = epntool.parser().parse_args(["model", "set", "ArkEPassNext R0.6", "--usb-port", "1-2"])
+        port = args.usb_port
+        image = Path("bridge-srgncity.bin")
+        identity = {"model": "ArkEPassNext R0.5", "platform": "srgncity", "arch": "riscv64"}
+        for case in ("changed", "unchanged", "wrong-platform", "wrong-readback", "port-moved"):
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                first = identity.copy()
+                if case == "unchanged":
+                    first["model"] = args.model
+                if case == "wrong-platform":
+                    first["platform"] = "unknown"
+                final = dict(identity, model=args.model) if case != "wrong-readback" else identity
+                sessions = stack.enter_context(patch.object(device, "UsbSession"))
+                session = sessions.return_value.__enter__.return_value
+                session.client.devinfo.side_effect = [first, final]
+                stack.enter_context(patch.object(epntool, "wait_flash_usb", new_callable=AsyncMock))
+                stack.enter_context(patch.object(epntool, "flash_target", side_effect=[None, (port, False)]))
+                stack.enter_context(patch.object(epntool, "inject_bridge", new_callable=AsyncMock))
+                stack.enter_context(patch.object(usb, "bridge_device", return_value=None if case == "port-moved" else port))
+                stack.enter_context(patch.object(usb, "BRIDGE_FINISH_INTERVAL", 0))
+                control = stack.enter_context(patch.object(usb, "bridge_control"))
+                finish = stack.enter_context(patch.object(usb, "finish_fel"))
+                if case in ("changed", "unchanged"):
+                    await epntool.set_usb_model(args, usb, port, image)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await epntool.set_usb_model(args, usb, port, image)
+                for call in sessions.call_args_list:
+                    self.assertEqual(call.args[0].usb_port, port)
+                if case in ("unchanged", "wrong-platform"):
+                    session.control.assert_not_called()
+                    session.execute.assert_not_called()
+                else:
+                    session.control.assert_called_once_with("bootinfo-set model=ArkEPassNext R0.6")
+                    session.execute.assert_called_once_with("fel")
+                if case in ("changed", "wrong-readback"):
+                    control.assert_called_once_with(port, 0x53, 0x4550, 2)
+                    self.assertEqual(finish.call_args.args[0], port)
+                    self.assertEqual(session.client.devinfo.call_count, 2)
+                else:
+                    control.assert_not_called()
 
 
 class FelUsbTest(unittest.IsolatedAsyncioTestCase):
