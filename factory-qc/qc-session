@@ -1,0 +1,146 @@
+#!/bin/sh
+input_node() {
+    for path in /sys/class/input/event*/device/name; do
+        [ "$(cat "$path")" = "$1" ] || continue
+        path=${path%/device/name}
+        echo "/dev/input/${path##*/}"
+        return 0
+    done
+    return 1
+}
+panel_stop() {
+    if [ -n "$panel_pid" ]; then
+        kill "$panel_pid" 2>/dev/null
+        wait "$panel_pid" 2>/dev/null
+        panel_pid=
+        echo "$brightness" > "$bl"
+        exec 3>&-
+    fi
+    return 0
+}
+trap panel_stop EXIT
+panel_start() {
+    panel_stop
+    set -- /sys/class/drm/card*-DSI-1
+    connector=$(cat "$1/connector_id") || return 1
+    card=${1##*/}; card=${card%-DSI-1}
+    set -- /sys/class/backlight/*/brightness
+    bl=$1
+    brightness=$(cat "$bl") || return 1
+    [ -p /tmp/panel-input ] || mkfifo /tmp/panel-input || return 1
+    exec 3<>/tmp/panel-input
+    modetest -M sun4i-drm -s "$connector:720x1280" <&3 >/tmp/panel-log 2>&1 &
+    panel_pid=$!
+    sleep 1
+    kill -0 "$panel_pid" && grep -qx enabled "/sys/class/drm/$card-DSI-1/enabled" || {
+        cat /tmp/panel-log; panel_stop; return 1
+    }
+    echo 7 > "$bl"
+}
+check() {
+    case "$1" in
+    hello) echo "EPASS-QC-1 $(cat /sys/kernel/config/usb_gadget/qc/strings/0x409/serialnumber)" ;;
+    boot-id) cat /proc/sys/kernel/random/boot_id ;;
+    exit-qc)
+        touch /tmp/qc-exit-request || return 1
+        echo EXIT-REQUESTED ;;
+    ui-status)
+        printf 'BOOT-ID '; cat /proc/sys/kernel/random/boot_id
+        cat /tmp/qc-auto.tsv /tmp/qc-manual.tsv 2>/dev/null
+        [ -e /tmp/qc-auto.done ] && echo AUTO-DONE
+        [ -e /tmp/qc-summary.done ] && echo SUMMARY-DONE
+        if [ -e /tmp/qc-exit-done ]; then
+            sed 's/^/PARK /' /tmp/qc-park.log
+            echo 'PAGE exit'
+            touch /tmp/qc-exit-acked
+        elif [ -e /tmp/qc-exit-request ]; then
+            echo 'PAGE exiting'
+        elif grep -qw epass_qc_ui=1 /proc/cmdline; then
+            cat /tmp/qc-page 2>/dev/null || echo 'PAGE loading'
+        else
+            echo 'PAGE terminal'
+        fi
+        return 0 ;;
+    ui-log) tail -20 /tmp/qc-panel.log ;;
+    board) printf '%s %s\n' "$(tr -d '\000' </proc/device-tree/srgn,platform)" "$(uname -m)"
+           uname -r; grep MemTotal /proc/meminfo ;;
+    installed)
+        while read -r part length expected; do
+            result=$(epnbmc hash "$part" "$length") || return 1
+            echo "$part $length $result"
+            [ "${result%% *}" = "$expected" ] || return 1
+        done </installed ;;
+    nand)
+        for m in /sys/class/mtd/mtd*; do
+            [ -r "$m/name" ] || continue
+            [ "$(cat "$m/name")" = boot ] || continue
+            dd if="/dev/${m##*/}" of=/tmp/nand-page bs=2048 count=1 2>/dev/null &&
+                [ "$(wc -c </tmp/nand-page)" -eq 2048 ] || return 1
+            sha256sum /tmp/nand-page; cat /proc/mtd; return 0
+        done
+        return 1 ;;
+    temp)
+        set -- /sys/class/thermal/thermal_zone*/temp
+        temp=$(cat "$1") && echo "$temp m°C" && [ "$temp" -gt -40000 ] && [ "$temp" -lt 125000 ] ;;
+    bmc|battery|ble|bmc_uart|charger|touch_ram|xtal_ppm) /bin/sh /qc-bmc "$1" ;;
+    sd)
+        [ -b /dev/mmcblk0 ] || { echo '未检测到测试卡'; return 2; }
+        echo 1 > /sys/block/mmcblk0/force_ro || return 1
+        dd if=/dev/mmcblk0 of=/tmp/sd-block bs=4096 count=1 2>/dev/null &&
+            [ "$(wc -c </tmp/sd-block)" -eq 4096 ] && cat /sys/block/mmcblk0/device/cid && sha256sum /tmp/sd-block ;;
+    touch) input_node 'CH32 touch slider' ;;
+    keys) input_node keys ;;
+    slide) node=$(input_node 'CH32 touch slider') && /input-test slide "$node" ;;
+    press) node=$(input_node keys) && /input-test key "$node" ;;
+    inputs-start)
+        touch_node=$(input_node 'CH32 touch slider') && key_node=$(input_node keys) || return 1
+        if [ -e /tmp/qc-input-active ] && [ ! -e /tmp/qc-input-done ]; then
+            echo 'INPUTS READY'; return 0
+        fi
+        rm -f /tmp/qc-input-done
+        : > /tmp/qc-input-slide; : > /tmp/qc-input-press
+        touch /tmp/qc-input-active || return 1
+        (
+            /input-test slide "$touch_node" --watch >/tmp/qc-input-slide &
+            p=$!
+            /input-test key "$key_node" --watch >/tmp/qc-input-press &
+            q=$!
+            wait "$p"; wait "$q"
+            touch /tmp/qc-input-done
+        ) </dev/null >/dev/null 2>&1 &
+        echo 'INPUTS READY' ;;
+    inputs-status)
+        [ -e /tmp/qc-input-active ] || return 1
+        cat /tmp/qc-input-slide /tmp/qc-input-press
+        if [ -e /tmp/qc-exit-done ]; then echo 'PAGE exit'
+        elif [ -e /tmp/qc-exit-request ]; then echo 'EXIT-REQUESTED'
+        elif [ -e /tmp/qc-input-done ]; then echo 'INPUTS DONE'
+        fi
+        return 0 ;;
+    display) panel_start ;;
+    dim) [ -n "$panel_pid" ] && echo 2 > "$bl" ;;
+    bright) [ -n "$panel_pid" ] && echo 7 > "$bl" ;;
+    panel-stop) panel_stop ;;
+    audio)
+        [ -c /dev/snd/pcmC0D0p ] && tinypcminfo -D 0 -d 0 >/tmp/pcm || return 1
+        sed -n '/^PCM out:/,/^PCM in:/p' /tmp/pcm | grep 'Format Name:.*S16_LE' ;;
+    tone) tinyplay /tone.wav -D 0 -d 0 ;;
+    logs) dmesg | grep -Ei 'spinand|spi-nand|epass.bmc|ch32|mmc0|dsi|error|failed' | tail -65 ;;
+    *) return 1 ;;
+    esac
+}
+if [ "${1:-}" = --check ]; then
+    check "$2"
+    exit $?
+fi
+stty raw -echo
+while IFS= read -r request; do
+    if [ -e /tmp/qc-exit-request ]; then
+        case "$request" in
+            hello|boot-id|exit-qc|ui-status|inputs-status|ui-log|logs|board|panel-stop) ;;
+            *) if [ -e /tmp/qc-exit-done ]; then echo 'PAGE exit'; else echo 'EXIT-REQUESTED'; fi
+               printf 'QC-END %s 1\n' "$request"; continue ;;
+        esac
+    fi
+    check "$request"; printf '\nQC-END %s %d\n' "$request" "$?"
+done

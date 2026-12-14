@@ -1,0 +1,14 @@
+config BR2_TARGET_EPASS_FACTORY_QC
+	bool "ePass Next srgncity RAM factory QC bundle"
+	depends on BR2_riscv && BR2_RISCV_64 && BR2_TOOLCHAIN_USES_MUSL
+	depends on BR2_LINUX_KERNEL && BR2_TARGET_OPENSBI_INSTALL_DYNAMIC_IMG
+	depends on BR2_PACKAGE_HOST_ESP_IDF_SUPPORTS && BR2_PACKAGE_HOST_WCH_RISCV_TOOLCHAIN_SUPPORTS
+	depends on BR2_PACKAGE_BUSYBOX && BR2_PACKAGE_EPASS_TOOLS && BR2_PACKAGE_EPASS_FONTS
+	depends on BR2_PACKAGE_LIBDRM_INSTALL_TESTS && BR2_PACKAGE_TINYALSA_TOOLS
+	depends on BR2_PACKAGE_SRGNVDEC_AAC && BR2_PACKAGE_SRGNBOOT
+	depends on BR2_PACKAGE_FREETYPE && BR2_PACKAGE_LIBPNG && BR2_PACKAGE_MTD_NANDDUMP
+	select BR2_PACKAGE_HOST_ESP_IDF
+	help
+	  Include epass-srgncity-qc.zip in images/ for normal srgncity builds.
+	  The ePass defconfig can also build this bundle on demand with
+	  "make epass-factory-qc". The bundle runs from RAM over FEL.

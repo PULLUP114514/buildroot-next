@@ -17,5 +17,6 @@ source "fs/ubi/Config.in"
 source "fs/ubifs/Config.in"
 source "fs/xfs/Config.in"
 source "fs/yaffs2/Config.in"
+source "factory-qc/Config.in"
 
 endmenu

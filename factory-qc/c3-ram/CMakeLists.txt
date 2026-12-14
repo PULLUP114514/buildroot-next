@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+set(COMPONENTS main)
+add_link_options("-Wl,-T,${CMAKE_CURRENT_LIST_DIR}/rtc-scratch.ld")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(epass_qc_ram)

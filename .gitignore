@@ -18,3 +18,4 @@
 __pycache__/
 
 /local.mk
+qc-reports/

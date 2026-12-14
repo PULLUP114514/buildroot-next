@@ -1,0 +1,24 @@
+#!/bin/sh
+set -u
+out=/tmp/qc-auto.tsv
+: > "$out"
+for name in ble xtal_ppm nand temp bmc_uart charger touch_ram bmc battery sd touch keys audio installed; do
+    prop=/proc/device-tree/chosen/epass,qc-$name
+    receipt=
+    if [ -r "$prop" ]; then
+        receipt=$(tr -d '\000' < "$prop")
+    fi
+    case "$receipt" in
+        PASS*|FAIL*|SKIP*|MEASURED*) printf '%s\t%s\n' "$name" "$receipt" >> "$out"; continue ;;
+    esac
+    case "$name" in
+        bmc_uart|charger|touch_ram|battery|ble|xtal_ppm) printf '%s\tSKIP\t缺少本次 RAM 检查回执\n' "$name" >> "$out"; continue ;;
+        installed) grep -qw epass_qc_hash=1 /proc/cmdline || continue ;;
+    esac
+    log=/tmp/qc-$name.log
+    /bin/sh /qc-session --check "$name" > "$log" 2>&1
+    case $? in 0) status=PASS ;; 2) status=SKIP ;; *) status=FAIL ;; esac
+    detail=$(tr '\t\r\n' '   ' < "$log" | cut -c1-350)
+    printf '%s\t%s\t%s\n' "$name" "$status" "$detail" >> "$out"
+done
+touch /tmp/qc-auto.done

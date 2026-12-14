@@ -1,0 +1,6 @@
+if("$ENV{EPASS_QC_RADIO}" STREQUAL "ble")
+    idf_component_register(SRCS "ble.c" "ble-entry.S" INCLUDE_DIRS "." PRIV_REQUIRES bt esp_driver_uart esp_timer esp_hal_uart)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,qc_ble_start,-e,qc_ble_start")
+else()
+    idf_component_register(SRCS "qc.c" "ram_cache.c" INCLUDE_DIRS "." PRIV_REQUIRES esp_driver_spi esp_driver_uart esp_driver_i2c esp_adc esp_mm WHOLE_ARCHIVE)
+endif()

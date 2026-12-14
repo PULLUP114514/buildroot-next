@@ -1,0 +1,52 @@
+#!/bin/sh
+# Park C3/CH32, let the station collect the final exit receipt, then reboot into FEL.
+while [ ! -e /tmp/qc-exit-request ]; do sleep 0.2; done
+if [ -n "$1" ] && [ ! -e /tmp/qc-auto.done ]; then
+    kill -TERM "-$1" 2>/dev/null
+fi
+killall input-test tinyplay modetest 2>/dev/null
+if grep -qw epass_qc_ui=1 /proc/cmdline; then
+    n=0
+    while ! grep -qx 'PAGE exit' /tmp/qc-page 2>/dev/null && [ "$n" -lt 60 ]; do
+        sleep 0.1
+        n=$((n+1))
+    done
+    if ! grep -qx 'PAGE exit' /tmp/qc-page 2>/dev/null; then
+        killall qc-panel 2>/dev/null
+        echo 'PANEL stopped without final screen'
+    fi
+fi
+setsid /bin/sh /qc-park > /tmp/qc-park.log 2>&1 &
+park_pid=$!
+n=0
+while kill -0 "$park_pid" 2>/dev/null && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n+1))
+done
+if kill -0 "$park_pid" 2>/dev/null; then
+    kill -TERM "-$park_pid" 2>/dev/null
+    echo 'PARK timeout' >> /tmp/qc-park.log
+fi
+wait "$park_pid"
+echo "$?" > /tmp/qc-exit-done.tmp
+mv /tmp/qc-exit-done.tmp /tmp/qc-exit-done
+
+# Give the host up to 1.5s to poll PAGE exit & PARK receipts over CDC ACM.
+n=0
+while [ ! -e /tmp/qc-exit-acked ] && [ "$n" -lt 15 ]; do
+    sleep 0.1
+    n=$((n+1))
+done
+sleep 0.15
+
+# Write Allwinner D1s BROM EFEX magic (0x5aa5a55a) to RTC GPR2 (0x07090108, offset 8).
+for nv in /sys/bus/nvmem/devices/*/nvmem /sys/class/rtc/rtc*/device/*/nvmem /sys/class/rtc/rtc*/device/nvmem; do
+    [ -w "$nv" ] || continue
+    case "$(readlink -f "$nv" 2>/dev/null || echo "$nv")" in
+        *7090000.rtc*|*rtc_nvmem*)
+            printf '\132\245\245\132' | dd of="$nv" bs=4 seek=2 count=1 conv=notrunc 2>/dev/null
+            break ;;
+    esac
+done
+sync
+reboot -f

@@ -1,0 +1,36 @@
+#!/bin/sh
+park_c3() {
+    for dev in /sys/bus/spi/devices/*; do
+        [ -r "$dev/of_node/compatible" ] || continue
+        [ "$(tr -d '\000' < "$dev/of_node/compatible")" = epass,qcs ] || continue
+        if [ ! -e "$dev/driver" ]; then
+            echo spidev > "$dev/driver_override" &&
+                echo "${dev##*/}" > /sys/bus/spi/drivers/spidev/bind || return 1
+        fi
+        /qc-spi --park-c3 "/dev/spidev${dev##*/spi}"
+        return $?
+    done
+    return 2
+}
+park_touch() {
+    for dev in /sys/bus/i2c/devices/*-002a; do
+        [ -r "$dev/of_node/compatible" ] || continue
+        [ "$(tr -d '\000' < "$dev/of_node/compatible")" = epass,ch32-touch-slider ] || continue
+        bus=${dev##*/}; bus=${bus%-002a}
+        /qc-spi --park-touch "/dev/i2c-$bus"
+        return $?
+    done
+    return 2
+}
+report() {
+    case "$2" in
+        0) echo "$1 OK" ;;
+        2) echo "$1 UNAVAILABLE" ;;
+        *) echo "$1 FAILED" ;;
+    esac
+}
+park_c3 >/tmp/qc-park-c3.log 2>&1; c3=$?
+report C3 "$c3"
+park_touch >/tmp/qc-park-touch.log 2>&1; ch32=$?
+report CH32 "$ch32"
+[ "$c3" = 0 ] && [ "$ch32" = 0 ]

@@ -1,0 +1,32 @@
+#!/bin/busybox sh
+export PATH=/usr/bin:/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+auto_pid=
+if grep -qw epass_qc_ui=1 /proc/cmdline; then
+    setsid /bin/sh /qc-auto >/tmp/qc-auto.log 2>&1 &
+    auto_pid=$!
+    ( /qc-panel >/tmp/qc-panel.log 2>&1 || echo "ERROR 界面退出" > /tmp/qc-page ) &
+fi
+/bin/sh /qc-exit "$auto_pid" </dev/null >/tmp/qc-exit.log 2>&1 &
+mount -t configfs none /sys/kernel/config
+g=/sys/kernel/config/usb_gadget/qc
+mkdir -p "$g"
+cd "$g" || exit 1
+echo 0x1d6b > idVendor
+echo 0x0104 > idProduct
+mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/acm.qc
+sid=$(sed -n 's/.*epass_qc_sid=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
+echo "$sid" > strings/0x409/serialnumber
+echo 'ePass srgncity factory QC' > strings/0x409/product
+echo QC > configs/c.1/strings/0x409/configuration
+ln -s functions/acm.qc configs/c.1/
+set -- /sys/class/udc/*
+basename "$1" > UDC
+cd /
+while :; do
+    /bin/sh /qc-session </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 0.2
+done

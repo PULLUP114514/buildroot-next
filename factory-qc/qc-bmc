@@ -1,0 +1,23 @@
+#!/bin/sh
+prop=/proc/device-tree/chosen/epass,qc-$1
+if [ -r "$prop" ]; then
+    pre=$(tr -d '\000' < "$prop")
+    case "$pre" in
+        PASS*|MEASURED*|FAIL*|SKIP*) echo "${pre#*	}"
+            case "$pre" in PASS*|MEASURED*) exit 0;; SKIP*) exit 2;; *) exit 1;; esac ;;
+    esac
+fi
+case "$1" in
+    bmc)
+        for dev in /sys/bus/spi/devices/*; do
+            [ -f "$dev/of_node/compatible" ] || continue
+            [ "$(tr -d '\000' < "$dev/of_node/compatible")" = epass,qcs ] || continue
+            if [ ! -e "$dev/driver" ]; then
+                echo spidev > "$dev/driver_override" && echo "${dev##*/}" > /sys/bus/spi/drivers/spidev/bind || exit 1
+            fi
+            exec /qc-spi "/dev/spidev${dev##*/spi}"
+        done
+        echo '找不到临时 BMC 的 SPI 设备'; exit 1 ;;
+    battery|bmc_uart|charger|touch_ram|ble|xtal_ppm) echo '缺少本次 RAM 检查回执'; exit 2 ;;
+    *) exit 1 ;;
+esac
