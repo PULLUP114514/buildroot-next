@@ -26,7 +26,7 @@ class ReleaseManifestTests(unittest.TestCase):
         self.images = Path(self.temporary.name)
         self.esp = self.images / "esp"
         self.esp.mkdir()
-        for name in ("srgnboot.bin", "u-boot.itb", "opensbi.itb", "boot.itb", "rootfs.ubi",
+        for name in ("srgnboot.bin", "opensbi.itb", "boot.itb", "rootfs.ubi",
                      "boot-logo.c8.gz"):
             (self.images / name).write_bytes(name.encode())
         artifacts = {}
@@ -80,7 +80,7 @@ class ReleaseManifestTests(unittest.TestCase):
         result = release.generate(self.images, ENABLED)
         self.assertEqual(result["default_ota_targets"], ["boot", "rootfs"])
         self.assertEqual(result["optional_ota_targets"], ["opensbi", "bmc"])
-        self.assertIsNone(result["artifacts"]["u-boot.itb"]["ota_target"])
+        self.assertNotIn("u-boot.itb", result["artifacts"])
         self.assertEqual(result["artifacts"]["opensbi.itb"]["ota_target"], "opensbi")
         self.assertEqual(result["esp_firmware"], self.manifest)
         for name, artifact in self.manifest["artifacts"].items():

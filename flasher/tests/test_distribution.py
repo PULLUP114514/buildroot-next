@@ -24,7 +24,7 @@ class DistributionTest(unittest.TestCase):
             for launcher in ("flash.sh", "flash-all.sh", "ota.sh"):
                 result = subprocess.run([str(images / launcher), "--help"], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-            for name, data in (("u-boot.itb", b"FIT"), ("boot.itb", b"boot"),
+            for name, data in (("boot.itb", b"boot"),
                                ("rootfs.ubi", bytes(128 << 10))):
                 (images / name).write_bytes(data)
             result = subprocess.run([str(images / "ota.sh"), "--transport", "wifi", "--url",

@@ -99,13 +99,13 @@ Buildroot 的 srgnboot 包生成 output/images/srgnboot.bin，uopbridge 包生�
 0x40000000、0x40200000。Linux 最终设备树在 0x42000000，启动帧缓冲位于
 0x43a00000。独立 OpenSBI 占 0x40000 起的 1 MiB。分区起始地址见下文 Flash layout。
 
-USB 主机从 FEL 启动 srgnboot 的 DDR 初始化入口，再下发完整 u-boot.itb。
-无线维护由 BMC 接收同一 FIT，srgnboot 校验成功后在 RAM 交接给 U-Boot。
+USB 主机用 FEL 启动 srgnboot，DDR 初始化后写入信箱并进入 DFU。
+无线维护由 BMC 内嵌的同一份首级直接处理，首次切换协议先单独升级 BMC 并重启。
 USB 日常更新默认写 opensbi、boot、rootfs；无线默认写 boot、rootfs。
 两者均可显式更新 BMC 应用，含触控固件。USB 的 --only 选择 DFU 分区。
 ESP 新机工厂清单安装 bootloader、分区表、OTA 元数据和含 srgnboot 的应用。
-仅写 NAND 时，DFU 结束后由 U-Boot 直接通知 C3 冷启动。组合刷写时，主机在首次 FEL
-阶段将桥预装到 DDR，DFU 结束后由 U-Boot 校验并进入桥的 S 模式入口。
+仅写 NAND 时，DFU 结束后由 srgnboot 直接通知 C3 冷启动。组合刷写时，主机在首次 FEL
+阶段将桥预装到 DDR，DFU 结束后由 srgnboot 进入已校验的桥的 M 模式入口。
 外设烧录完成后，主机会在等待 APP 枚举期间每隔 4 秒重发结束维护帧，覆盖
 BMC 的默认启动延迟。两次发帧后仍停在串口桥时，主机复位 BMC 一次，再等
 4 秒继续发帧，直至 APP 枚举或超时。
@@ -158,11 +158,6 @@ Building
   make epass_next_defconfig
   make
 
-Mainline U-Boot has no D1/RISC-V sunxi support at all (nothing under
-arch/riscv, no D1 defconfigs -- only the ARM T113/R528 side reuses
-dram_sun20i_d1.c), so this pulls smaeul's d1-wip, same as buildroot's own
-nezha_defconfig does.
-
 Console
 -------
 Kernel log goes to both the panel (console=tty0) and the serial port
@@ -182,7 +177,7 @@ of erase blocks.
   0x2740000  data    88.75M  ubi1, rootfs_data
 
 The same table appears in three places and nothing checks that they agree:
-the Linux board dts, the U-Boot board dts and post-image.sh.
+the Linux board dts, srgnboot/flash.c and post-image.sh.
 
 The bus runs quad: SPI1 uses PD10 CS, PD11 CLK, PD12 IO0, PD13 IO1,
 PD15 IO2 and PD14 IO3. Its pinctrl group drives all six pads at 20mA, and the flash node carries spi-rx-bus-width and
@@ -194,8 +189,6 @@ so.
 The boot partition holds two FITs rather than one, in the arrangement the
 F1C generation used and the flasher already knows how to produce: the device
 tree bundle at the front in a slot of its own, the kernel right after it.
-They are separate because which tree to use is not known until U-Boot has
-read the board's identity, while the kernel is the same for every board.
 
 rootfs and data are separate MTD partitions rather than two volumes of one
 UBI device, and that separation is the whole point: flashing rewrites rootfs
@@ -208,11 +201,7 @@ that outgrows its partition fails the build instead of being discovered on a
 device. post-image.sh checks every payload against its partition for the
 same reason -- it caught a bad dtb offset the first time it ran.
 
-The kernel goes in as a FIT with the Image gzipped: RISC-V has no
-self-decompressing image and booti will not take a compressed one, so the
-container has to do it and bootm inflates on the way in. That is 6.8M of
-Image in 3.5M of flash. The raw Image stays in images/ because the FEL path
-pushes it straight to DRAM.
+srgnboot inflates the gzip kernel from the second FIT into DDR.
 
 rootfs layering
 ---------------
@@ -291,54 +280,16 @@ partition like any other write.
 
 What did not come over: S00dramqos, which programs the F1C's DRAM controller
 port arbiter and means nothing on this SoC; S15battery_hwcd, whose binary is
-not packaged in this tree yet. U-Boot paints a splash; see the DSI handover
-section below for the current ownership boundary.
+not packaged in this tree yet.
 
 Output
 ------
-  flash.py                     the flasher; run it from the buildroot root
-  output/images/sunxi-spl.bin  boot0
-  output/images/u-boot.itb     OpenSBI fw_dynamic + U-Boot proper
-  output/images/boot.itb       dtbs.itb padded to 1M, then kernel.itb
-  output/images/rootfs.ubi     ubi0
-  output/images/u-boot-fel.bin U-Boot with its dtb appended, for the FEL run
-  output/images/flash.sh       raw xfel writes, for brick recovery
+  output/images/srgnboot.bin  normal boot, USB DFU and wireless OTA
+  output/images/opensbi.itb   OpenSBI fw_dynamic
+  output/images/boot.itb      dtbs.itb padded to 1M, then kernel.itb
+  output/images/rootfs.ubi    ubi0
 
-Flashing
---------
-  ./flash.py                       keep user data
-  ./flash.py --wipe                factory reset as well
-  ./flash.py --scrub               and wipe the factory bad block markers
-
-This is the normal path and it needs nothing but xfel and dfu-util. See "Board identity and maintenance" below for what it actually does.
-
-If U-Boot itself is too broken to come up and serve DFU, fall back to writing
-the chip directly from FEL:
-
-  cd output/images && ./flash.sh       # keeps the data partition
-  cd output/images && ./flash-all.sh   # erases it first
-
-That is much slower and cannot set the board's identity, so a board flashed
-this way falls back to the defaults compiled into the environment.
-
-FEL bring-up (no boot media needed)
------------------------------------
-With the SPI NAND depopulated the SPL detects a FEL boot and hands control
-back to the BROM once DRAM is up, so the host can push OpenSBI + kernel
-straight into DRAM over USB:
-
-  xfel write 0x20000 sunxi-spl.bin && xfel exec 0x20000   # DRAM up, back in FEL
-  xfel write 0x40000000 fw_jump.bin
-  xfel write 0x43000000 sun20i-d1s-epass-next.dtb
-  xfel write 0x40200000 Image
-  xfel exec  0x40000000
-
-Two things make that work, both in patches/uboot/0003: the SPL must restore
-the full callee-saved register set *and* mie/mtvec/mstatus before returning
-(the FEL loop is interrupt driven, and the SPL masks all interrupts), and
-uart3 is brought up in _start because xfel writes SRAM as data without ever
-invalidating the icache -- running a helper payload first leaves stale
-instructions cached at 0x20000.
+See FLASHING.md for the USB and wireless update procedures.
 
 Memory configuration
 --------------------
@@ -347,7 +298,7 @@ The board uses FLATMEM for its single 64 MiB DDR2 bank. The kernel uses the SBI 
 IOMMU and CMA
 -------------
 The R0.5 kernel enables the D1 IOMMU for DE mixer0, Cedrus and G2D. The
-kernel default and U-Boot command line reserve zero CMA. This lets DRM
+kernel default and board boot arguments reserve zero CMA. This lets DRM
 and V4L2 consume contiguous IOVAs backed by ordinary pages.
 Quick Start checks the display mixer's IOMMU group type. It warns when
 CmaTotal is zero and the mixer has no translated DMA domain.
@@ -355,13 +306,7 @@ CmaTotal is zero and the mixer has no translated DMA domain.
 补丁 0038 处理换片时 DE 和 Cedrus 缓冲共享同一 1 MiB 页目录的情况。
 局部解除映射只清对应的 PTE，二级页表留到 domain 销毁时释放。扩展失效范围
 跨过 32 位 IOVA 上界时，驱动改为刷新全部 TLB 和页表遍历缓存，避免结束地址回绕。
-R0.5 先用原 NAND U-Boot 从 RAM 验证 Linux #3，再更新 BOOT 中从 0x100000
-起的内核 FIT。读回 SHA-256 为 1d45cccf58abfc47e6c373c9f6921a2544da7891a6e78213668dde6cd950ced6。
-NAND 重启后复测同一份 720×1280 H.264 开场，启动和两次手动切换的描线段
-最长可观测换帧间隔分别为 35.2、34.7、34.8 ms。内核未报告页表错误、Cedrus
-超时或 OOM。这组数字来自 DRM 平面采样，包含查询延迟。
-
-Firmware scanout uses physical addresses. U-Boot patch 0010 describes
+Firmware scanout uses physical addresses. srgnboot describes
 the splash framebuffer to Linux as an identity-mapped IOMMU region,
 allowing the display to stay active when mixer0 enables translation.
 
@@ -492,8 +437,7 @@ BMC supplies bootinfo in the first page of the srgnboot eGON image. srgnboot
 selects the base DTB and panel overlay and appends extracmd to /chosen/bootargs.
 Linux exposes the BMC data as /proc/device-tree/chosen/srgn,bootinfo.
 The FEL host sends Mostima_ followed by one byte each for boot type and flags.
-The RAM U-Boot offers opensbi, boot and rootfs via DFU. Use --wipe when
-migrating from the previous partition map. See the workspace flashing guide.
+srgnboot offers opensbi, boot and rootfs via DFU. See the workspace flashing guide.
 
 epnetwork
 ---------

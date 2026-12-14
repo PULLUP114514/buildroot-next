@@ -26,13 +26,20 @@ EPASS_FONTS_CHARSET_FILES = $(call qstrip,$(BR2_PACKAGE_EPASS_FONTS_CHARSET_FILE
 EPASS_FONTS_ICONS_FILE = $(call qstrip,$(BR2_PACKAGE_EPASS_FONTS_ICONS_FILE))
 EPASS_FONTS_CHARSET_ABS = $(foreach f,$(EPASS_FONTS_CHARSET_FILES),\
 	$(if $(filter /%,$(f)),$(f),$(TOPDIR)/$(f)))
+EPASS_FONTS_BODY_EXTRA = $(TOPDIR)/board/rhodesisland/epass-next/fonts/charset/body_jp.txt
 EPASS_FONTS_ICONS_ABS = $(if $(EPASS_FONTS_ICONS_FILE),\
 	$(if $(filter /%,$(EPASS_FONTS_ICONS_FILE)),$(EPASS_FONTS_ICONS_FILE),$(TOPDIR)/$(EPASS_FONTS_ICONS_FILE)))
 
+# 资料卡的日文补字只进入正文黑体，避免标题宋体随之膨胀。
 define EPASS_FONTS_BUILD_CMDS
+	awk '$$1 == "body"' $(@D)/roles.conf | \
+	$(HOST_DIR)/bin/python3 $(@D)/subset_fonts.py \
+		--out $(@D)/out --roles /dev/stdin \
+		--charset $(EPASS_FONTS_CHARSET_ABS) $(EPASS_FONTS_BODY_EXTRA)
+	awk '$$1 != "body"' $(@D)/roles.conf | \
 	$(HOST_DIR)/bin/python3 $(@D)/subset_fonts.py \
 		--out $(@D)/out \
-		--roles $(@D)/roles.conf \
+		--roles /dev/stdin \
 		--charset $(EPASS_FONTS_CHARSET_ABS) \
 		$(if $(EPASS_FONTS_ICONS_ABS),--icons $(EPASS_FONTS_ICONS_ABS))
 	$(if $(EPASS_FONTS_ICONS_ABS),if grep -qix F294 $(EPASS_FONTS_ICONS_ABS); then \

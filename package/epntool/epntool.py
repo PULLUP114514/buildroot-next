@@ -661,7 +661,7 @@ async def flash(args):
     from epntool_packages import verify_release
     files = [images / filename for _,filename in stages]
     if stages:
-        files += [images/"srgnboot.bin",images/"u-boot.itb"]
+        files += [images/"srgnboot.bin"]
     if options.factory or options.initial_model is not None:
         files.extend([options.esp_bootloader.with_name("partition-table.bin"),
                       options.esp_bootloader.with_name("ota_data_initial.bin")])
@@ -687,7 +687,7 @@ async def flash(args):
         print(f"镜像校验通过：{images}")
         print("入口探测：原生 FEL → uopbridge USB 桥 → 请求 FEL")
         if stages:
-            print("从主机加载临时 U-Boot FIT，在 RAM 中运行 DFU")
+            print("由 srgnboot 直接运行 DFU")
             print(usb.dfu_exit_plan(options))
         return
     need_tools("xfel", *(["dfu-util"] if stages else []))
@@ -886,9 +886,9 @@ async def ota(args):
     options = ota_options(args, images, module)
     from epntool_packages import verify_release
     files = [Path(item.split("=",1)[1]) for item in options.extra_images]
-    verify_release(images,files + ([options.uboot_fit] if options.uboot_fit else []))
+    verify_release(images,files)
     print("OTA 更新：" + ", ".join(item.split("=", 1)[0] for item in options.extra_images))
-    print("U-Boot FIT 按需临时下发到 RAM。")
+    print("系统更新由 BMC 内的 srgnboot 直接执行。")
     if args.dry_run:
         print(f"镜像校验通过：{images}；未连接设备。")
         return
@@ -1288,7 +1288,7 @@ def parser():
         if name == "flash":
             command.add_argument("--model", help="本机显示型号，留空时保留现有 BMC NVS")
             command.add_argument("--dfu-speed", choices=("hs", "fs"), default="hs",
-                                 help="U-Boot DFU 默认允许高速 hs，USB 不稳定时用全速 fs（12 Mbps）")
+                                 help="srgnboot DFU 默认允许高速 hs，USB 不稳定时用全速 fs（12 Mbps）")
             command.add_argument("--port", help="BMC 桥接串口；默认自动识别")
             command.add_argument("--wipe", action="store_true", help="清除 APP 用户数据")
             command.add_argument("--scrub", action="store_true", help="APP NAND 全片强擦，隐含 wipe")

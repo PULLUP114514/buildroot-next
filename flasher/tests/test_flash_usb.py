@@ -30,7 +30,7 @@ class SelectionTest(unittest.TestCase):
             images = Path(directory)
             stages = flash.select_stages(['opensbi'])
             self.assertEqual(flash.missing_images(images, stages),
-                             ['srgnboot.bin', 'u-boot.itb', 'opensbi.itb'])
+                             ['srgnboot.bin', 'opensbi.itb'])
             for name in flash.required_images(stages):
                 (images / name).write_bytes(b'fixture')
             self.assertEqual(flash.missing_images(images, stages), [])
@@ -172,7 +172,6 @@ class UsbTest(unittest.TestCase):
         self.logo = self.images / "boot-logo.c8.gz"
         self.logo.write_bytes(gzip.compress(struct.pack("<I", 0xff000000) * 256 + bytes(480 * 480), mtime=0))
         fit = bytes.fromhex("d00dfeed00000028") + bytes(32)
-        (self.images / "u-boot.itb").write_bytes(fit)
         (self.images / "opensbi.itb").write_bytes(fit[:8] + b"ePass Next OpenSBI\0".ljust(32, b"\0"))
         (self.images / "ch32-touch.bin").write_bytes(b"touch123")
         (self.images / "bridge.bin").write_bytes(b"bridge")
@@ -195,8 +194,6 @@ class UsbTest(unittest.TestCase):
             self.assertEqual(len(path.read_bytes()), 24)
 
     def test_ram_bridge_descriptor_and_exit_paths_are_exclusive(self):
-        fit = self.images / "u-boot.itb"
-        fit.write_bytes(fit.read_bytes()[:8] + b"mstmfinish".ljust(32, b"\0"))
         bridge = bytes(12) + flash.BRIDGE_TAG + bytes(24)
         (self.images / "bridge.bin").write_bytes(bridge)
         args = self.args("--boot-logo", str(self.logo), "--esp-port", "/dev/mock")
@@ -279,7 +276,7 @@ class UsbTest(unittest.TestCase):
                     flash.flash_peripherals(args)
 
     def test_maintenance_fit_cannot_be_written_as_opensbi(self):
-        (self.images / "opensbi.itb").write_bytes((self.images / "u-boot.itb").read_bytes())
+        (self.images / "opensbi.itb").write_bytes(bytes.fromhex("d00dfeed00000028") + bytes(32))
         with self.assertRaisesRegex(ValueError, "独立"):
             flash.prepare(self.args("--only", "opensbi"))
 

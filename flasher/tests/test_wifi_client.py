@@ -47,13 +47,13 @@ class WifiTests(unittest.IsolatedAsyncioTestCase):
         image = b'\xe9' + bytes(4500)
         firmware = '/v1/bmc/firmware'
         try:
-            await ota.update_transaction(updater, args, None, [(image, 7)])
+            await ota.update_transaction(updater, args, [(image, 7)])
             self.assertEqual(events, [firmware, (firmware, image), ('/v1/control', b'ota-finish'),
                                       ('/v1/control', b'ota-reboot')])
             events.clear()
             staged['partition'] = 'ota_0'
             with self.assertRaisesRegex(RuntimeError, '备用槽'):
-                await ota.update_transaction(updater, args, None, [(image, 7)])
+                await ota.update_transaction(updater, args, [(image, 7)])
             self.assertEqual(events, [firmware, (firmware, image)])
         finally:
             updater.close()

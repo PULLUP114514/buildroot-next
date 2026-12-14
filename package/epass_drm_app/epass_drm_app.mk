@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-EPASS_DRM_APP_VERSION = 2ea315d60315df137e11aef28b30c71cc25df726
+EPASS_DRM_APP_VERSION = d380226d25161dcccde1bcce807d8c553d681ed8
 EPASS_DRM_APP_SITE = $(call github,rhodesepass,drm_app_neo,$(EPASS_DRM_APP_VERSION))
 # epass-fonts: 提供 pkg-config 'epass-fonts', app 构建期据此取共享字体目录,
 # 不再自带字体 (字体由 epass-fonts 包装到 /usr/share/fonts/epass)。
@@ -15,6 +15,7 @@ EPASS_DRM_APP_DEPENDENCIES = epass_applications freetype libdrm libpng libevdev 
 # 那份在这块板子上既没有对应内核节点, 控制结构体布局也对不上。
 EPASS_DRM_APP_CONF_OPTS = -DBUILD_SHARED_LIBS=OFF -DEPASS_PLATFORM=d1s --fresh \
 	-DEPASS_SOURCE_REVISION=$(EPASS_DRM_APP_VERSION) \
+	-DEPASS_RELEASE_VERSION=$(shell cat $(TOPDIR)/board/rhodesisland/epass-next/release-version) \
 	-DEPASS_VERSION_SOURCE=$(if $(EPASS_DRM_APP_OVERRIDE_SRCDIR),$(EPASS_DRM_APP_OVERRIDE_SRCDIR),$(@D))
 
 ifneq ($(EPASS_DRM_APP_DRAW_LINES),)

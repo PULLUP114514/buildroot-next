@@ -16,8 +16,8 @@ from pathlib import Path
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
 CONTROL, UPLOAD, STATUS = (UUID.format(n) for n in (4, 6, 7))
-TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'rescue': 4, 'verify': 5, 'bmc': 7}
-LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 4: 4 << 20, 5: 32 << 20, 7: 0x180000}
+TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'verify': 5, 'bmc': 7}
+LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: 0x180000}
 
 
 def frame(op, session, seq, offset=0, payload=b''):
@@ -137,9 +137,9 @@ class Uploader:
         session = secrets.randbelow(0xffffffff) + 1
         for packet in image_frames(data, target, session):
             final = await self.send(packet)
-        if target not in (4, 5) and final['durable'] != len(data):
+        if target != 5 and final['durable'] != len(data):
             raise RuntimeError('END 持久化字节数不符')
-        self.progress('END 已确认，SHA256 校验通过' + ('；RAM/verify 目标未持久化' if target in (4, 5) else ''))
+        self.progress('END 已确认，SHA256 校验通过' + ('；verify 目标未持久化' if target == 5 else ''))
 
 
 
@@ -390,12 +390,12 @@ class HttpUploader(Uploader):
                 final = await self.send(packet)
                 if op == 10:
                     self.batch_limit = await self.image_batch_limit(target)
-        if target not in (4, 5) and final['durable'] != len(data):
+        if target != 5 and final['durable'] != len(data):
             raise RuntimeError('END 持久化字节数不符')
-        self.progress('END 已确认，SHA256 校验通过' + ('；RAM/verify 目标未持久化' if target in (4, 5) else ''))
+        self.progress('END 已确认，SHA256 校验通过' + ('；verify 目标未持久化' if target == 5 else ''))
 
 
-async def update_transaction(uploader, args, uboot, images):
+async def update_transaction(uploader, args, images):
     bmc = [(data, target) for data, target in images if target == 7]
     other = [(data, target) for data, target in images if target != 7]
     for data, target in bmc:
@@ -407,8 +407,6 @@ async def update_transaction(uploader, args, uboot, images):
         await uploader.upload(data, target)
     if other:
         await uploader.control('ota')
-        await uploader.wait_stage(1)
-        await uploader.upload(uboot, 4)
         await uploader.wait_stage(2)
         for data, target in other:
             await uploader.upload(data, target)
@@ -480,14 +478,6 @@ def open_ble(args):
 
 async def run(args):
     images = load_images(args)
-    uboot = None
-    if any(target != 7 for _, target in images):
-        if not args.uboot_fit:
-            raise ValueError('必须提供 --uboot-fit 完整 U-Boot FIT')
-        if not 0 < args.uboot_fit.stat().st_size <= LIMITS[4]:
-            raise ValueError('U-Boot FIT 大小必须为 1 字节到 4 MiB')
-        uboot = args.uboot_fit.read_bytes()
-        validate_image(uboot, 4)
     url, token = getattr(args, 'url', None), getattr(args, 'token', None)
     wants_wifi = getattr(args, 'wifi_sta', None) is not None or getattr(args, 'wifi_ap', False)
     if wants_wifi:
@@ -497,7 +487,7 @@ async def run(args):
         token = token or getpass.getpass('Wi-Fi 会话令牌：')
         uploader = HttpUploader(url, token, args.timeout)
         try:
-            await update_transaction(uploader, args, uboot, images)
+            await update_transaction(uploader, args, images)
         finally:
             uploader.close()
         return
@@ -513,7 +503,7 @@ async def run(args):
             maximum = min(224, client.mtu_size - overhead) if hasattr(client, 'cipher') else client.mtu_size - 3
             if args.att_payload > maximum:
                 raise ValueError(f'ATT 载荷 {args.att_payload} 超过协商 MTU 允许的 {maximum}；尚未开始 OTA')
-        await update_transaction(uploader, args, uboot, images)
+        await update_transaction(uploader, args, images)
 
 
 def main():
@@ -521,7 +511,6 @@ def main():
     parser.add_argument('target', nargs='?', choices=('boot', 'rootfs', 'opensbi', 'verify', 'bmc'))
     parser.add_argument('image', nargs='?', type=Path)
     parser.add_argument('--image', dest='extra_images', action='append', default=[], help='可重复：boot=boot.bin / rootfs=rootfs.ubi / opensbi=opensbi.itb / bmc=epass_bmc.bin')
-    parser.add_argument('--uboot-fit', '--rescue-fit', dest='uboot_fit', type=Path, help='完整 U-Boot FIT；包含 D1s 目标时必填，仅 bmc 不需要')
     parser.add_argument('--address', default='98:C3:77:9A:29:F2')
     route = parser.add_mutually_exclusive_group()
     route.add_argument('--wifi-sta', metavar='SSID', help='通过 BLE 接入现有 Wi-Fi，然后用 HTTP 上传')
@@ -534,8 +523,6 @@ def main():
     parser.add_argument('--timeout', type=float, default=60)
     parser.add_argument('--att-payload', type=int, default=20, help='5..244，且不超过协商 MTU - 3；默认兼容 20')
     args = parser.parse_args()
-    if not args.uboot_fit and (args.target not in (None, 'bmc') or any(not item.startswith('bmc=') for item in args.extra_images)):
-        parser.error('非 bmc 目标必须提供 --uboot-fit')
     if args.boot and args.target == 'verify':
         parser.error('verify 不能提交或启动')
     if args.timeout <= 0 or not 5 <= args.att_payload <= 244:

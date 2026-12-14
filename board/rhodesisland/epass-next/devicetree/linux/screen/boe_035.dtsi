@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
-/* Shared by the srgncity Linux tree and the standalone maintenance FIT.
+/* Keep srgnboot/boot-common/recovery/panel.h in sync.
  * Timing: pclk_khz hact hfp hslen hbp vact vfp vslen vbp.
  * Keep the kernel's panel-sitronix-st7703 epassnext entry in sync.
  */

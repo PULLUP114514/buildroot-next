@@ -31,8 +31,7 @@ class CommandTest(unittest.TestCase):
         struct.pack_into("<4sIII", srgnboot, 0x30, b"SC8L", len(srgnboot), 0x1e000, 0)
         struct.pack_into("<I", srgnboot, 12, sum(struct.unpack("<512I", srgnboot)) & 0xffffffff)
         logo = gzip.compress(struct.pack("<I", 0xff000000) * 256 + bytes(480 * 480), mtime=0)
-        files = {"u-boot.itb": struct.pack(">II", 0xd00dfeed, 40) + bytes(32),
-                 "boot.itb": b"boot", "rootfs.ubi": bytes(128 << 10),
+        files = {"boot.itb": b"boot", "rootfs.ubi": bytes(128 << 10),
                  "srgnboot.bin": srgnboot, "boot-logo.c8.gz": logo,
                  "opensbi.itb": struct.pack(">II", 0xd00dfeed, 40) + b"ePass Next OpenSBI\0".ljust(32, b"\0"),
                  "ch32-touch.bin": b"WCH!"}
@@ -134,7 +133,7 @@ class CommandTest(unittest.TestCase):
 
     def test_only_logo_from_gear_skips_dfu_and_waits_for_enumeration(self):
         usb = epntool.backend("flash")
-        for name in ("boot.itb", "opensbi.itb", "rootfs.ubi", "u-boot.itb",
+        for name in ("boot.itb", "opensbi.itb", "rootfs.ubi",
                      "esp/epass_bmc.bin", "esp/bootloader.bin", "ch32-touch.bin"):
             (self.images / name).unlink()
         port = self.root / "7-1.4"
@@ -251,7 +250,7 @@ class CommandTest(unittest.TestCase):
                          ["bmc", "opensbi", "boot", "rootfs"])
 
     def test_only_bmc_needs_no_system_images(self):
-        for name in ("u-boot.itb", "boot.itb", "rootfs.ubi", "ch32-touch.bin"):
+        for name in ("boot.itb", "rootfs.ubi", "ch32-touch.bin"):
             (self.images / name).unlink()
         args = self.args("ota-ble", "--bmc", "--no-boot", "--no-rootfs")
         options = epntool.ota_options(args, self.images, epntool.backend("ota"))
@@ -309,8 +308,6 @@ class CommandTest(unittest.TestCase):
         usb = epntool.backend("flash")
         port = self.root / "1-2"
         port.mkdir()
-        fit = self.images / "u-boot.itb"
-        fit.write_bytes(fit.read_bytes()[:8] + b"mstmfinish".ljust(32, b"\0"))
         (self.images / "uopbridge/bridge-srgncity.bin").write_bytes(bytes(12) + usb.BRIDGE_TAG + bytes(16))
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(epntool, "backend", return_value=usb))

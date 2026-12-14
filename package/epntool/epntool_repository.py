@@ -98,8 +98,8 @@ def add_firmware(root, manifest, archive, version):
                 raise ValueError(f"固件内容与清单不符：{name}")
             if target in ("boot", "rootfs", "opensbi", "bmc"):
                 targets[target] = record["sha256"]
-        if not targets or (targets.keys() - {"bmc"} and "u-boot.itb" not in data["artifacts"]):
-            raise ValueError("固件缺少目标或维护引导")
+        if not targets:
+            raise ValueError("固件缺少更新目标")
         row = dict(version=version, rootfs=data["packages"]["rootfs_id"], abi=data["packages"]["abi"],
                    compatibility=compatibility(dict(platforms=[index["platform"]], arch=[index["arch"]]), firmware=True),
                    linux=data.get("linux_version", ""), bmc=data.get("esp_firmware", {}).get("version", ""),

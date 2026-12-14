@@ -1,8 +1,7 @@
 #!/bin/sh
 # Assemble the flashable pieces for the Arknights ePass Next (D1s).
 #
-# Layout must match the partition tables in BOTH sun20i-d1s-epass-next.dts
-# files (Linux and U-Boot); nothing checks that they agree.
+# Keep the Linux partition map and srgnboot/flash.c in sync.
 #
 #   0x0000000  boot0    256K  reserved; BROM reads srgnboot from the BMC
 #   0x0040000  opensbi    1M  opensbi.itb (OpenSBI fw_dynamic)
@@ -40,7 +39,7 @@ need() {
 
 need "${BINARIES_DIR}/srgnboot.bin"
 need "${BINARIES_DIR}/fw_dynamic.bin"
-need "${BINARIES_DIR}/u-boot.itb"
+rm -f "${BINARIES_DIR}/u-boot.itb" "${BINARIES_DIR}/uboot-env.bin"
 need "${BINARIES_DIR}/Image"
 
 python3 "${BOARD_DIR}/scripts/srgnlogo.py" encode --rgb565 \
@@ -60,11 +59,7 @@ fits() {
 	fi
 }
 
-# The kernel goes into flash as a FIT holding a gzipped Image. RISC-V has no
-# self-decompressing image and booti will not take a compressed one, so the
-# container has to do it -- bootm inflates on the way in. Worth roughly 44% of
-# the slot. The raw Image stays in images/ because the FEL path pushes it
-# straight to DRAM.
+# srgnboot inflates the kernel directly into DDR.
 MKIMAGE="${HOST_DIR}/bin/mkimage"
 [ -x "$MKIMAGE" ] || MKIMAGE=mkimage
 cp "${BOARD_DIR}/opensbi.its" "${BINARIES_DIR}/opensbi.its"
@@ -113,7 +108,7 @@ fi
 rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINARIES_DIR}/u-boot.dtb" "${BINARIES_DIR}/sunxi-spl.bin"
 
 # xfel's direct NAND commands address SPI0, while the physical NAND is on
-# SPI1. Use the board's FEL-to-U-Boot/DFU path for both normal and full erase.
+# SPI1. Use the board's FEL-to-srgnboot/DFU path for both normal and full erase.
 FLASHER_DIR="${BOARD_DIR}/../../../flasher"
 mkdir -p "${BINARIES_DIR}/flasher"
 for file in flash.py flash_esp.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do

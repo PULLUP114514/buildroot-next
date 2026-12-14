@@ -1,8 +1,7 @@
 # ePass 烧录
 
 R0.5 通过 ESP 应用内嵌的 `srgnboot` 启动 Linux。USB 刷机使用
-`output/images/srgnboot.bin` 初始化 DDR。USB 和无线维护共用主机临时下发到
-RAM 的 `output/images/u-boot.itb`。
+`output/images/srgnboot.bin` 初始化 DDR 并进入 DFU。无线维护由 BMC 内的同一份首级接收系统镜像。首次切换协议先单独升级 BMC 并重启。
 
 - `epntool flash` 默认更新 D1s 的 opensbi、boot、rootfs，并把发布包中的
   `boot-logo.c8.gz` 写入 ESP 的 `boot_logo` 分区，替换设备当前的开机图。

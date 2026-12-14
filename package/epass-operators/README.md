@@ -7,10 +7,10 @@
 | 操作 | USB EPAS | Wi-Fi EFS1 | 请求 |
 | --- | --- | --- | --- |
 | 手机目录 | 31 | 12 | 路径 `/` |
-| 缩略图 | 32 | 13 | `/assets/<目录>` 或 `/sd/assets/<目录>` |
+| 缩略图 | 32 | 13 | `/assets/<目录>`、`/sd/assets/<目录>` 或 `/dispimg/<文件名>` |
 | 整包管理 | 33 | 15 | UTF-8 JSON |
 
-目录与缩略图的成功回复是不可变文件的绝对路径；用已有分块文件读接口获取内容。目录投影省略 `config`，保存为 `/run/epass-operators/catalog-<JSON的SHA256>.json`，不重新扫描素材。JPEG 最长边 96 像素，保留比例，透明处合白；仅在请求时按已索引的 PNG/JPEG 路径生成。文件名为 `thumb-v1-<原图SHA256>.jpg`；客户端核对目录的 `iconVersion`，原图变化时重新取目录。缺图条目可显示占位图。
+目录与缩略图的成功回复是不可变文件的绝对路径；用已有分块文件读接口获取内容。目录投影省略 `config`，保存为 `/run/epass-operators/catalog-<JSON的SHA256>.json`，不重新扫描素材。干员图标缩略图按已索引的 PNG/JPEG 路径按需生成，JPEG 最长边 96 像素、保留比例、透明处合白，文件名为 `thumb-v1-<原图SHA256>.jpg`，客户端核对目录的 `iconVersion`，原图变化时重新取目录。扩列图缩略图针对 `/dispimg/` 下的普通文件流式解码 PNG、JPEG 或 24/32 位未压缩 BMP，生成最长边 240 像素的 `dispimg-v1-<原图SHA256>.jpg`；GIF 等不支持缩略图的格式返回 `ENOTSUP`，客户端显示格式占位标。
 
 USB 33 的请求与回复都直接携带 JSON。EFS 15 的路径固定为 `/`，offset 为零，count 为 JSON 字节长度，data 携带请求；回复的 count 为 JSON 字节数。USB 返回对应消息类型或 EPAS 错误；EFS 在状态字段返回 Linux errno。本地命令 `epass-operators manage '<JSON>'` 使用相同接口。
 

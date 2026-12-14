@@ -27,11 +27,16 @@
 #ifndef OPERATOR_CACHE
 #define OPERATOR_CACHE "/run/epass-operators"
 #endif
+#ifndef DISPIMG_DIR
+#define DISPIMG_DIR "/dispimg"
+#endif
 #ifndef MOUNTINFO
 #define MOUNTINFO "/proc/self/mountinfo"
 #endif
 #define CONFIG_LIMIT (128 * 1024)
 #define ICON_LIMIT (4 * 1024 * 1024)
+#define DISPIMG_LIMIT (16 * 1024 * 1024)
+#define DISPIMG_THUMB_SIDE 240
 #define CATALOG_LIMIT (2 * 1024 * 1024)
 #define CACHE_LIMIT (8 * 1024 * 1024)
 
@@ -116,7 +121,7 @@ json_t *config(int dir)
     json_t *obj = json_loadb((char *)data, n, JSON_REJECT_DUPLICATES, NULL);
     free(data);
     json_t *version = json_object_get(obj, "version");
-    if (!json_is_integer(version) || json_integer_value(version) < 0 || json_integer_value(version) > 2 ||
+    if (!json_is_integer(version) || json_integer_value(version) < 0 || json_integer_value(version) > 3 ||
         !component(string_field(obj, "uuid", ""))) {
         json_decref(obj); errno = EBADMSG; return NULL;
     }
@@ -176,6 +181,36 @@ static int icon_digest(int dir, const char *icon, char hex[65])
 
 const char *asset_root(bool sd) { return sd ? SD_ASSETS : NAND_ASSETS; }
 
+static bool tree_bytes(int dir, unsigned depth, json_int_t *bytes)
+{
+    if (depth > 32) return false;
+    int fd = openat(dir, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *stream = fdopendir(fd);
+    if (!stream) { close(fd); return false; }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(stream);
+        if (!entry) { ok = !errno; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        struct stat st;
+        if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) { ok = false; break; }
+        if (S_ISREG(st.st_mode)) {
+            if (st.st_size > INT64_MAX - *bytes) { ok = false; break; }
+            *bytes += st.st_size;
+        } else if (S_ISDIR(st.st_mode)) {
+            int child = openat(fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (child < 0) { ok = false; break; }
+            ok = tree_bytes(child, depth + 1, bytes);
+            close(child);
+        }
+    }
+    closedir(stream);
+    return ok;
+}
+
 json_t *entry_record(int dir, const char *name, bool sd)
 {
     json_t *obj = config(dir);
@@ -190,6 +225,9 @@ json_t *entry_record(int dir, const char *name, bool sd)
         "name", string_field(obj, "name", name), "description", string_field(obj, "description", ""),
         "screen", string_field(obj, "screen", ""), "icon", available ? json_string(icon) : json_null(),
         "iconVersion", available ? json_string(hex) : json_null(), "config", obj);
+    json_int_t bytes = 0;
+    if (record && tree_bytes(dir, 0, &bytes))
+        json_object_set_new(record, "bytes", json_integer(bytes));
     json_decref(obj);
     if (!record) errno = ENOMEM;
     return record;
@@ -306,8 +344,35 @@ static int compact_catalog(FILE *out, char hex[65])
     return err;
 }
 
+static int make_dispimg_thumbnail(const char *name, FILE *out, char hex[65])
+{
+    if (!component(name) || name[0] == '.') return EINVAL;
+    int root = open(DISPIMG_DIR, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (root < 0) return errno;
+    int fd = openat(root, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int err = fd < 0 ? errno : 0;
+    close(root);
+    if (err) return err;
+    struct stat st;
+    if (fstat(fd, &st)) err = errno;
+    else if (!S_ISREG(st.st_mode)) err = EINVAL;
+    else if (st.st_size <= 0 || (uintmax_t)st.st_size > DISPIMG_LIMIT) err = EFBIG;
+    else err = hash_stream(fd, hex, DISPIMG_LIMIT);
+    if (err) { close(fd); return err; }
+    char namebuf[96];
+    snprintf(namebuf, sizeof(namebuf), "dispimg-v1-%s.jpg", hex);
+    if (access(namebuf, F_OK) == 0) { close(fd); return 0; }
+    if (lseek(fd, 0, SEEK_SET) < 0) { err = errno; close(fd); return err; }
+    FILE *in = fdopen(fd, "rb");
+    if (!in) { err = errno; close(fd); return err; }
+    err = image_thumbnail_stream(in, DISPIMG_THUMB_SIDE, out);
+    fclose(in);
+    return err;
+}
+
 static int make_thumbnail(const char *path, FILE *out, char hex[65])
 {
+    if (!strncmp(path, "/dispimg/", 9)) return make_dispimg_thumbnail(path + 9, out, hex);
     bool sd = !strncmp(path, "/sd/assets/", 11);
     if (!sd && strncmp(path, "/assets/", 8)) return EINVAL;
     const char *name = path + (sd ? 11 : 8);
@@ -358,7 +423,7 @@ static int cache_usage(off_t *used)
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         bool artifact = !strncmp(entry->d_name, "catalog-", 8) || !strncmp(entry->d_name, "thumb-v1-", 9) ||
-                        !strncmp(entry->d_name,"pack-",5);
+                        !strncmp(entry->d_name, "dispimg-v1-", 11) || !strncmp(entry->d_name,"pack-",5);
         if (!artifact) continue;
         struct stat st;
         if (!lstat(entry->d_name, &st)) {
@@ -386,7 +451,9 @@ static int run(const char *op, const char *path)
     err = catalog ? compact_catalog(out, hex) : make_thumbnail(path, out, hex);
     if (fclose(out) && !err) err = errno;
     if (!err) {
-        snprintf(name, sizeof(name), catalog ? "catalog-%s.json" : "thumb-v1-%s.jpg", hex);
+        const char *pattern = catalog ? "catalog-%s.json" :
+            !strncmp(path, "/dispimg/", 9) ? "dispimg-v1-%s.jpg" : "thumb-v1-%s.jpg";
+        snprintf(name, sizeof(name), pattern, hex);
         if (access(name, F_OK) == 0) {
             if (utimensat(AT_FDCWD, name, NULL, 0)) err = errno;
         } else {

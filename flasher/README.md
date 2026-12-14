@@ -20,11 +20,9 @@ python3 flasher/flash.py --no-system --esp \
 ```
 
 `--dfu-speed hs` 是默认值，允许高速协商。USB 连接不稳定时，`--dfu-speed fs`
-将 U-Boot DFU 限制在 12 Mbps。发布包的 `flash.sh` 接受同一参数。
+将 srgnboot DFU 限制在 12 Mbps。发布包的 `flash.sh` 接受同一参数。
 
-FEL 先运行 srgnboot 初始化 DDR，再向 RAM 发送与无线 OTA 相同的
-`u-boot.itb`。srgnboot 校验整包 SHA-256，从同一 FIT 提取 OpenSBI、U-Boot 和
-设备树。U-Boot 提供 DFU，默认写入 opensbi/boot/rootfs。
+FEL 运行 `srgnboot.bin` 初始化 DDR，主机写入 Mostima 信箱后调用同一首级的 DFU 入口，默认写入 opensbi/boot/rootfs。
 srgncity 的维护界面按当前镜像显示目标名、起始地址、最后处理的字节地址和进度。
 USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧读取长度。
 进度条随接收字节数推进，另列已写字节数。没有长度时显示 `--%`。
@@ -51,10 +49,10 @@ ESP 已有分区表时，工具更新活动应用槽，保留 NVS、分区表、
 `esptool>=5,<6`。桥接枚举和串口归属检查依赖 Linux sysfs。
 
 系统分区共用一次 DFU 枚举。主机在原 USB 端口检查 VID/PID 和枚举代次，不再为每个分区扫描全部 USB 设备。
-仅更新 NAND 时，U-Boot 在 DFU 结束后通过 UART3 通知 BMC 启动常规系统。
+仅更新 NAND 时，srgnboot 在 DFU 结束后通过 UART3 通知 BMC 启动常规系统。
 组合刷写在首次 FEL 时将桥预装到 DDR，DFU 后直接切换到 uopbridge。
 维护引导在切换前发送 EPASS-DFU-NEXT，通知 BMC 在外设写完重启后直接启动系统。
-不带 S 模式入口的自选桥仍通过第二次 FEL 加载。只刷外设时可从 FEL 或已运行的桥接开始。
+不带 维护入口的自选桥仍通过第二次 FEL 加载。只刷外设时可从 FEL 或已运行的桥接开始。
 刷写完成后，主机向同一端口的桥发送 USB vendor 控制请求。桥通过 UART3
 通知处于 FEL 状态的 BMC 启动 srgnboot。主机每隔 4 秒重发，给刚复位的
 BMC 留出启动时间。发过两次仍停在桥接时，主机请求桥释放 ESP BOOT 并脉冲
@@ -71,7 +69,7 @@ python3 flasher/ota.py --transport wifi --address AA:BB:CC:DD:EE:FF --wifi-sta M
 python3 flasher/ota.py --transport wifi --url http://192.168.4.1 --only rootfs
 # 显式更新 NAND 上的 OpenSBI
 python3 flasher/ota.py --address AA:BB:CC:DD:EE:FF --only opensbi
-# 仅升级 ESP，无需 U-Boot FIT
+# 仅升级 ESP
 python3 flasher/ota.py --address AA:BB:CC:DD:EE:FF --no-system --esp
 # 同一 Wi-Fi 事务更新系统和 ESP
 python3 flasher/ota.py --transport wifi --url http://192.168.4.1 --esp
@@ -81,17 +79,15 @@ python3 flasher/ota.py --transport wifi --url http://192.168.4.1 --esp
 三者互斥；STA/AP 需要 BLE 地址，AP 按提示切换电脑热点。BLE/配网需要当前
 Python 安装 bleak；纯 HTTP 复用会话只需标准库。
 
-包含系统 的 OTA 先将完整 `u-boot.itb` 上传到 RAM，再更新目标。
-默认用 images 中的 FIT，可用 `--uboot-fit PATH` 指定。
+升级系统前，先确认设备上的 BMC 已含支持直接刷写的 srgnboot。首次切换协议需要单独升级 BMC 并重启。
 正常运行的设备可在 Buildroot 根目录执行 `epntool ota-wifi --via usb --ap`，
-按提示连上热点后更新 boot 和 rootfs。使用支持突发传输的 BMC 固件和维护
-FIT 时，两端会在第二阶段自动启用高速 SPI。设备的成功 DATA 响应头
+按提示连上热点后更新 boot 和 rootfs。使用支持突发传输的 BMC 固件时，两端会在第二阶段自动启用高速 SPI。设备的成功 DATA 响应头
 `X-Epass-OTA-Transport: burst` 可用于核对实际采用的通道。升级完成、
 Linux 启动并进入 APP USB 模式后，可用 `epntool verify --only boot rootfs`
 独立核对 NAND 中的镜像。
 首次部署可先执行 `epntool ota-wifi --via usb --ap --bmc --no-boot --no-rootfs`
 单独更新并重启 BMC。等设备重新进入 APP USB 模式，再执行
-`epntool ota-wifi --via usb --ap`，新 BMC 会与配套的维护 FIT 自动协商高速通道。
+`epntool ota-wifi --via usb --ap`，新 BMC 会与 srgnboot 自动协商高速通道。
 若将 BMC 和系统镜像合并为一次升级，运行中的旧 BMC 会完成本次系统传输，
 新 BMC 在事务提交并重启后生效。
 默认目标是 boot/rootfs；opensbi 需要显式选择。`--only` 不接受 SPL、
@@ -100,14 +96,14 @@ overlay 或 data；不支持 wipe/scrub、修改设备身份。
 
 `--esp/--no-esp` 独立控制 ESP 应用更新，默认关闭。默认应用路径同 USB；
 需要设备已安装支持 bmc target 7 的固件，首次启用仍需 USB。
-只升级 ESP 不需要 U-Boot FIT。正常开机后单独通过 Wi-Fi 更新 ESP 时，
+正常开机后单独通过 Wi-Fi 更新 ESP 时，
 主机查询运行槽和待启动槽，向 `/v1/bmc/firmware` 发送镜像。Linux 主机一次
 发送 1 KiB，等待 TCP 确认，限制擦写期间的在途数据。仅在设备返回
 `staged` 且确认写入另一槽后提交。中途断开时先查询状态，禁止自动重发。
 齿轮救援已有未完成事务时使用 BLE 分帧更新。
 
 混合更新先用 stage 3 写入 ESP 备用槽，
-再经 stage 1/2 更新所选系统；全部 END 校验成功后才执行 ota-finish
+再经 stage 2 更新所选系统；全部 END 校验成功后才执行 ota-finish
 提交，最后 ota-reboot。任一步失败都停止，不自动提交剩余目标。
 D1s NAND 原地更新。跨芯片中断后需重新核对各自状态。
 

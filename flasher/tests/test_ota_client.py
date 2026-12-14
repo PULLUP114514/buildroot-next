@@ -184,8 +184,8 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             async def upload(self, data, target):
                 events.append(target)
         with self.assertRaisesRegex(RuntimeError, '已提交.*不会自动重发'):
-            await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), b'fit', [(b'app', 7), (b'boot', 1)])
-        self.assertEqual(events, ['ota-bmc', 7, 'ota', 4, 1, 'ota-finish', 'ota-reboot'])
+            await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'app', 7), (b'boot', 1)])
+        self.assertEqual(events, ['ota-bmc', 7, 'ota', 1, 'ota-finish', 'ota-reboot'])
 
     async def test_bmc_no_boot_only_commits(self):
         events = []
@@ -196,7 +196,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 pass
             async def upload(self, data, target):
                 pass
-        await ota.update_transaction(Updater(), types.SimpleNamespace(boot=False), None, [(b'app', 7)])
+        await ota.update_transaction(Updater(), types.SimpleNamespace(boot=False), [(b'app', 7)])
         self.assertEqual(events, ['ota-bmc', 'ota-finish'])
 
     async def test_mixed_transaction_over_ble_and_http_wire_clients(self):
@@ -215,15 +215,15 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                             events.append(command)
                             self.reply = ('OK ' + command).encode()
                             if command in ('ota-bmc', 'ota'):
-                                self.state = [ota.MAGIC, 0, 0, 0, 0, 0, 0, 3 if command == 'ota-bmc' else 1]
+                                self.state = [ota.MAGIC, 0, 0, 0, 0, 0, 0, 3 if command == 'ota-bmc' else 2]
                         def receive(self, packet):
                             _, op, session, seq, offset, length, _, _ = struct.unpack_from('<8I', packet)
                             if op == 10:
                                 self.target = struct.unpack_from('<I', packet, 36)[0]
                             consumed = offset + (length if op == 11 else 0)
-                            durable = consumed if self.target != 4 and op == 12 else 0
+                            durable = consumed if op == 12 else 0
                             error = 9 if op == 12 and self.target == fail_target else 0
-                            stage = 3 if self.target == 7 else (1 if self.target == 4 and op != 12 else 2)
+                            stage = 3 if self.target == 7 else 2
                             self.state = [ota.MAGIC, session, seq, consumed, durable, 5 if error else (4 if op == 12 else 3), error, stage]
                             if op == 12:
                                 events.append(self.target)
@@ -258,16 +258,16 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(ota.asyncio, 'sleep', return_value=None):
                         if fail_target is not None:
                             with self.assertRaisesRegex(RuntimeError, '设备错误'):
-                                await ota.update_transaction(uploader, types.SimpleNamespace(boot=True), b'fit', images)
+                                await ota.update_transaction(uploader, types.SimpleNamespace(boot=True), images)
                             self.assertNotIn('ota-finish', events)
                             self.assertNotIn('ota-reboot', events)
                         else:
-                            await ota.update_transaction(uploader, types.SimpleNamespace(boot=True), b'fit', images)
-                            self.assertEqual(events, ['ota-bmc', 7, 'ota', 4, 1, 3, 'ota-finish', 'ota-reboot'])
+                            await ota.update_transaction(uploader, types.SimpleNamespace(boot=True), images)
+                            self.assertEqual(events, ['ota-bmc', 7, 'ota', 1, 3, 'ota-finish', 'ota-reboot'])
 
     async def test_bmc_mixed_transaction_order_and_failure(self):
         for targets in ((7,), (1, 3, 7)):
-            for fail_target in (None, *targets, 4 if len(targets) > 1 else 7, 'ota-finish'):
+            for fail_target in (None, *targets, 'ota-finish'):
                 events = []
                 class Updater:
                     async def control(self, command):
@@ -280,7 +280,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                         events.append(('image', target))
                         if target == fail_target:
                             raise RuntimeError('failed')
-                operation = ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), b'fit', [(b'image', target) for target in targets])
+                operation = ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'image', target) for target in targets])
                 if fail_target is not None:
                     with self.assertRaisesRegex(RuntimeError, 'failed'):
                         await operation
@@ -291,7 +291,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     await operation
                     expected = ['ota-bmc', ('stage', 3), ('image', 7)]
                     if len(targets) > 1:
-                        expected += ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 3)]
+                        expected += ['ota', ('stage', 2), ('image', 1), ('image', 3)]
                     self.assertEqual(events, expected + ['ota-finish', 'ota-reboot'])
 
     async def test_bmc_only_needs_no_fit_and_invalid_other_image_prevents_upload(self):
@@ -301,10 +301,10 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             bmc.write_bytes(b'\xe9' + bytes(287))
             touch.write_bytes(b'bad')
             args = types.SimpleNamespace(target='bmc', image=bmc, extra_images=[], sha256=None,
-                                         boot=False, uboot_fit=None, url='http://device', token='secret', timeout=1)
+                                         boot=False, url='http://device', token='secret', timeout=1)
             with patch.object(ota, 'update_transaction') as transaction, patch.object(ota, 'HttpUploader'):
                 await ota.run(args)
-                self.assertIsNone(transaction.call_args.args[2])
+                self.assertEqual(transaction.call_args.args[2], [(bmc.read_bytes(), 7)])
                 transaction.reset_mock()
                 args.extra_images = [f'touch={touch}']
                 with self.assertRaisesRegex(ValueError, '--image'):
@@ -326,11 +326,11 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             args = types.SimpleNamespace(boot=False)
             if fail:
                 with self.assertRaisesRegex(RuntimeError, 'OpenSBI'):
-                    await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
+                    await ota.update_transaction(Updater(), args, [(b'SBI!', 3)])
                 self.assertNotIn('ota-finish', events)
             else:
-                await ota.update_transaction(Updater(), args, b'fit', [(b'SBI!', 3)])
-                self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 3), 'ota-finish'])
+                await ota.update_transaction(Updater(), args, [(b'SBI!', 3)])
+                self.assertEqual(events, ['ota', ('stage', 2), ('image', 3), 'ota-finish'])
 
     async def test_mtu_checked_before_ota_control(self):
         for negotiated, succeeds in ((23, False), (247, True)):
@@ -357,9 +357,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError('reached control')
 
             with tempfile.TemporaryDirectory() as directory:
-                fit = Path(directory) / 'fit'
-                fit.write_bytes(b'fit')
-                args = types.SimpleNamespace(uboot_fit=fit, address='fake', timeout=1, att_payload=244)
+                args = types.SimpleNamespace(address='fake', timeout=1, att_payload=244)
                 passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
                 with patch.object(ota, 'load_images', return_value=[(b'test', 5)]), \
                         patch.object(ota, '_load_ble_session', return_value=passthrough), \
@@ -399,28 +397,21 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             rootfs = Path(directory) / 'rootfs'
             boot.write_bytes(b'boot')
             rootfs.write_bytes(bytes(128 << 10))
-            fit = Path(directory) / 'u-boot.img'
-            fit.write_bytes(b'fit')
-            args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, uboot_fit=fit, address='fake', timeout=1, att_payload=20)
+            args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, address='fake', timeout=1, att_payload=20)
             passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)
             with patch.object(ota, '_load_ble_session', return_value=passthrough), \
                     patch.dict('sys.modules', {'bleak': types.SimpleNamespace(BleakClient=Client)}), patch.object(ota, 'Uploader', Updater):
                 await ota.run(args)
-            self.assertEqual(events, ['ota', ('stage', 1), ('image', 4), ('stage', 2), ('image', 1), ('image', 2), 'ota-finish', 'boot'])
+            self.assertEqual(events, ['ota', ('stage', 2), ('image', 1), ('image', 2), 'ota-finish', 'boot'])
             rootfs.write_bytes(b'not aligned')
             with self.assertRaisesRegex(ValueError, '128 KiB'):
                 ota.load_images(args)
-
-    async def test_missing_fit_rejected_before_connection(self):
-        with patch.object(ota, 'load_images', return_value=[(b'boot', 1)]):
-            with self.assertRaisesRegex(ValueError, '--uboot-fit'):
-                await ota.run(types.SimpleNamespace(uboot_fit=None))
 
 
 class CliTests(unittest.TestCase):
     def test_bmc_payload_limit_checked_before_run(self):
         for payload in (4, 245, 512):
-            with patch('sys.argv', ['bmc_ota.py', 'verify', 'test.bin', '--uboot-fit', 'fit', '--att-payload', str(payload)]), patch.object(ota, 'run') as run:
+            with patch('sys.argv', ['bmc_ota.py', 'verify', 'test.bin', '--att-payload', str(payload)]), patch.object(ota, 'run') as run:
                 with self.assertRaises(SystemExit) as caught:
                     ota.main()
                 self.assertEqual(caught.exception.code, 2)
@@ -428,16 +419,11 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '5..244'):
             ota.Uploader(FakeClient(), att_payload=245)
 
-    def test_fit_required_and_legacy_option_alias(self):
-        for option in ('--uboot-fit', '--rescue-fit'):
-            async def check(args):
-                self.assertEqual(args.uboot_fit, Path('u-boot.img'))
-            with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin', option, 'u-boot.img']), patch.object(ota, 'run', check):
-                ota.main()
-        with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin']):
-            with self.assertRaises(SystemExit) as caught:
-                ota.main()
-            self.assertEqual(caught.exception.code, 2)
+    def test_boot_needs_only_image(self):
+        async def check(args):
+            self.assertEqual(args.target, "boot")
+        with patch('sys.argv', ['bmc_ota.py', 'boot', 'boot.bin']), patch.object(ota, 'run', check):
+            ota.main()
 
 
 if __name__ == '__main__':

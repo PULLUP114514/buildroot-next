@@ -7,7 +7,7 @@ import importlib.util
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-IMAGES = HERE.parent if (HERE.parent / "u-boot.itb").is_file() else HERE.parent / "output/images"
+IMAGES = HERE.parent if (HERE.parent / "srgnboot.bin").is_file() else HERE.parent / "output/images"
 SPEC = importlib.util.spec_from_file_location("epass_ota_client", HERE / "bmc_ota.py")
 client = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(client)
@@ -20,7 +20,6 @@ def parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--transport", choices=("ble", "wifi"), default="ble")
     ap.add_argument("--images", type=Path, default=IMAGES)
-    ap.add_argument("--uboot-fit", type=Path, help="每次先加载到 RAM 的完整 U-Boot，默认 images/u-boot.itb")
     ap.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs"),
                     help="系统更新目标，默认 boot rootfs；opensbi 需显式选择")
     ap.add_argument("--system", action=argparse.BooleanOptionalAction, default=True)
@@ -64,10 +63,6 @@ def prepare(args):
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
         esp_image.validate_firmware(args.esp_image)
         args.extra_images.insert(0, f"bmc={args.esp_image}")
-    if args.system:
-        args.uboot_fit = args.uboot_fit or args.images / "u-boot.itb"
-        if not args.uboot_fit.is_file() or not 0 < args.uboot_fit.stat().st_size <= client.LIMITS[4]:
-            raise ValueError(f"U-Boot FIT 不存在、为空或超过 4 MiB：{args.uboot_fit}")
     args.target = args.image = args.sha256 = args.token = args.wifi_password = None
     client.load_images(args)
     return args
@@ -79,7 +74,7 @@ def main():
         args = prepare(ap.parse_args())
     except (OSError, ValueError) as error:
         ap.error(str(error))
-    print(f"OTA 通道={args.transport}，RAM U-Boot={args.uboot_fit}")
+    print(f"OTA 通道={args.transport}")
     print("更新目标：" + ", ".join(args.extra_images))
     if args.esp:
         print("顺序：暂存 ESP → 更新所选系统 → 统一提交" + (" → 重启 ESP" if args.boot else "；不重启"))

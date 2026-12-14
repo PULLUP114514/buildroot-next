@@ -15,7 +15,7 @@ class OtaEntryTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.images = Path(self.directory.name)
-        for name, data in (("opensbi.itb", b"opensbi"), ("u-boot.itb", b"FIT"), ("boot.itb", b"boot"),
+        for name, data in (("opensbi.itb", b"opensbi"), ("boot.itb", b"boot"),
                            ("rootfs.ubi", bytes(128 << 10)), ("ch32-touch.bin", b"WCH!")):
             (self.images / name).write_bytes(data)
         (self.images / "esp").mkdir()
@@ -28,7 +28,7 @@ class OtaEntryTest(unittest.TestCase):
     def args(self, *extra):
         return ota.parser().parse_args(["--images", str(self.images), *extra])
 
-    def test_default_ota_preserves_uboot_and_peripherals(self):
+    def test_default_ota_preserves_opensbi_and_peripherals(self):
         args = ota.prepare(self.args("--address", "AA:BB"))
         self.assertEqual([item.split("=")[0] for item in args.extra_images], ["boot", "rootfs"])
         self.assertTrue(args.boot)
@@ -63,14 +63,12 @@ class OtaEntryTest(unittest.TestCase):
                 ota.prepare(self.args(*options))
 
     def test_esp_only_ble_and_wifi_need_no_fit(self):
-        (self.images / "u-boot.itb").unlink()
         (self.images / "boot.itb").unlink()
         (self.images / "rootfs.ubi").unlink()
         for route in (("--address", "AA"), ("--transport", "wifi", "--url", "http://192.0.2.1")):
             with self.subTest(route=route):
                 args = ota.prepare(self.args(*route, "--no-system", "--esp", "--no-boot"))
                 self.assertEqual(args.extra_images, [f"bmc={self.images / 'esp/epass_bmc.bin'}"])
-                self.assertIsNone(args.uboot_fit)
                 self.assertFalse(args.boot)
 
     def test_esp_mixed_targets_stage_esp_first(self):
@@ -99,10 +97,9 @@ class OtaEntryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "128 KiB"):
             ota.prepare(self.args("--address", "AA"))
 
-    def test_missing_fit_rejected_for_boot(self):
-        (self.images / "u-boot.itb").unlink()
-        with self.assertRaisesRegex(ValueError, "FIT"):
-            ota.prepare(self.args("--address", "AA", "--only", "boot"))
+    def test_boot_only(self):
+        args = ota.prepare(self.args("--address", "AA", "--only", "boot"))
+        self.assertEqual(args.extra_images, [f"boot={self.images / 'boot.itb'}"])
 
     def test_dryrun_never_prompts_or_connects(self):
         with patch("sys.argv", ["ota.py", "--images", str(self.images), "--transport", "wifi",

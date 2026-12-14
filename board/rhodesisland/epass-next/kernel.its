@@ -1,10 +1,7 @@
 /*
  * FIT holding a gzipped kernel.
  *
- * RISC-V has no self-decompressing image and U-Boot's booti will not take a
- * compressed one, so compression has to come from the container: bootm
- * inflates the kernel into memory itself. That is worth roughly 44% of the
- * kernel partition -- 8.3M of Image becomes about 4.7M here.
+ * srgnboot checks the FIT and inflates Image directly into DDR.
  *
  * load/entry sit at 0x40200000, the same place the FEL path pushes a raw
  * Image to, which keeps one address to remember rather than two.

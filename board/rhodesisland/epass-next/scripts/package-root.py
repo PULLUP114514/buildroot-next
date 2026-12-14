@@ -40,6 +40,13 @@ def main():
         return
     if not (root / "usr/bin/apk").is_file() or not (root / "usr/bin/epass-packages").is_file():
         raise ValueError("enable BR2_PACKAGE_EPASS_PACKAGES")
+    version = (Path(__file__).resolve().parents[1] / "release-version").read_text().strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        raise ValueError("invalid ePass release version")
+    (root / "usr/lib/os-release").write_text(
+        f'NAME="ePass Next"\nID=epass-next\nVERSION="{version}"\n'
+        f'VERSION_ID={version}\nPRETTY_NAME="ePass Next {version}"\n'
+    )
     images = Path(os.environ["BINARIES_DIR"])
     feed = images / "packages"
     base = root / "usr/lib/epass"

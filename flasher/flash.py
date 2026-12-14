@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Flash an Arknights ePass Next over USB FEL/DFU.
 
-srgnboot 通过 FEL 初始化 DDR 后返回 ROM。主机再将同一份无线维护 FIT
-送进 DDR，传入 Mostima 刷机参数并执行 srgnboot 的维护入口。U-Boot
-只在 RAM 中运行并通过 DFU 更新指定的 NAND 分区。
+srgnboot 初始化 DDR 后返回 FEL。主机写入 Mostima 信箱，再调用同一首级的 DFU 入口。
 
 USB 系统需要 xfel/dfu-util；ESP 与 CH32 通过 uopbridge 烧录。
 
@@ -27,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-IMAGES = HERE.parent if (HERE.parent / "u-boot.itb").is_file() else HERE.parent / "output" / "images"
+IMAGES = HERE.parent if (HERE.parent / "srgnboot.bin").is_file() else HERE.parent / "output" / "images"
 USB_DEVICES = Path("/sys/bus/usb/devices")
 FEL_USB_ID = ("1f3a", "efe8")
 APP_USB_ID = ("1d6b", "0203")
@@ -45,7 +43,6 @@ CH32_FLASH_SIZE = 62 * 1024
 # The BMC waits three seconds before deciding its boot mode.
 BRIDGE_FINISH_INTERVAL = 4.0
 
-# Mostima 偏移 0x09 的标志由 mstmchk 保存到 mstm_flags，清除信箱后 MUSB 仍需读取。
 FLAG_WIPE_USERDATA = 0x01
 FLAG_NAND_SCRUB = 0x02  # 全片不跳坏块强制擦除后重扫坏块; 隐含 WIPE_USERDATA
 FLAG_DFU_FULL_SPEED = 0x04
@@ -57,13 +54,9 @@ BRIDGE_LIMIT = 32 * 1024
 BOOT_TYPE_NAND = 0x01
 BOOT_TYPE_SD = 0x02  # 本板没有卡座, 号段保留给和 F1C 共用的 flasher
 
-# DRAM map for the FEL run. Reasoned about in the board's uboot defconfig,
-# next to CONFIG_MSTMCHK_ADDR; keep the two in step.
 SPL_ADDR = 0x00020000  # SRAM A1, where the BROM loads boot0 from too
 MSTM_ADDR = 0x40100000
 BRIDGE_ADDR = MSTM_ADDR + 0x10000
-FIT_INFO_ADDR = 0x40102100  # length + SHA-256, beyond maximum mailbox
-FIT_ADDR = 0x41000000
 FEL_MAINTENANCE_ENTRY = 0x20064
 
 DFU_USB_ID = ("1f3a", "1010")
@@ -90,7 +83,7 @@ def make_mailbox(boot_type, flags, out, images, stages, bridge=None):
                        *(sizes.get(alt, 0) for alt, _ in DFU_STAGES))
     if flags & FLAG_RAM_BRIDGE:
         if flags & FLAG_COLD_BOOT or not valid_ram_bridge(bridge):
-            raise ValueError("无效的 DFU 退出路径或 S 模式桥镜像")
+            raise ValueError("无效的 DFU 退出路径或外设桥镜像")
         data += struct.pack("<I32s", len(bridge), hashlib.sha256(bridge).digest())
     out.write_bytes(data)
 
@@ -101,10 +94,10 @@ def valid_ram_bridge(data):
 
 def dfu_exit_plan(args):
     if not (args.esp or args.boot_logo):
-        return "DFU 完成后由 U-Boot 通知 BMC 正常启动"
+        return "DFU 完成后由 srgnboot 通知 BMC 正常启动"
     if args.ram_bridge:
         return "DFU 完成后直接进入 RAM 中的 uopbridge"
-    return "外设桥没有 S 模式入口，DFU 后通过 FEL 加载 uopbridge"
+    return "外设桥没有维护入口，DFU 后通过 FEL 加载 uopbridge"
 
 
 def make_spl_fel(src, out):
@@ -160,7 +153,7 @@ def select_stages(only=None, scrub=False):
 
 
 def required_images(stages):
-    bootstrap = ["srgnboot.bin", "u-boot.itb"]
+    bootstrap = ["srgnboot.bin"]
     return list(dict.fromkeys(bootstrap + [filename for _, filename in stages]))
 
 
@@ -179,7 +172,7 @@ def detach_command(stages, location=None):
 def parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dfu-speed", choices=("hs", "fs"), default="hs",
-                    help="U-Boot DFU 默认允许高速 hs，USB 不稳定时用全速 fs（12 Mbps）")
+                    help="srgnboot DFU 默认允许高速 hs，USB 不稳定时用全速 fs（12 Mbps）")
     ap.add_argument(
         "--wipe", action="store_true", help="erase the user data partition too"
     )
@@ -257,7 +250,7 @@ def prepare(args):
     args.ram_bridge = None
     if args.system and esp_access:
         bridge = args.bridge_bin.read_bytes()
-        if valid_ram_bridge(bridge) and b"mstmfinish" in (args.images / "u-boot.itb").read_bytes():
+        if valid_ram_bridge(bridge):
             args.ram_bridge = bridge
     if args.factory and (args.touch_image.stat().st_size > CH32_FLASH_SIZE or args.touch_image.stat().st_size % 4):
         raise ValueError("CH32 镜像必须为 4 字节对齐、最多 62 KiB 的 raw bin")
@@ -291,9 +284,6 @@ def prepare(args):
             helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
             helper.logo_for_app(app, logo)
     if args.system:
-        fit = (args.images / "u-boot.itb").read_bytes()
-        if not 40 <= len(fit) <= 4 << 20 or struct.unpack_from(">II", fit) != (0xd00dfeed, len(fit)):
-            raise ValueError("u-boot.itb 无效或大小超过 4 MiB")
         if (args.images / "srgnboot.bin").read_bytes()[4:12] != b"eGON.BT0":
             raise ValueError("srgnboot.bin 缺少 eGON.BT0 头")
     return stages
@@ -544,7 +534,7 @@ def main():
     if args.dry_run:
         if args.system:
             print(f"DFU {args.dfu_speed.upper()}, Mostima flags={mailbox_flags(args):#04x}")
-            print(f"FEL SRAM: {args.images / 'srgnboot.bin'}；RAM 维护载荷: {args.images / 'u-boot.itb'}")
+            print(f"FEL SRAM: {args.images / 'srgnboot.bin'}")
         for target, filename in stages:
             print(f"USB FEL/DFU: {target} <- {args.images / filename}")
         if args.wipe or args.scrub:
@@ -628,9 +618,6 @@ def flash_usb(args, stages):
 
     with tempfile.TemporaryDirectory(prefix="epass-fel-") as directory:
         work = Path(directory)
-        fit = img / "u-boot.itb"
-        data = fit.read_bytes()
-        (work / "fit-info.bin").write_bytes(struct.pack("<I", len(data)) + hashlib.sha256(data).digest())
         make_mailbox(BOOT_TYPE_NAND, flags, work / "mailbox.bin", img, stages, args.ram_bridge)
         make_spl_fel(img / "srgnboot.bin", work / "srgnboot-fel.bin")
 
@@ -647,13 +634,8 @@ def flash_usb(args, stages):
             path = work / "bridge.bin"
             path.write_bytes(args.ram_bridge)
             run("xfel", "write", hex(BRIDGE_ADDR), str(path))
-        run("xfel", "write", hex(FIT_INFO_ADDR), str(work / "fit-info.bin"))
-        run("xfel", "write", hex(FIT_ADDR), str(fit))
         run("xfel", "exec", hex(FEL_MAINTENANCE_ENTRY))
 
-    # One session for the selected stages: U-Boot's dfu loop only exits on DFU_DETACH, so
-    # the gadget stays enumerated between downloads. The settle time is not
-    # decoration -- back to back dfu-util runs fail without it.
     location = port.name
     generation = wait_for_dfu(port, args.timeout)
     for i, (alt, fname) in enumerate(stages):
@@ -663,9 +645,6 @@ def flash_usb(args, stages):
         print(f"--- {alt} <- {fname} ---")
         run(*dfu_target(location), "-a", alt, "-D", str(img / fname))
 
-    # -R (USB reset) does not make U-Boot leave the dfu command; only
-    # DFU_DETACH does. -e and -D override each other's mode, so the detach has
-    # to be a run of its own.
     print("--- detach ---")
     check_dfu(port, generation)
     subprocess.run(detach_command(stages, location))

@@ -6,4 +6,4 @@ config BR2_PACKAGE_SRGNBOOT
 	select BR2_PACKAGE_ZLIB_FORCE_LIBZLIB
 	help
 	  Build the D1s SRAM bootloader for ePass srgncity. It starts Linux
-	  through OpenSBI or loads a temporary U-Boot maintenance FIT.
+	  through OpenSBI or handles USB DFU and wireless updates directly.

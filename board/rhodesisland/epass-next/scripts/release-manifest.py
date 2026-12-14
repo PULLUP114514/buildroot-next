@@ -30,7 +30,7 @@ def generate(images, config):
     enabled = 'BR2_PACKAGE_CH32_TOUCH_FIRMWARE=y' in config.splitlines()
     result = {'schema_version': 1, 'board': 'epass-next', 'artifacts': {},
               'default_ota_targets': ['boot', 'rootfs'], 'optional_ota_targets': ['opensbi']}
-    for name, target in (('srgnboot.bin', None), ('u-boot.itb', None), ('opensbi.itb', 'opensbi'),
+    for name, target in (('srgnboot.bin', None), ('opensbi.itb', 'opensbi'),
                          ('boot.itb', 'boot'), ('rootfs.ubi', 'rootfs')):
         path = images / name
         if path.is_file():
@@ -83,8 +83,7 @@ def generate(images, config):
                                                     ota_target='bmc' if name == esp['ota_file'] else None)
         result['esp_firmware'] = esp
         result['optional_ota_targets'].append('bmc')
-    for name, key in (('linux_version', 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE'),
-                      ('uboot_version', 'BR2_TARGET_UBOOT_CUSTOM_VERSION_VALUE')):
+    for name, key in (('linux_version', 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE'),):
         match = re.search(rf'^{key}="([^"]+)"$', config, re.MULTILINE)
         if match:
             result[name] = match[1]

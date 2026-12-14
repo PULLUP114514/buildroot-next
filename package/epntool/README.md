@@ -76,14 +76,14 @@ epntool flash --bmc --no-bmc-bl
 
 USB DFU 默认允许高速协商（`--dfu-speed hs`）。若无法枚举 DFU 或下载中途报
 `LIBUSB_ERROR_IO`，可加 `--dfu-speed fs` 限制为全速（12 Mbps）。该参数只影响
-U-Boot 的 DFU 阶段，与擦除选项独立。可用 `--dry-run` 检查所选模式。
+srgnboot 的 DFU 阶段，与擦除选项独立。可用 `--dry-run` 检查所选模式。
 
 默认更新 D1s NAND 的 opensbi、boot、rootfs，并经同一根 USB 将发布的
 `output/images/boot-logo.c8.gz` 写入 ESP 的 `boot_logo` 分区。此资产由板级
 BOE 开机图无损转换而来。全量刷机会替换设备上的自定义图，`--no-logo` 可保留
 它。局部刷写仅在 `--only` 包含 `logo` 时更新开机图。`--only logo` 跳过
 D1s NAND，写后回读 Logo，再检查正常启动实际采用的 eGON 头。
-主机在 RAM 中启动 `u-boot.itb` 运行 DFU。加 `--bmc` 更新带 srgnboot 的 BMC 应用和
+主机通过 FEL 注入 `srgnboot.bin` 运行 DFU。加 `--bmc` 更新带 srgnboot 的 BMC 应用和
 BMC bootloader。触控由 srgnboot 按需从 BMC 获取并更新。
 `--wipe` 清除 APP data；`--scrub` 对 APP NAND 全片强制重擦并重扫坏块，隐含
 wipe，不擦除 BMC 的 NVS/storage。`--no-bmc-bl` 保留 BMC bootloader，照常更新 BMC 应用。
@@ -117,7 +117,7 @@ USB 控制请求切至 FEL。FEL 注入和齿轮救援首级启动的是同一�
 请求进入 FEL，`--via usb` 改为由运行中的 APP 请求 BMC。`rescue` 是 `flash`
 的别名，使用同一套参数和默认值。
 
-只刷 NAND 时，DFU 完成后由维护 U-Boot 经 UART3 通知 BMC 正常启动，无需再次进入 FEL 或加载桥。需要同时写 Logo 或 BMC 时，主机在第一次 FEL 时预装桥镜像。U-Boot 校验长度、入口标识和 SHA-256 后直接进入桥，主机在原物理端口核对桥和 CDC 后写入并回读。自选桥镜像未提供 S 模式入口时，主机会改用 FEL 加载。独立刷 Logo 或 BMC 仍可从现有桥直接开始。配套 BMC 收到交接帧后恢复下次正常启动。首次更新旧 BMC 时，外设回读完成后可能仍需从 FEL 结束维护。
+只刷 NAND 时，DFU 完成后由 srgnboot 经 UART3 通知 BMC 正常启动，无需再次进入 FEL 或加载桥。需要同时写 Logo 或 BMC 时，主机在第一次 FEL 时预装桥镜像。srgnboot 校验长度、入口标识和 SHA-256 后直接进入桥，主机在原物理端口核对桥和 CDC 后写入并回读。自选桥镜像未提供 维护入口时，主机会改用 FEL 加载。独立刷 Logo 或 BMC 仍可从现有桥直接开始。配套 BMC 收到交接帧后恢复下次正常启动。首次更新旧 BMC 时，外设回读完成后可能仍需从 FEL 结束维护。
 桥接 CDC 串口可用 `--port` 指定。同一 USB 端口重新枚举出 MTP、APP、FIDO、
 Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。需要回读 NAND 镜像时，
 进入 APP USB 模式后运行 `epntool verify`。从桥切换到 FEL 依赖 BMC 预置 FEL。
@@ -141,7 +141,7 @@ epntool ota-wifi --via usb --ssid MY_WIFI
 
 默认更新 boot、rootfs。用 `--opensbi`、`--bmc` 增选目标，
 用 `--no-boot`、`--no-rootfs` 跳过对应分区。`--no-reboot` 控制提交后的重启。
-D1s 系统更新由主机发送临时 U-Boot FIT；BMC 应用 OTA 包含对应的 srgnboot。
+D1s 无线系统更新由 BMC 内嵌的 srgnboot 直接处理。首次切换协议须先单独升级 BMC 并重启。
 首次切换 srgnboot 时同时选择 `--opensbi --bmc`，让新首级与 NAND 的
 独立 OpenSBI 镜像配套安装。
 rootfs 内容变化后旧 upper 被隔离，用户数据和已装包独立保留。

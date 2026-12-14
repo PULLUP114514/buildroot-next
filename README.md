@@ -31,8 +31,8 @@ Linux 进入核心初始化，以及内核成功装入 PID 1 的用户态程序�
 
 R0.5 的日常启动使用 BMC 应用内嵌的 `srgnboot` 首级。D1s 从 SPI0 取得它，
 从物理 SPI1 NAND 加载平台设备树、OpenSBI 和 Linux 内核。独立 OpenSBI
-占用原 `uboot` 分区的 1 MiB，正常启动直接进入 Linux。USB DFU 和无线 OTA
-使用同一份由主机临时送入 RAM 的 `u-boot.itb`。更新管理固件时指定
+使用独立的 1 MiB 分区，正常启动直接进入 Linux。USB DFU 和无线 OTA
+由同一份 `srgnboot.bin` 执行，USB 由 FEL 注入，无线使用 BMC 内嵌副本。更新管理固件时指定
 `--bmc`，首级随 ESP 应用更新。见 [刷写入口](FLASHING.md) 和
 [srgnboot 构建与启动说明](../srgnboot/README.md)。
 
@@ -82,7 +82,7 @@ UBIFS 仍使用 LZO。重启走 OpenSBI 的 SBI reset。
 ## IOMMU 与 CMA
 
 当前板级配置让 DE、Cedrus 与 G2D 通过 IOMMU 访问 DMA 缓冲，CMA 预留设为 0。
-U-Boot 将启动画面的帧缓冲交给 Linux，并为它保留 IOMMU 恒等映射。
+srgnboot 将启动画面的帧缓冲交给 Linux，并为它保留 IOMMU 恒等映射。
 没有启动画面时，由 Linux 初始化显示。
 快速上手的设备自检显示 CMA 和显示引擎的 IOMMU 状态。CMA 为 0 且显示引擎
 未使用 IOMMU 地址转换时会告警。
@@ -145,7 +145,7 @@ R0.5 用 `epntool flash` 统一处理刷机。主机先探测 FEL 和齿轮救�
 没有这两种 USB 状态时才通过 BLE 请求进入 FEL。`epntool rescue` 是同一命令的别名。
 `flash` 默认写 opensbi、boot、rootfs。`ota-ble` 和 `ota-wifi` 默认更新
 boot、rootfs。显式选择 `--bmc` 更新带 srgnboot 和触控的管理固件。USB 选择 BMC 时可用 `--no-bmc-bl` 保留 ESP bootloader。
-只写 NAND 时，DFU 完成后由维护 U-Boot 通知 BMC 启动系统。混合更新在首次 FEL 时预装桥，DFU 完成后直接进入桥接模式。
+只写 NAND 时，DFU 完成后由 srgnboot 通知 BMC 启动系统。混合更新在首次 FEL 时预装桥，DFU 完成后直接进入桥接模式。
 外设回读完成后，`epntool flash` 会在等待 BMC 启动期间重发结束维护帧，
 APP USB 枚举后使用 `epntool verify` 单独回读所选 NAND 镜像并检查 `boot_ready`。
 烧录命令要求当前目录为 Buildroot 根目录，
@@ -165,7 +165,7 @@ BLE 默认扫描后交互选择，也支持 `--mac`。完整用法、主机依�
 
 ## 当前构建与仓库关系
 
-本仓库维护 D1s Linux/U-Boot 补丁、设备树、根文件系统、固件包和刷写工具。
+本仓库维护 D1s Linux 补丁、设备树、根文件系统、固件包和刷写工具。
 BMC 和触控固件分别维护于 `rhodesepass/bmc_fw` 和 `rhodesepass/tp_fw`。
 各组件由包配方锁定完整 Git 提交。应用和 USB 的 Next 分支是 `eprv`，主程序的 Next 分支是
 `libsrgnvdec`。三者都从 F1C 的原始历史分出。更新配方前先推送组件并确认提交在对应分支上，
@@ -205,93 +205,88 @@ SHA256、工具链及协议检查核验。首次启用 BMC 深睡须一并升级
 
 ## 核心 / 系统
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| -------------- | ------------------------------------------ | ------------------------ | ---------------------------- | ------------------- |
-| C906 | RV64GC，32KB I/D | S-mode + OpenSBI generic | `THEAD_C906`，xtheadvector | `-mtune=thead-c906` |
-| BROM | SD / eMMC / SPI NOR / SPI NAND 启动，USB 强制升级 | eGON SPL，FEL 回 BROM | — | xfel |
-| DRAMC | 封装内 64MB DDR2，最高 533 MHz | DDR2 几何 + 训练 | `memory@40000000` | — |
-| CCU | 8 PLL，门控/复位 | sun20i-d1 | mainline `sun20i-d1-ccu` | — |
-| PLIC | ≤256 源，32 级优先级 | — | `thead,c900-plic` | — |
-| CLINT | M-mode 定时器 / IPI | dts 补节点给 OpenSBI | Linux 不碰 | — |
-| DMAC | 16 通道 | — | `sun6i-dma` | — |
-| THS | CPU 热传感器 ±3°C | — | `sun8i-thermal` + cpufreq 降温 | — |
-| 片内 LDOA/B | 1.8V IO / DRAM | 不操作 | — | — |
-| RTC | 日时分秒、定时唤醒、掉电保持寄存器 | — | `rtc-sun6i` | — |
-| Timer0/1 + AVS | 32-bit 递减；AVS 音视频同步 | — | 节点强制 `disabled` | — |
-| HSTimer0/1 | 56-bit，跟 AHB 同步 | 无 | 未启用 | — |
-| WDT | 系统复位 | — | `sunxi-wdt` | 无喂狗守护 |
-| IOMMU | VE / CSI / DE / G2D / DI 地址转换，可独立 bypass | — | 补丁 0001/0009 有驱动，**不编译** | — |
-| SID / eFuse | 2 Kbit | — | `nvmem-sunxi-sid` | — |
+| IP | 手册 | Linux | 用户态 |
+| -------------- | ------------------------------------------ | ---------------------------- | ------------------- |
+| C906 | RV64GC，32KB I/D | `THEAD_C906`，xtheadvector | `-mtune=thead-c906` |
+| BROM | SD / eMMC / SPI NOR / SPI NAND 启动，USB 强制升级 | — | xfel |
+| DRAMC | 封装内 64MB DDR2，最高 533 MHz | `memory@40000000` | — |
+| CCU | 8 PLL，门控/复位 | mainline `sun20i-d1-ccu` | — |
+| PLIC | ≤256 源，32 级优先级 | `thead,c900-plic` | — |
+| CLINT | M-mode 定时器 / IPI | Linux 不碰 | — |
+| DMAC | 16 通道 | `sun6i-dma` | — |
+| THS | CPU 热传感器 ±3°C | `sun8i-thermal` + cpufreq 降温 | — |
+| 片内 LDOA/B | 1.8V IO / DRAM | — | — |
+| RTC | 日时分秒、定时唤醒、掉电保持寄存器 | `rtc-sun6i` | — |
+| Timer0/1 + AVS | 32-bit 递减；AVS 音视频同步 | 节点强制 `disabled` | — |
+| HSTimer0/1 | 56-bit，跟 AHB 同步 | 未启用 | — |
+| WDT | 系统复位 | `sunxi-wdt` | 无喂狗守护 |
+| IOMMU | VE / CSI / DE / G2D / DI 地址转换，可独立 bypass | 补丁 0001/0009 有驱动，**不编译** | — |
+| SID / eFuse | 2 Kbit | `nvmem-sunxi-sid` | — |
 
 ## 显示 / 视频
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| --------- | ---------------------------------------------------------- | ------------------------ | ------------------------------------------- | ----------------------------- |
-| DE | 最大 2048²，主显两通道各 4 overlay，辅显一通道 | `srgn_splash` 直接操 mixer0 | `sun4i-drm`：4 UI overlay + C8 + `drm_panic` | libdrm / LVGL |
-| TCON LCD | RGB 1080p60 / LVDS 双链路 / i8080 / BT656 | TCON LCD0 走 DSI | `sun4i-tcon` | — |
-| MIPI DSI | DSI v1.01，4 lane，RGB888/666/565 | DSI host + D-PHY + DCS | `sun6i-mipi-dsi` + `phy-sun6i-mipi-dphy` | — |
-| TCON TV | TV 时序 | 无 | 未启用 | — |
-| TVE | 1 路 CVBS OUT，NTSC/PAL | 无 | 未启用 | — |
-| DI | YUV420/422 去隔行，最大 2048×1280 | 无 | 未编 | — |
-| G2D 旋转 | 翻转 / 0 / 90 / 180 / 270 | 无 | `sun8i-rotate` @ G2D+0x28000 | `/dev/video*` m2m，`rot-probe` |
-| G2D mixer | BitBlit / StretchBlit / Porter-Duff | 板级 0031 补丁 | sun8i-rotate 共用 TOP、IRQ 和时钟 | V4L2 私有同步提交 |
-| VE 解码 | H.265/H.264/H.263/MPEG-4/2/1/Xvid/Spark/VC-1/MJPEG，1080p60 | 无 | cedrus，跳过 VE SRAM，非 tiled NV12 | srgnvdec / cedrus-probe |
-| VE 编码 | JPEG/MJPEG 1080p60 | 无 | cedrus 不管编码 | 无 |
-| CSI | 8-bit RAW/YUV，BT656/BT601 | 无 | 未编 `sun6i-csi` | — |
-| TVD | 2 路 CVBS IN，1 路解码 | 无 | 无 | — |
+| IP | 手册 | Linux | 用户态 |
+| --------- | ---------------------------------------------------------- | ------------------------------------------- | ----------------------------- |
+| DE | 最大 2048²，主显两通道各 4 overlay，辅显一通道 | `sun4i-drm`：4 UI overlay + C8 + `drm_panic` | libdrm / LVGL |
+| TCON LCD | RGB 1080p60 / LVDS 双链路 / i8080 / BT656 | `sun4i-tcon` | — |
+| MIPI DSI | DSI v1.01，4 lane，RGB888/666/565 | `sun6i-mipi-dsi` + `phy-sun6i-mipi-dphy` | — |
+| TCON TV | TV 时序 | 未启用 | — |
+| TVE | 1 路 CVBS OUT，NTSC/PAL | 未启用 | — |
+| DI | YUV420/422 去隔行，最大 2048×1280 | 未编 | — |
+| G2D 旋转 | 翻转 / 0 / 90 / 180 / 270 | `sun8i-rotate` @ G2D+0x28000 | `/dev/video*` m2m，`rot-probe` |
+| G2D mixer | BitBlit / StretchBlit / Porter-Duff | sun8i-rotate 共用 TOP、IRQ 和时钟 | V4L2 私有同步提交 |
+| VE 解码 | H.265/H.264/H.263/MPEG-4/2/1/Xvid/Spark/VC-1/MJPEG，1080p60 | cedrus，跳过 VE SRAM，非 tiled NV12 | srgnvdec / cedrus-probe |
+| VE 编码 | JPEG/MJPEG 1080p60 | cedrus 不管编码 | 无 |
+| CSI | 8-bit RAW/YUV，BT656/BT601 | 未编 `sun6i-csi` | — |
+| TVD | 2 路 CVBS IN，1 路解码 | 无 | — |
 
 ## 存储
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| -------------- | -------------------------------------- | -------------- | --------------------- | --- |
-| SMHC0/1/2 | SD 3.0 / SDIO 3.0 / eMMC 5.0，三套控制器同一驱动 | `sunxi-mmc` | `sunxi-mmc` | — |
-| SPI0/1（SPI 模式） | 标准/双线/四线，Mode0–3 | `spi-sunxi`，四线 | `spi-sun6i`，单 burst 读 | — |
-| SPI1 DBI | Type-C 3/4 线，RGB 屏 | 无 | 未做 | — |
+| IP | 手册 | Linux | 用户态 |
+| -------------- | -------------------------------------- | --------------------- | --- |
+| SMHC0/1/2 | SD 3.0 / SDIO 3.0 / eMMC 5.0，三套控制器同一驱动 | `sunxi-mmc` | — |
+| SPI0/1（SPI 模式） | 标准/双线/四线，Mode0–3 | `spi-sun6i`，单 burst 读 | — |
+| SPI1 DBI | Type-C 3/4 线，RGB 屏 | 未做 | — |
 
 ## USB / 网络
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| --------- | ----------------------------------- | ----------------- | -------------------------- | ------------------ |
-| USB0 DRD | HS/FS/LS，EHCI/OHCI 主机或 11 端点 gadget | musb gadget + DFU | musb sunxi + 厂修 eFuse trim | configfs ACM / FFS |
-| USB1 HOST | 独立 EHCI + OHCI | 未用 | 主线有 EHCI/OHCI，本树没编 | 无 |
-| EMAC | 10/100/1000，RGMII/RMII，MDIO | 无 | 未编 `sun8i-emac` | 无协议栈 |
+| IP | 手册 | Linux | 用户态 |
+| --------- | ----------------------------------- | -------------------------- | ------------------ |
+| USB0 DRD | HS/FS/LS，EHCI/OHCI 主机或 11 端点 gadget | musb sunxi + 厂修 eFuse trim | configfs ACM / FFS |
+| USB1 HOST | 独立 EHCI + OHCI | 主线有 EHCI/OHCI，本树没编 | 无 |
+| EMAC | 10/100/1000，RGMII/RMII，MDIO | 未编 `sun8i-emac` | 无协议栈 |
 
 ## 音频
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| --------------- | -------------------------------- | ------ | ---------------------------------------- | -------- |
-| Audio Codec DAC | 双 DAC 16/20 bit，8–192 kHz，立体声 HP | 无 | `sun4i-codec` + `sun20i-d1-codec-analog` | tinyalsa |
-| Audio Codec ADC | 五路 ADC，MIC / LINEIN / FMIN | 无 | 捕获路径随补丁带过来，标 incomplete | 未用 |
-| I2S1 / I2S2 | I2S/PCM/TDM，最多 16 ch @ 48 kHz | 无 | 未启用 | — |
-| DMIC | 最多 8 路 PDM，8–48 kHz | 无 | 未启用 | — |
-| OWA | S/PDIF TX+RX，IEC-60958/61937 | 无 | 未启用 | — |
+| IP | 手册 | Linux | 用户态 |
+| --------------- | -------------------------------- | ---------------------------------------- | -------- |
+| Audio Codec DAC | 双 DAC 16/20 bit，8–192 kHz，立体声 HP | `sun4i-codec` + `sun20i-d1-codec-analog` | tinyalsa |
+| Audio Codec ADC | 五路 ADC，MIC / LINEIN / FMIN | 捕获路径随补丁带过来，标 incomplete | 未用 |
+| I2S1 / I2S2 | I2S/PCM/TDM，最多 16 ch @ 48 kHz | 未启用 | — |
+| DMIC | 最多 8 路 PDM，8–48 kHz | 未启用 | — |
+| OWA | S/PDIF TX+RX，IEC-60958/61937 | 未启用 | — |
 
 ## 接口
 
-| IP | 手册 | U-Boot | Linux | 用户态 |
-| ------- | --------------------------------------- | --------- | ---------------------- | ---------- |
-| UART0–5 | 6 路 16550；UART1/2/3 可 4 线 | ns16550 | `8250_dw`，`NR_UARTS=6` | getty |
-| TWI0–3 | 4 路 I2C，100/400 kbit/s，主从 | sunxi TWI | `i2c-mv64xxx` | — |
-| PWM0–7 | 8 路，互补对、死区、捕获 | 无 | 自写 `pwm-sun20i` | — |
-| PIO | PB–PG，中断、复用 | pinctrl | `sun20i-d1-pinctrl` | — |
-| GPADC | 1 通道 12-bit SAR，最高 1 MHz | 无 | 节点保持 disabled | — |
-| TPADC | 4 线电阻屏 + 最多 4 路 Aux ADC | 无 | 未启用 | — |
-| LEDC | 智能灯带，最多 1024 颗 | 无 | 未启用 | — |
-| CIR RX | NEC 红外接收 | 无 | 未启用 | — |
-| CIR TX | 任意波形 + 载波 | 无 | 未启用 | — |
-| CE | AES/DES/TDES、SHA/MD5/HMAC、RSA、PRNG/TRNG | 无 | `CRYPTO_HW` 关掉 | 软件 AES/SHA |
+| IP | 手册 | Linux | 用户态 |
+| ------- | --------------------------------------- | ---------------------- | ---------- |
+| UART0–5 | 6 路 16550；UART1/2/3 可 4 线 | `8250_dw`，`NR_UARTS=6` | getty |
+| TWI0–3 | 4 路 I2C，100/400 kbit/s，主从 | `i2c-mv64xxx` | — |
+| PWM0–7 | 8 路，互补对、死区、捕获 | 自写 `pwm-sun20i` | — |
+| PIO | PB–PG，中断、复用 | `sun20i-d1-pinctrl` | — |
+| GPADC | 1 通道 12-bit SAR，最高 1 MHz | 节点保持 disabled | — |
+| TPADC | 4 线电阻屏 + 最多 4 路 Aux ADC | 未启用 | — |
+| LEDC | 智能灯带，最多 1024 颗 | 未启用 | — |
+| CIR RX | NEC 红外接收 | 未启用 | — |
+| CIR TX | 任意波形 + 载波 | 未启用 | — |
+| CE | AES/DES/TDES、SHA/MD5/HMAC、RSA、PRNG/TRNG | `CRYPTO_HW` 关掉 | 软件 AES/SHA |
 
 ## 移植摘要
 
-### U-Boot（2026.07 + 8 补丁）
+### srgnboot
 
-主线没有 D1 RISC-V sunxi。本树补了平台胶水、`dram_sun20i_d1.c` 的 DDR2 几何、musb 寄存器、时钟，以及 SPI NAND 四线。
-
-SPL 必须在 uclass 之前用 TWI 把 DRAM 供电拉到 1.8V。FEL 返回路径要恢复 callee-saved 和 `mie/mtvec/mstatus`，并在 `_start` 起 UART——xfel 写 SRAM 当数据，不刷 icache。
-
-`srgn_splash` 在 NAND 启动时显示 logo，并通过设备树告诉 Linux 为旧 framebuffer 建立 IOMMU 直映。补丁 0033/0034 让原生 DRM 保留显示链路，直到应用提交首帧才替换扫描图层。splash 缓冲区在本次启动期间保留约 1.8 MiB。
-
-如果 splash 未启动，补丁 0032 让 Linux 先提交首帧图层，再启动 DSI，等两个帧周期后打开背光。64MB 下 stack / `bootm` / DFU 缓冲都按容量收过。
+首级在 SRAM 初始化 DDR2，展开内置代码后按启动请求进入 Linux、DFU 或无线 OTA。
+正常启动保留一次加载首级与自定义 Logo 的机制。见 [srgnboot](../srgnboot/README.md)。
 
 ### Linux 7.3.9
 

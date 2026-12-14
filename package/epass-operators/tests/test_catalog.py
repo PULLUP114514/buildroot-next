@@ -23,14 +23,15 @@ class CatalogTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         work = Path(self.temp.name)
-        self.nand, self.sd, self.cache = (work / name for name in ("nand", "sd", "cache"))
+        self.nand, self.sd, self.cache, self.dispimg = (work / name for name in ("nand", "sd", "cache", "dispimg"))
         self.mountinfo = work / "mountinfo"
         self.nand.mkdir()
         self.sd.mkdir()
+        self.dispimg.mkdir()
         self.mountinfo.write_text("")
         self.exe = work / "epass-operators"
         defines = {"NAND_ASSETS": self.nand, "SD_ASSETS": self.sd, "MOUNTINFO": self.mountinfo,
-                   "OPERATOR_CACHE": self.cache}
+                   "OPERATOR_CACHE": self.cache, "DISPIMG_DIR": self.dispimg}
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-DLEASE_SECONDS=3", "-I", SHA,
                         *(f'-D{k}="{v}"' for k, v in defines.items()), PACKAGE / "src/catalog.c",
                         PACKAGE / "src/package.c", PACKAGE / "src/thumbnail.c", SHA / "sha256.c", "-ljansson", "-ljpeg", "-lpng",
@@ -49,7 +50,7 @@ class CatalogTest(unittest.TestCase):
         paths = self.manage("prepare", batch=batch, uuid=uuid, storage="nand")
         stage = self.nand / Path(paths["stage"]).relative_to("/assets")
         (stage / "media").mkdir()
-        contents = {"epconfig.json": json.dumps({"version": 2, "uuid": uuid, "name": uuid,
+        contents = {"epconfig.json": json.dumps({"version": 3, "uuid": uuid, "name": uuid,
             "loop": {"file": "media/loop.mp4"}}).encode(), "media/loop.mp4": payload}
         for path, data in contents.items():
             (stage / path).write_bytes(data)
@@ -89,6 +90,8 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(items[0]["config"]["loop"], {"file": "media/loop.mp4"})
         manifest = Path(self.wait_job("export", "77"*16, storage="nand", dirName=one)["manifest"])
         meta = {f["path"]: f for f in json.loads(manifest.read_bytes())["files"]}
+        self.assertEqual(next(i["bytes"] for i in items if i["uuid"] == one),
+                         sum(f["size"] for f in meta.values()))
         self.assertEqual(meta["media/loop.mp4"]["sha256"], hashlib.sha256(b"test video").hexdigest())
         with self.assertRaises(subprocess.CalledProcessError) as mismatch:
             self.manage("delete", storage="nand", dirName=two, uuid=one)
@@ -196,9 +199,37 @@ class CatalogTest(unittest.TestCase):
         (self.nand / "alias").symlink_to(folder, target_is_directory=True)
         self.assertEqual([(e["dirName"], e["iconVersion"]) for e in
                           json.loads(self.query("catalog", "/").read_bytes())["items"]], [("operator", None)])
-        for path in ("/assets/../", "/sd/assets/operator", "/assets/operator", "/assets/alias"):
+        for path in ("/assets/../", "/sd/assets/operator", "/assets/operator", "/assets/alias",
+                     "/dispimg/", "/dispimg/..", "/dispimg/.hidden.jpg", "/dispimg/sub/a.jpg"):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.query("thumbnail", path)
+
+    def test_dispimg_thumbnails_and_formats(self):
+        jpg = self.dispimg / "card.jpg"
+        Image.new("RGB", (720, 1280), (40, 120, 220)).save(jpg, format="JPEG", quality=92)
+        digest = hashlib.sha256(jpg.read_bytes()).hexdigest()
+        thumb = self.query("thumbnail", "/dispimg/card.jpg")
+        self.assertEqual(thumb.name, f"dispimg-v1-{digest}.jpg")
+        with Image.open(thumb) as pic:
+            self.assertEqual((pic.format, pic.size), ("JPEG", (135, 240)))
+            r, g, b = pic.getpixel((60, 120))
+            self.assertTrue(30 <= r <= 55 and 110 <= g <= 130 and 205 <= b <= 235)
+        bmp = self.dispimg / "card.bmp"
+        Image.new("RGB", (180, 320), (210, 60, 30)).save(bmp, format="BMP")
+        bmp_thumb = self.query("thumbnail", "/dispimg/card.bmp")
+        with Image.open(bmp_thumb) as pic:
+            self.assertEqual(pic.size, (135, 240))
+            r, g, b = pic.getpixel((60, 120))
+            self.assertTrue(r > 195 and 45 <= g <= 75 and b < 50)
+        gif = self.dispimg / "anim.gif"
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(gif, format="GIF")
+        with self.assertRaises(subprocess.CalledProcessError) as unsupported:
+            self.query("thumbnail", "/dispimg/anim.gif")
+        self.assertEqual(unsupported.exception.returncode, errno.ENOTSUP)
+        link = self.dispimg / "link.jpg"
+        link.symlink_to(jpg)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.query("thumbnail", "/dispimg/link.jpg")
 
     def test_efs_catalog_and_thumbnail_dispatch(self):
         folder = self.material(self.nand, "A")
@@ -218,7 +249,9 @@ class CatalogTest(unittest.TestCase):
             _, _, actual_op, seq, error, _, size, _ = header.unpack_from(raw, 12)
             self.assertEqual((actual_op, seq, size), (op, 42, len(raw) - 12 - header.size))
             return error, raw[12 + header.size:]
-        for op, path, command in ((12, b"/", "catalog"), (13, b"/assets/A", "thumbnail")):
+        Image.new("RGB", (720, 1280), (10, 90, 180)).save(self.dispimg / "social.png")
+        for op, path, command in ((12, b"/", "catalog"), (13, b"/assets/A", "thumbnail"),
+                                  (13, b"/dispimg/social.png", "thumbnail")):
             error, stored = request(op, path)
             self.assertEqual(error, 0)
             self.assertEqual(Path(os.fsdecode(stored)), self.query(command, os.fsdecode(path)))
