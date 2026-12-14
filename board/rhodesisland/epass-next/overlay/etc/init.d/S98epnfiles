@@ -2,7 +2,12 @@
 
 case "$1" in
     start)
-        start-stop-daemon -S -b -m -p /var/run/epnfiles.pid -x /usr/bin/epnfiles
+        n=0
+        while [ ! -x /usr/bin/epnfiles ] && [ "$n" -lt 80 ]; do
+            sleep 0.1
+            n=$((n+1))
+        done
+        start-stop-daemon -S -b -m -p /var/run/epnfiles.pid -x /usr/bin/epnfiles </dev/null >/dev/null 2>&1
         ;;
     stop)
         start-stop-daemon -K -p /var/run/epnfiles.pid -x /usr/bin/epnfiles

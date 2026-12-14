@@ -7,15 +7,16 @@
 #   1 - remount SD card, restart app
 #   2 - run staged /tmp/appstart (self update), restart app
 #   3 - power off
-#   4 - launch system_maintenance (SD format UI), then remount + restart app
 #   5 - run srgn_config, restart app
+#   6 - run wireless display, restart app
 #   * - crash (incl. 128+N killed by signal), auto restart
 
 APP_DIR=/root
 PIDFILE=/var/run/epass_app.pid
-SYSTEM_MAINTENANCE=/app/system_maintenance/system_maintenance
-QUICK_START=/app/quick_start/quick_start
-QUICK_START_DONE=/etc/.quick_start_done
+LIVE=/run/epass-packages/live
+QUICK_START=$LIVE/quick_start/quick_start
+QUICK_START_DONE=/root/.epass/.quick_start_done
+QUICK_START_ACTIVE=/run/epass-quick-start
 
 log() {
     echo "epass_app: $*" > /dev/kmsg
@@ -26,25 +27,6 @@ boot_mark() {
     echo "<7>epass_app_timing: $*" > /dev/kmsg
 }
 
-# 不能读 /sys/class/drm/card*-*/modes:FBDEV_EMULATION 关了,app 自己
-# 打开 DRM 之前没人 probe connector,modes 恒为空
-#
-# 面板挂在 DSI 总线下(soc/dsi@*/panel@0),不是 F1C 那种根节点 /panel
-panel_mode() {
-    for f in /proc/device-tree/soc/*/panel@*/compatible; do
-        [ -e "$f" ] || continue
-        tr '\0' '\n' < "$f" | head -n 1
-        return
-    done
-}
-
-pick_app() {
-    case "$(panel_mode)" in
-        rhodesisland,epassnext-panel) echo "$APP_DIR/app_720" ;;
-        *) echo "$APP_DIR/app_360" ;;
-    esac
-}
-
 # 挂载逻辑收进 /usr/sbin/sdmount(与 mdev 热插拔共用, flock 串行化);
 # app 自己按 /proc/mounts 判断 /sd 是否可用，不再传参
 remount_sd() {
@@ -53,7 +35,17 @@ remount_sd() {
 
 supervise() {
     cd "$APP_DIR" || exit 1
-    mkdir -p -m 0700 .epass || exit 1
+    sd_pid=
+    if [ -b /dev/mmcblk0 ]; then
+        (
+            boot_mark "SD mount begin"
+            /usr/sbin/sdmount mount > /dev/null 2>&1
+            boot_mark "SD mount end rc=$?"
+        ) &
+        sd_pid=$!
+    fi
+
+    [ -d .epass ] || mkdir -p -m 0700 .epass || exit 1
     for item in epass_cfg.bin epass_fm_lastdir.txt epass_oporder.txt \
         asset.log apps.log epass_usb_mode .epass-terminal-font \
         .epass-terminal-serial .video_player_volume .fido epass_stress; do
@@ -65,8 +57,20 @@ supervise() {
         fi
     done
 
-    APP=$(pick_app)
-    log "panel mode '$(panel_mode)', using $APP"
+    APP=$LIVE/drm_app/app_720
+    [ -z "$sd_pid" ] || wait "$sd_pid"
+    if [ ! -e /run/epass-packages/initialized ]; then
+        if ! /rom/usr/bin/epass-packages boot; then
+            log "package catalog unavailable; using ROM"
+            mkdir -p "$LIVE"
+            for item in drm_app files usb fonts display; do
+                ln -sfn "/rom/usr/lib/epass/components/$item" "$LIVE/$item"
+            done
+            ln -sfn /rom/usr/lib/epass/apps/quick_start "$LIVE/quick_start"
+        fi
+        touch /run/epass-packages/initialized
+    fi
+    log "using $APP"
 
     if [ ! -f "$APP" ]; then
         log "$APP missing, switching to MTP"
@@ -74,20 +78,6 @@ supervise() {
         exit 1
     fi
 
-    (
-        boot_mark "sd remount begin"
-        remount_sd
-        boot_mark "sd remount end rc=$?"
-    ) &
-    sd_pid=$!
-
-    # 显示不依赖 SD。先注册各组件，最后由 sun4i-drm 绑定显示管线。
-    boot_mark "display modules begin"
-    for m in panel-sitronix-st7703 phy-sun6i-mipi-dphy sun8i-tcon-top \
-             sun8i-mixer sun4i-tcon sun6i-mipi-dsi sun4i-drm; do
-        modprobe "$m" 2> /dev/null
-        boot_mark "modprobe $m rc=$?"
-    done
     # simpledrm 仍占用 card0 时，原生驱动可能注册为 card1。
     n=0
     while [ "$n" -lt 30 ]; do
@@ -101,23 +91,20 @@ supervise() {
     done
     boot_mark "DSI ready=$ready polls_slept=$n"
     [ "$ready" -eq 1 ] || log "DSI connector not ready after 3s"
-    wait "$sd_pid"
     boot_mark "SD and display joined"
+    /usr/bin/epass-operators init || { log "operator catalog initialization failed"; exit 1; }
 
-    # 首次开机：SD 已挂载，再跑 quick_start，之后才进主 app。
-    # 二进制不在(epass_applications 还没搬过来)时不落标记,
-    # 免得包到位以后首次开机流程被永久跳过
     if [ ! -f "$QUICK_START_DONE" ] && [ -x "$QUICK_START" ]; then
         log "first boot: starting $QUICK_START"
+        : > "$QUICK_START_ACTIVE"
         "$QUICK_START"
-        log "quick_start finished (exit $?)"
+        ret=$?
+        rm -f "$QUICK_START_ACTIVE"
+        log "quick_start finished (exit $ret)"
         touch "$QUICK_START_DONE"
     fi
 
     while true; do
-        # 不能无条件 chmod: overlayfs 上对 lower 文件 setattr 会整文件
-        # copy-up 进 upper, 之后刷 lower 就更新不到这个 app 了
-        [ -x "$APP" ] || chmod +x "$APP" 2> /dev/null
         log "starting $APP"
         "$APP" > /dev/null 2>&1
         ret=$?
@@ -139,17 +126,11 @@ supervise() {
                 poweroff
                 break
                 ;;
-            4)
-                if [ -x "$SYSTEM_MAINTENANCE" ]; then
-                    log "starting $SYSTEM_MAINTENANCE"
-                    "$SYSTEM_MAINTENANCE"
-                else
-                    log "$SYSTEM_MAINTENANCE missing"
-                fi
-                remount_sd
-                ;;
             5)
                 command -v srgn_config > /dev/null && srgn_config
+                ;;
+            6)
+                /usr/bin/epass-remote-disp --wifi-managed
                 ;;
             *)
                 log "app crashed (exit $ret), restarting"
@@ -161,14 +142,34 @@ supervise() {
 }
 
 case "$1" in
+    supervise)
+        supervise
+        exit
+        ;;
     start)
-        supervise &
+        if [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then exit 0; fi
+        # 启动通过 USB 调用时，用子脚本 exec 触发 FD_CLOEXEC，避免 ash 保留原管道 FD。
+        start-stop-daemon -S -b -m -p /var/run/epass-operators.pid -x /usr/bin/epass-operators -- watch </dev/null >/dev/null 2>&1
+        "$0" supervise </dev/null >/dev/null 2>&1 &
         echo $! > "$PIDFILE"
+        start-stop-daemon -S -b -m -p /var/run/epass-time.pid -x /usr/bin/epnbmc -- time-sync </dev/null >/dev/null 2>&1
         ;;
     stop)
+        start-stop-daemon -K -p /var/run/epass-operators.pid -x /usr/bin/epass-operators
+        rm -f /var/run/epass-operators.pid
+        start-stop-daemon -K -p /var/run/epass-time.pid -x /usr/bin/epnbmc
+        rm -f /var/run/epass-time.pid
         [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2> /dev/null
-        rm -f "$PIDFILE"
-        killall app_360 app_720 system_maintenance quick_start 2> /dev/null
+        rm -f "$PIDFILE" "$QUICK_START_ACTIVE"
+        # 只有一个屏型进程会存在，killall 对其余名字返回失败。
+        killall app_720 quick_start 2> /dev/null || :
+        n=0
+        while pidof app_720 quick_start >/dev/null 2>&1; do
+            [ "$n" -lt 40 ] || exit 1
+            sleep 0.1
+            n=$((n+1))
+        done
+        exit 0
         ;;
     restart)
         "$0" stop

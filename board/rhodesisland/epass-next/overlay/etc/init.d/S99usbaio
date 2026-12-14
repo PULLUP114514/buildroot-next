@@ -6,36 +6,97 @@
 # 避免 USB gadget 枚举跟主程序启动争抢显示/存储资源。
 
 PIDFILE=/var/run/usb_aio.pid
+SUPERVISOR_PIDFILE=/var/run/usb_aio_supervisor.pid
+LOCKFILE=/var/run/usb_aio_service.lock
+DAEMON=/usr/sbin/usb_aio_handler
+SCRIPT=/etc/init.d/S99usbaio
 POST_APP_DELAY=3
+RESTART_DELAY=2
 
 log() {
     echo "usb_aio: $*" > /dev/kmsg
 }
 
-wait_for_app() {
-    while ! pidof app_360 > /dev/null 2>&1 \
-        && ! pidof app_720 > /dev/null 2>&1 \
+request_stop() {
+    stopping=1
+    [ -z "$child" ] || kill "$child" 2>/dev/null
+}
+
+wait_for_child() {
+    [ "$stopping" = 0 ] || kill "$child" 2>/dev/null
+    wait "$child"
+    status=$?
+    [ "$stopping" = 0 ] || wait "$child" 2>/dev/null
+    child=
+}
+
+pause() {
+    sleep "$1" &
+    child=$!
+    wait_for_child
+}
+
+supervise() {
+    child=
+    stopping=0
+    trap request_stop TERM INT
+    log "waiting for app_720 / quick_start"
+    while [ "$stopping" = 0 ] && ! pidof app_720 > /dev/null 2>&1 \
         && ! pidof quick_start > /dev/null 2>&1; do
-        sleep 1
+        pause 1
     done
+    [ "$stopping" = 1 ] || pause "$POST_APP_DELAY"
+    while [ "$stopping" = 0 ]; do
+        "$DAEMON" &
+        child=$!
+        echo "$child" > "$PIDFILE"
+        log "started usb_aio_handler (pid $child)"
+        wait_for_child
+        rm -f "$PIDFILE"
+        [ "$stopping" = 0 ] || break
+        log "usb_aio_handler exited (status $status), restarting in ${RESTART_DELAY}s"
+        pause "$RESTART_DELAY"
+    done
+    rm -f "$SUPERVISOR_PIDFILE"
+}
+
+running() {
+    start-stop-daemon -K -q -t -p "$@"
 }
 
 start() {
-    command -v usb_aio_handler > /dev/null || exit 0
-    # 后台等待主 app 启动后再延迟拉起
-    (
-        log "waiting for app_360 / app_720 / quick_start"
-        wait_for_app
-        sleep "$POST_APP_DELAY"
-        log "starting usb_aio_handler (app up + ${POST_APP_DELAY}s)"
-        start-stop-daemon -S -q -m -b -p "$PIDFILE" -x "$(command -v usb_aio_handler)"
-    ) &
+    [ -x "$DAEMON" ] || return 0
+    if running "$SUPERVISOR_PIDFILE" -n S99usbaio || running "$PIDFILE" -x "$DAEMON"; then
+        return 0
+    fi
+    # 启动通过 USB 调用时，监护进程不能占住该命令的输出管道。
+    "$SCRIPT" supervise </dev/null >/dev/null 2>&1 9>&- &
+    echo "$!" > "$SUPERVISOR_PIDFILE"
+}
+
+stop_process() {
+    running "$@" || return 0
+    start-stop-daemon -K -q -o -p "$@"
+    for _ in 1 2 3 4 5; do
+        running "$@" || return 0
+        sleep 1
+    done
+    start-stop-daemon -K -q -o -s KILL -p "$@"
 }
 
 stop() {
-    [ -f "$PIDFILE" ] && start-stop-daemon -K -q -p "$PIDFILE"
-    rm -f "$PIDFILE"
+    stop_process "$SUPERVISOR_PIDFILE" -n S99usbaio
+    stop_process "$PIDFILE" -x "$DAEMON"
+    rm -f "$SUPERVISOR_PIDFILE" "$PIDFILE"
 }
+
+if [ "$1" = supervise ]; then
+    supervise
+    exit
+fi
+
+exec 9>"$LOCKFILE" || exit 1
+flock -x 9 || exit 1
 
 case "$1" in
     start)

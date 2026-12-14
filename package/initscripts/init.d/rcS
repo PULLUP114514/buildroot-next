@@ -5,6 +5,8 @@
 #
 for i in /etc/init.d/S??*; do
 
+	[ "$1" = "--started" ] && [ "$2" = "$i" ] && continue
+
 	# Ignore dangling symlinks (if any).
 	[ ! -f "$i" ] && continue
 

@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+data=$1
+id=$2
+builtin=$3
+case "$id" in ''|*[!a-f0-9]*) exit 1;; esac
+[ "${#id}" = 64 ]
+cd "$data"
+for d in system persist packages upper work; do [ ! -L "$d" ]; done
+if [ -f system/current/upper/.factory_reset ] || [ -f upper/.factory_reset ]; then
+    touch .resetting
+    sync
+fi
+if [ -f .resetting ]; then
+    rm -rf system persist packages upper work
+    sync
+    rm .resetting
+    sync
+fi
+mkdir -p system/retired persist packages
+for d in current pending retired; do [ ! -L "system/$d" ]; done
+
+move_once() {
+    if [ -e "$1" ] && [ ! -L "$1" ] && [ ! -e "$2" ] && [ ! -L "$2" ]; then
+        mv "$1" "$2"
+    fi
+}
+
+if [ -d upper ]; then
+    mkdir -p system/legacy
+    for d in assets dispimg; do
+        [ ! -d "upper/$d" ] || move_once "upper/$d" "persist/$d"
+    done
+    if [ -d upper/root ] && [ ! -L upper/root ]; then
+        for f in app_360 app_720 res; do move_once "upper/root/$f" "system/legacy/$f"; done
+        move_once upper/root persist/home
+    fi
+    mkdir -p persist/home/.epass persist/apps
+    if [ -f upper/etc/.quick_start_done ] && [ ! -L upper/etc ]; then
+        touch persist/home/.epass/.quick_start_done
+    fi
+    if [ -d upper/app ] && [ ! -L upper/app ]; then
+        for dir in upper/app/*; do
+            [ -d "$dir" ] && [ ! -L "$dir" ] && [ -s "$dir/appconfig.json" ] || continue
+            app=${dir##*/}
+            [ ! -e "$builtin/$app" ] || continue
+            [ "$app" != system_maintenance ] || continue
+            move_once "$dir" "persist/apps/$app"
+        done
+    fi
+    move_once work system/legacy/work
+    sync
+    move_once upper system/legacy/upper
+fi
+if [ -d system/legacy ]; then
+    [ ! -e upper ] && [ ! -e system/retired/legacy ]
+    mv system/legacy system/retired/legacy
+fi
+mkdir -p persist/home/.epass persist/assets persist/dispimg persist/apps
+chmod 700 persist/home persist/home/.epass
+cd system
+if [ -d current ]; then
+    old=$(cat current/rootfs-id)
+    case "$old" in ''|*[!a-f0-9]*) exit 1;; esac
+    [ "${#old}" = 64 ]
+    if [ "$old" = "$id" ]; then
+        [ -d current/upper ] && [ -d current/work ]
+        exit 0
+    fi
+fi
+
+# pending contains only an empty overlay. Its durable identity and current's
+# presence distinguish the two sides of a power loss between the renames.
+mkdir -p pending/upper pending/work
+echo "$id" > pending/rootfs-id
+sync
+if [ -d current ]; then
+    retired=$(mktemp -d "retired/$old.XXXXXX")
+    mv current "$retired/layer"
+    sync
+fi
+mv pending current
+sync
