@@ -1174,7 +1174,7 @@ async def dispatch(args):
     elif args.action == "package":
         import epntool_packages
         images = None
-        if args.operation in ("bundle", "repository"):
+        if args.operation == "bundle" or (args.operation == "repository" and not args.feed):
             images = buildroot()
         elif epntool_packages.needs_default_feed(args):
             try:
