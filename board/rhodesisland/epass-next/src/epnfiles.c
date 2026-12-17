@@ -5,6 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/stat.h>
+#include <sys/syscall.h>
+#include <sys/random.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -290,6 +293,178 @@ static int material_capacity(uint8_t *out, size_t *length)
     return 0;
 }
 
+#define STAGING ".epass-upload"
+#ifndef UPLOAD_TIMEOUT
+#define UPLOAD_TIMEOUT 120
+#endif
+
+struct upload {
+    char path[PATH_MAX], name[32];
+    int dir, fd;
+    time_t active;
+};
+static struct upload uploads[16];
+
+/* renameat cannot cross bind mounts even when st_dev matches. */
+static struct volume {
+    const char *root;
+    uint64_t mount;
+} volumes[] = {
+#ifdef EPASS_TEST_VOLUME
+    {EPASS_TEST_VOLUME, 0},
+#else
+    {"/", 0}, {"/root", 0}, {"/assets", 0}, {"/dispimg", 0}, {"/app", 0},
+    {"/overlay", 0}, {"/tmp", 0}, {"/run", 0}, {"/sd", 0},
+#endif
+};
+
+static time_t upload_time(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
+}
+
+static uint64_t mount_id_at(int fd, const char *path)
+{
+    struct statx st;
+    unsigned mask = STATX_MNT_ID;
+#ifdef STATX_MNT_ID_UNIQUE
+    mask |= STATX_MNT_ID_UNIQUE;
+#endif
+    if (syscall(SYS_statx, fd, path, 0, mask | STATX_TYPE, &st) ||
+        !(st.stx_mask & mask) || !S_ISDIR(st.stx_mode)) return 0;
+    return st.stx_mnt_id;
+}
+
+static bool hex_name(const char *name, const char *prefix, size_t min, size_t max)
+{
+    size_t n = strlen(prefix);
+    if (strncmp(name, prefix, n)) return false;
+    size_t digits = strspn(name + n, "0123456789abcdef");
+    return digits >= min && digits <= max && !name[n + digits];
+}
+
+static int stage_dir(const struct volume *v, bool create)
+{
+    int base = open(v->root, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (base < 0) return -1;
+    int dir = -1;
+    if (mount_id_at(base, ".") != v->mount) errno = ESTALE;
+    else if (!create || !mkdirat(base, STAGING, 0700) || errno == EEXIST)
+        dir = openat(base, STAGING, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir >= 0 && mount_id_at(dir, ".") != v->mount) {
+        close(dir);
+        dir = -1;
+        errno = EXDEV;
+    }
+    int saved = errno;
+    close(base);
+    errno = saved;
+    return dir;
+}
+
+static void sweep_volume(struct volume *v)
+{
+    uint64_t id = mount_id_at(AT_FDCWD, v->root);
+    if (v != volumes && id == volumes[0].mount) id = 0;
+    if (id == v->mount) return;
+    v->mount = id;
+    if (!id) return;
+    int fd = stage_dir(v, false);
+    if (fd < 0) return;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return; }
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        struct stat st;
+        const char *name = entry->d_name;
+        if (hex_name(name, "part-", 16, 16) &&
+            !fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode))
+            unlinkat(fd, name, 0);
+    }
+    closedir(dir);
+}
+
+static int begin_upload(struct upload *u, const char *path, const char *slash)
+{
+    char parent[PATH_MAX];
+    size_t len = slash - path + 1;
+    memcpy(parent, path, len);
+    parent[len] = 0;
+    uint64_t id = mount_id_at(AT_FDCWD, parent);
+    if (!id) return ENOENT;
+    struct volume *v;
+    for (v = volumes; v < volumes + sizeof(volumes)/sizeof(*volumes); ++v) {
+        sweep_volume(v);
+        if (v->mount == id) break;
+    }
+    if (v == volumes + sizeof(volumes)/sizeof(*volumes)) return EXDEV;
+    if (!strncmp(parent, "/sd/", 4) && id == volumes[0].mount) return ENODEV;
+    unsigned long long token;
+    if (getrandom(&token, sizeof(token), 0) != sizeof(token)) return EIO;
+    snprintf(u->name, sizeof(u->name), "part-%016llx", token);
+    u->dir = stage_dir(v, true);
+    if (u->dir < 0) return errno;
+    u->fd = openat(u->dir, u->name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (u->fd < 0) {
+        int error = errno;
+        close(u->dir);
+        return error;
+    }
+    strcpy(u->path, path);
+    u->active = upload_time();
+    return 0;
+}
+
+static int finish_upload(struct upload *u, const char *target)
+{
+    struct stat opened, named;
+    int error = 0;
+    if (fstat(u->fd, &opened) || fstatat(u->dir, u->name, &named, AT_SYMLINK_NOFOLLOW))
+        error = errno;
+    else if (opened.st_dev != named.st_dev || opened.st_ino != named.st_ino)
+        error = ESTALE;
+    else if (target) {
+        if (renameat(u->dir, u->name, AT_FDCWD, target)) return errno;
+    } else if (unlinkat(u->dir, u->name, 0)) error = errno;
+    close(u->fd);
+    close(u->dir);
+    u->path[0] = 0;
+    return error;
+}
+
+static void maintain_uploads(bool shutdown)
+{
+#ifndef EPASS_TEST_VOLUME
+    if (stdio_mode) return;
+#endif
+    static time_t next;
+    time_t now = upload_time();
+    if (!shutdown && now < next) return;
+    next = now + (stdio_mode ? 0 : 10);
+    for (size_t i = 0; i < sizeof(uploads)/sizeof(*uploads); ++i) {
+        struct upload *u = &uploads[i];
+        if (*u->path && (shutdown || now - u->active >= UPLOAD_TIMEOUT))
+            finish_upload(u, NULL);
+    }
+    if (!shutdown)
+        for (size_t i = 0; i < sizeof(volumes)/sizeof(*volumes); ++i)
+            sweep_volume(&volumes[i]);
+}
+
+static bool is_stage_dir(int parent)
+{
+    struct stat here, root, child;
+    if (fstatat(parent, STAGING, &child, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(child.st_mode) ||
+        fstat(parent, &here)) return false;
+    for (size_t i = 0; i < sizeof(volumes)/sizeof(*volumes); ++i) {
+        if (volumes[i].mount && !stat(volumes[i].root, &root) &&
+            here.st_dev == root.st_dev && here.st_ino == root.st_ino) return true;
+    }
+    return false;
+}
+
 static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t *out,
                      size_t *length, uint64_t *next)
 {
@@ -304,6 +479,7 @@ static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t 
         struct dirent *entry = readdir(dir);
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!strcmp(entry->d_name, STAGING) && is_stage_dir(dirfd(dir))) continue;
         if (index++ < offset) continue;
         size_t n = strlen(entry->d_name);
         if (n + 2 > limit - *length) {
@@ -352,6 +528,28 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     error = 0;
     int fd;
     struct stat status;
+    struct upload *upload = NULL;
+    const char *slash = strrchr(path, '/');
+    if (slash && hex_name(slash + 1, STAGING "-", 1, 16)) {
+#ifndef EPASS_TEST_VOLUME
+        if (stdio_mode) { error = ENOTSUP; goto done; }
+#endif
+        struct upload *free_slot = NULL;
+        for (size_t i = 0; i < sizeof(uploads)/sizeof(*uploads); ++i) {
+            if (!uploads[i].path[0]) free_slot = &uploads[i];
+            else if (!strcmp(uploads[i].path, path)) { upload = &uploads[i]; break; }
+        }
+        if (op == FS_CREATE_EXCL) {
+            if (offset || path[0] != '/') error = EINVAL;
+            else if (upload || !lstat(path, &status)) error = EEXIST;
+            else if (errno != ENOENT) error = errno;
+            else error = free_slot ? begin_upload(free_slot, path, slash) : EBUSY;
+            goto done;
+        }
+        /* A late chunk must never recreate an expired upload in the user directory. */
+        if (!upload && (op == FS_WRITE || op == FS_TRUNCATE)) { error = ENOENT; goto done; }
+        if (upload) upload->active = upload_time();
+    }
     switch (op) {
     case FS_SETTINGS:
         if (strcmp(path, "/") || offset) { error = EINVAL; break; }
@@ -400,14 +598,14 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         if (!error) result_count = result_length;
         break;
     case FS_STAT:
-        if (lstat(path, &status)) { error = errno; break; }
+        if (upload ? fstat(upload->fd, &status) : lstat(path, &status)) { error = errno; break; }
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);
         put32(out + HEADER + 16, status.st_mode);
         result_length = result_count = 20;
         break;
     case FS_READ:
-        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        fd = upload ? dup(upload->fd) : open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -422,7 +620,8 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     case FS_WRITE:
     case FS_TRUNCATE:
         if (op == FS_WRITE && count > INT64_MAX - offset) { error = EFBIG; break; }
-        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
+        fd = upload ? dup(upload->fd) :
+            open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -455,14 +654,20 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         else close(fd);
         break;
     case FS_REMOVE:
-        if (remove(path)) error = errno;
+        if (upload) error = finish_upload(upload, NULL);
+        else if (remove(path)) error = errno;
         break;
     case FS_RENAME:
         if (!data_length || memchr(data, 0, data_length)) { error = EINVAL; break; }
         if (data_length >= sizeof(target)) { error = ENAMETOOLONG; break; }
         memcpy(target, data, data_length);
         target[data_length] = 0;
-        if (rename(path, target)) error = errno;
+        if (upload) {
+            size_t dir = slash - path + 1;
+            if (strncmp(path, target, dir) || !target[dir] || strchr(target + dir, '/'))
+                error = EINVAL;
+            else error = finish_upload(upload, target);
+        } else if (rename(path, target)) error = errno;
         break;
     default:
         error = ENOSYS;
@@ -533,11 +738,13 @@ int main(int argc, char **argv)
     unsigned active_polls = 0;
     int channel = -1;
     while (!stopped) {
+        if (!stdio_mode) maintain_uploads(false);
         ssize_t n;
         if (stdio_mode) {
             if (exact_read(0, prefix, 4)) break;
             n = get32(prefix);
             if (n < ENVELOPE || n > (ssize_t)sizeof(input) || exact_read(0, input, n)) return 1;
+            maintain_uploads(false);
         } else {
             if (channel < 0)
                 channel = open(BMC_FILES_DEVICE, O_RDWR | O_CLOEXEC);
@@ -600,6 +807,7 @@ int main(int argc, char **argv)
         }
     }
     close_channel(&channel);
+    maintain_uploads(true);
     if (singleton >= 0) close(singleton);
     return 0;
 }
