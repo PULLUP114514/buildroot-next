@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-EPASS_REMOTE_DISP_VERSION = 6b4256aed9a577dbf623fe8dee56f40dc9d45b01
+EPASS_REMOTE_DISP_VERSION = 6aa321db79b1f2c9da31d0290f71e93505389a58
 EPASS_REMOTE_DISP_SITE = ssh://git@github.com/rhodesepass/epass-remote-disp.git
 EPASS_REMOTE_DISP_SITE_METHOD = git
 EPASS_REMOTE_DISP_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude=/android/
