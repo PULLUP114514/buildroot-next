@@ -51,6 +51,26 @@ ttyS3 登录终端使用 500000 baud。早期首级、FEL 和维护通道使用 
 更新此功能时还需安装包含对应 srgnboot 的 BMC 应用。板级内核的模块放在
 `/lib/modules/7.3.9-epass1`。
 
+## 关机充电
+
+`epass_next_defconfig` 启用 `BR2_PACKAGE_CHARGE_INIT`，源代码放在与本仓库
+相邻的 [../packages/charge-init](../packages/charge-init/README.md)。已配置的构建树
+可用 `make -j8 charge-init` 单独生成 `output/target/sbin/charge-init`。修改外部源码后使用
+`make -j8 charge-init-rebuild`。普通启动仍以 `/preinit` 为入口。
+
+只有当 BMC 在本次启动的 bootinfo 中传入 `extracmd=init=/sbin/charge-init` 时，
+首级才跳过 BIOS、Logo 和显示交接，并把内存设备树的默认背光设为 0。
+充电程序提交首帧并等待扫描完成后打开背光。长按电源键 1.5 秒后，
+充电程序禁用 VI0 图层并等待一帧，保持 CRTC 和 DSI 工作。随后 PID 1 直接执行
+`/preinit`，沿用本次 Linux 启动。主界面接管前会短暂黑屏。
+显示 10 秒后或持续检测到拔线时，充电程序请求 C3 关闭 D1s。
+
+启用插线唤醒前，rootfs 需包含该程序，BMC 需内嵌已应用
+[充电启动补丁](package/srgnboot/0001-srgnboot-keep-display-dark-for-charge-init.patch)
+的 srgnboot，并实现仅本次生效的启动参数注入。已有未打补丁的构建缓存需先执行
+`make -j8 srgnboot-dirclean` 再执行 `make -j8 srgnboot`。单独生成这两个文件
+不会更新设备或改变 C3 的唤醒策略。
+
 ## D1s 无线网络
 
 主界面「设置 → 连接与设备 → 无线网络」提供 2.4 GHz 扫描、手动输入、试连保存和临时热点。STA 拿到 IP 后立即断开，设置页创建的热点在离开时释放。同组的飞行模式关闭 Wi-Fi、蓝牙和擦身通信，包括关机擦身。
