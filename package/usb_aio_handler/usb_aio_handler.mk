@@ -5,7 +5,7 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-USB_AIO_HANDLER_VERSION = e1f00e4306589416c95ebf1979107db771d8daa9
+USB_AIO_HANDLER_VERSION = 8b9a57a941617fa1d27fbb1d282b0b2003da6288
 USB_AIO_HANDLER_SITE = https://github.com/rhodesepass/usb_aio_handler.git
 USB_AIO_HANDLER_SITE_METHOD = git
 USB_AIO_HANDLER_DEPENDENCIES =
