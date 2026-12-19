@@ -162,7 +162,9 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(options.boot_logo, self.images / "boot-logo.c8.gz")
         self.assertFalse(options.system or options.esp)
         self.assertEqual(options.esp_port, "/dev/ttyACM9")
-        finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin")
+        self.assertNotIn("--clear-ota-pending", usb.esp_command(options))
+        finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin",
+                                       nand_recovery=False)
         verify.assert_not_called()
 
     def test_system_only_returns_to_app_without_touching_peripherals(self):
@@ -184,9 +186,28 @@ class CommandTest(unittest.TestCase):
             verify = stack.enter_context(patch("epntool_device.verify_system"))
             asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
             self.assertEqual(nand.call_args.args[1], [("boot", "boot.itb")])
-            finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin")
+            finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin",
+                                           nand_recovery=False)
             verify.assert_not_called()
             peripherals.assert_not_called()
+
+    def test_nand_only_recovery_requires_successful_dfu_and_bridge(self):
+        usb = epntool.backend("flash")
+        port = self.root / "7-1.4"
+        (self.images / "uopbridge/bridge-srgncity.bin").write_bytes(bytes(12) + usb.BRIDGE_TAG + bytes(24))
+        with patch.object(epntool, "backend", return_value=usb), patch.object(epntool, "need_tools"), \
+                patch.object(epntool, "flash_target", return_value=(port, False)), \
+                patch.object(epntool, "wait_flash_usb", new_callable=AsyncMock), \
+                patch.object(usb, "flash_usb", side_effect=[RuntimeError("DFU failed"), port]), \
+                patch.object(usb, "wait_ram_bridge", return_value=True) as wait, \
+                patch.object(usb, "finish_fel") as finish, patch.object(usb, "flash_peripherals") as write:
+            with self.assertRaisesRegex(RuntimeError, "DFU failed"):
+                asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            wait.assert_not_called()
+            finish.assert_not_called()
+            asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            self.assertTrue(finish.call_args.kwargs["nand_recovery"])
+            write.assert_not_called()
 
     def test_fel_injection_rejects_already_present_bridge(self):
         usb = epntool.backend("flash")
@@ -298,6 +319,7 @@ class CommandTest(unittest.TestCase):
                 self.assertEqual(order.nand.call_args.args[0].usb_location, port.name)
                 options = order.peripherals.call_args.args[0]
                 self.assertEqual(options.esp_port, "/dev/ttyACM9")
+                self.assertIn("--clear-ota-pending", usb.esp_command(options))
                 self.assertEqual(options.boot_logo, self.images / "boot-logo.c8.gz")
                 self.assertEqual(options.esp, "--bmc" in flags)
                 self.assertEqual(order.finish.call_args.args[0], port)

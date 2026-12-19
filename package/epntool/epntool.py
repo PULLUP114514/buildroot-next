@@ -683,6 +683,10 @@ async def flash(args):
         print(f"平台 srgncity，BMC 型号：{args.model}。已有配置通过 APP USB 单键更新，变更后重启核对。")
     if not options.factory:
         print(f"用户数据：{'清除' if options.wipe or options.scrub else '保留'}；全片强擦={options.scrub}")
+        if options.esp or (stages and options.boot_logo):
+            print("固件回读通过后检查并清除 BMC 的 ota_pending")
+        elif stages and options.ram_bridge:
+            print("DFU 成功后若仍停留在救援桥，检查并清除 BMC 的 ota_pending")
     if args.dry_run:
         print(f"镜像校验通过：{images}")
         print("入口探测：原生 FEL → uopbridge USB 桥 → 请求 FEL")
@@ -717,9 +721,9 @@ async def flash(args):
             raise RuntimeError("FEL 设备位置已变化，停止烧录")
     if stages:
         await asyncio.to_thread(usb.flash_usb, options, stages)
+    direct = bool(stages and options.ram_bridge) and await asyncio.to_thread(
+        usb.wait_ram_bridge, port, args.timeout)
     if options.esp or options.boot_logo:
-        direct = bool(stages and options.ram_bridge) and await asyncio.to_thread(
-            usb.wait_ram_bridge, port, args.timeout)
         if stages and not direct:
             try:
                 await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)",
@@ -740,7 +744,8 @@ async def flash(args):
         if usb.bridge_device() != port:
             raise RuntimeError("USB 桥设备位置已变化，停止外设烧录")
         await asyncio.to_thread(usb.flash_peripherals, options)
-    await asyncio.to_thread(usb.finish_fel, port, images, args.timeout, options.bridge_bin)
+    await asyncio.to_thread(usb.finish_fel, port, images, args.timeout, options.bridge_bin,
+                            nand_recovery=direct and not (options.esp or options.boot_logo))
     if args.model is not None:
         if getattr(options, "model_initialized", False):
             # Quick Start 没有 APP 的管理接口，首刷时已回读整个初始 NVS。

@@ -193,6 +193,49 @@ class UsbTest(unittest.TestCase):
             flash.make_mailbox(1, expected, path, self.images, stages)
             self.assertEqual(len(path.read_bytes()), 24)
 
+    def test_nand_only_keeps_recovery_bridge_but_skips_esp_on_normal_boot(self):
+        bridge = bytes(12) + flash.BRIDGE_TAG + bytes(24)
+        (self.images / "bridge.bin").write_bytes(bridge)
+        args = self.args("--only", "boot")
+        flash.prepare(args)
+        self.assertEqual(args.ram_bridge, bridge)
+        self.assertEqual(flash.mailbox_flags(args), flash.FLAG_RAM_BRIDGE)
+        with patch.object(flash, "usb_id", return_value=flash.APP_USB_ID), \
+                patch.object(flash, "recover_pending") as recovery:
+            flash.finish_fel(self.images, self.images, 1, nand_recovery=True)
+        recovery.assert_not_called()
+
+    def test_pending_recovery_only_after_nand_success_and_two_ignored_finish_frames(self):
+        port = self.images / "1-2"
+        port.mkdir()
+        (port / "devnum").write_text("1")
+        with patch.object(flash, "usb_id", side_effect=[flash.BRIDGE_USB_ID] * 3 + [flash.APP_USB_ID]), \
+                patch.object(flash, "BRIDGE_FINISH_INTERVAL", 0), patch.object(flash.time, "sleep"), \
+                patch.object(flash, "is_bridge_device", return_value=True), \
+                patch.object(flash, "usb_accessible", return_value=True), \
+                patch.object(flash, "bridge_control") as signal, \
+                patch.object(flash, "recover_pending") as recovery:
+            flash.finish_fel(port, self.images, 2, nand_recovery=True)
+        self.assertEqual([c.args[-1] for c in signal.call_args_list], [1, 1])
+        recovery.assert_called_once_with(port)
+
+    def test_recovery_requires_original_bridge_and_never_requests_an_image(self):
+        port = self.images / "1-2"
+        with patch.object(flash, "bridge_device", return_value=port), \
+                patch.object(flash.Path, "glob", return_value=[Path("/dev/ttyACM1")]), \
+                patch.object(flash, "bridge_serial_device", return_value=self.images / "1-3") as serial, \
+                patch.object(flash, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "原 USB"):
+                flash.recover_pending(port)
+            run.assert_not_called()
+            serial.return_value = port.resolve()
+            flash.recover_pending(port)
+            args = run.call_args.args
+            self.assertIn("--clear-ota-pending", args)
+            self.assertEqual(args[args.index("--usb-location") + 1], port.name)
+            for option in ("--app", "--bootloader", "--boot-logo", "--factory-port"):
+                self.assertNotIn(option, args)
+
     def test_ram_bridge_descriptor_and_exit_paths_are_exclusive(self):
         bridge = bytes(12) + flash.BRIDGE_TAG + bytes(24)
         (self.images / "bridge.bin").write_bytes(bridge)
@@ -296,6 +339,7 @@ class UsbTest(unittest.TestCase):
                 self.assertEqual(flash.prepare(args), [])
             helper.return_value.validate_firmware.assert_called_once_with(firmware)
         self.assertEqual(args.esp_image, firmware)
+        self.assertIn("--clear-ota-pending", flash.esp_command(args))
         with self.assertRaisesRegex(ValueError, "esp-port"):
             flash.prepare(self.args("--no-system", "--esp"))
 
@@ -401,7 +445,7 @@ class UsbTest(unittest.TestCase):
                 patch.object(flash.shutil, "which", return_value="/mock/tool"), \
                 patch.object(flash, "flash_usb", side_effect=lambda *a: order.append("system")), \
                 patch.object(flash, "flash_peripherals", side_effect=lambda *a: order.append("peripherals")), \
-                patch.object(flash, "finish_fel", side_effect=lambda *a: order.append("normal")):
+                patch.object(flash, "finish_fel", side_effect=lambda *a, **kw: order.append("normal")):
             parser.return_value.parse_args.return_value = args
             flash.main()
         self.assertEqual(order, ["system", "peripherals", "normal"])

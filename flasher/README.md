@@ -34,7 +34,10 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 产物 `images/esp/epass_bmc.bin`，可通过 `--esp-image PATH` 覆盖；
 可加 `--esp-bootloader PATH` 同时更新 bootloader。
 
-ESP 已有分区表时，工具更新活动应用槽，保留 NVS、分区表、OTA 元数据和 storage。
+ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
+刷写 BMC 或组合刷写系统与 Logo 后，工具先核对镜像、分区表和 OTA 选槽数据，
+再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，
+不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 Logo 不清除此标志。
 分区表扇区全为 FF 时，同时选择 ESP 应用和 bootloader 即可首刷。工具使用发布包的
 `partition-table.bin` 和 `ota_data_initial.bin`，完成镜像回读后写入分区表。
 空片及出厂全擦可加 `--initial-model "ArkEPassNext R0.6"`。工具从发布分区表获取 NVS 范围，使用 ESP-IDF 的 `esp_idf_nvs_partition_gen` 生成 `bootinfo/model` 并回读。已有设备沿用原 NVS。如需对已有设备单独设置型号，使用 `epntool model set "ArkEPassNext R0.6"`，或在升级命令中加 `epntool flash` 的 `--model` 参数。
@@ -49,8 +52,10 @@ ESP 已有分区表时，工具更新活动应用槽，保留 NVS、分区表、
 `esptool>=5,<6`。桥接枚举和串口归属检查依赖 Linux sysfs。
 
 系统分区共用一次 DFU 枚举。主机在原 USB 端口检查 VID/PID 和枚举代次，不再为每个分区扫描全部 USB 设备。
-仅更新 NAND 时，srgnboot 在 DFU 结束后通过 UART3 通知 BMC 启动常规系统。
-组合刷写在首次 FEL 时将桥预装到 DDR，DFU 后直接切换到 uopbridge。
+使用配套的桥时，首次 FEL 将桥预装到 DDR，DFU 后直接切换到 uopbridge。
+单刷 NAND 时先请求正常启动。连续两次请求后仍停在桥上，工具才通过原 USB 端口
+连接 ESP，检查并清除 `ota_pending` 后复位。此时需要 esptool 和串口读写权限。
+单刷 NAND 时若缺少配套桥，srgnboot 直接请求 BMC 启动，无法清除挂起标志。
 维护引导在切换前发送 EPASS-DFU-NEXT，通知 BMC 在外设写完重启后直接启动系统。
 不带 维护入口的自选桥仍通过第二次 FEL 加载。只刷外设时可从 FEL 或已运行的桥接开始。
 刷写完成后，主机向同一端口的桥发送 USB vendor 控制请求。桥通过 UART3

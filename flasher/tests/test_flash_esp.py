@@ -35,6 +35,83 @@ def metadata(first, second, corrupt=False):
     return bytes(data)
 
 
+def nvs_item(namespace, key, value, kind=1, span=1):
+    item = bytearray(struct.pack("<BBBBI16sB7x", namespace, kind, span, 255, 0, key, value))
+    struct.pack_into("<I", item, 4, zlib.crc32(item[:4] + item[8:], 0xffffffff))
+    return bytes(item)
+
+
+def nvs_page(*items):
+    data = bytearray(b"\xff" * 4096)
+    struct.pack_into("<IIB", data, 0, 0xfffffffe, 1, 0xfe)
+    struct.pack_into("<I", data, 28, zlib.crc32(data[4:28], 0xffffffff))
+    for i, item in enumerate(items):
+        data[32 + i // 4] &= ~(1 << (2 * (i % 4)))
+        data[64 + i * 32:96 + i * 32] = item
+    return data
+
+
+class PendingTest(unittest.TestCase):
+    layout = table(partition(1, 2, 0x9000, 0x6000, b"nvs"),
+                   partition(1, 0, 0xf000, 8192),
+                   partition(0, 0x10, 0x20000, 0x180000),
+                   partition(0, 0x11, 0x1a0000, 0x180000))
+    namespace = nvs_item(0, b"app_ota", 7)
+    pending = nvs_item(7, b"pending", 1)
+
+    def test_clear_only_live_pending_bit_and_verify_all_nvs(self):
+        page = nvs_page(nvs_item(0, b"other", 3), nvs_item(3, b"pending", 1),
+                        nvs_item(3, b"payload", 32, 0x42, 2), self.pending, self.namespace)
+        page[0] = 0xfc  # full page, namespace and key on different pages
+        second = nvs_page(*(nvs_item(3, str(i).encode(), i) for i in range(15)), self.pending)
+        data = (page + second).ljust(0x6000, b"\xff")
+        expected = bytearray(data)
+        expected[4096 + 35] &= 0x7f
+        esp = Mock()
+        esp.get_flash_encryption_enabled.return_value = False
+        esp.read_status.side_effect = [2, 0]
+        read = Mock(side_effect=[bytes(data), bytes(expected), bytes(expected)])
+        for _ in range(2):
+            flash_esp.clear_ota_pending(esp, read, self.layout)
+        self.assertEqual(esp.run_spiflash_command.call_args_list, [
+            call(6), call(2, bytes(expected[4128:4132]), addr=0xa020, addr_len=24)])
+        self.assertEqual(read.call_args_list, [call(esp, 0x9000, 0x6000, no_progress=True)] * 3)
+
+    def test_missing_zero_or_erased_is_already_clear(self):
+        page = nvs_page(self.namespace, self.pending)
+        page[32] &= ~8
+        for data in (page, b"\xff" * 4096, nvs_page(self.namespace),
+                     nvs_page(self.namespace, nvs_item(7, b"pending", 0))):
+            self.assertIsNone(flash_esp.pending_word(data))
+
+    def test_ambiguous_corrupt_or_encrypted_never_written(self):
+        esp = Mock()
+        esp.get_flash_encryption_enabled.return_value = False
+        bad = [nvs_page(self.namespace, self.pending, self.pending),
+               nvs_page(self.namespace, nvs_item(0, b"other", 7), self.pending),
+               nvs_page(self.namespace, nvs_item(7, b"pending", 1, 4)),
+               nvs_page(self.namespace, nvs_item(7, b"pending", 1, 1, 200))]
+        for pos in (4, 28, 64 + 4, 96 + 24):
+            data = nvs_page(self.namespace, self.pending)
+            data[pos] ^= 1
+            bad.append(data)
+        for page in bad:
+            with self.assertRaises(ValueError):
+                flash_esp.clear_ota_pending(esp, Mock(return_value=page.ljust(0x6000, b"\xff")), self.layout)
+        esp.get_flash_encryption_enabled.return_value = True
+        with self.assertRaisesRegex(ValueError, "加密"):
+            flash_esp.clear_ota_pending(esp, Mock(), self.layout)
+        esp.run_spiflash_command.assert_not_called()
+
+    def test_bad_readback_is_an_error(self):
+        data = nvs_page(self.namespace, self.pending).ljust(0x6000, b"\xff")
+        esp = Mock()
+        esp.get_flash_encryption_enabled.return_value = False
+        esp.read_status.side_effect = [2, 0]
+        with self.assertRaisesRegex(ValueError, "回读不一致"):
+            flash_esp.clear_ota_pending(esp, Mock(return_value=data), self.layout)
+
+
 def firmware():
     header = bytearray(24)
     header[0:2] = bytes((0xE9, 1))
@@ -197,13 +274,17 @@ class FlashEspTests(unittest.TestCase):
                 bridge.bridge_serial_device = Mock(return_value=port.resolve())
                 bridge.bridge_control = Mock()
                 args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
-                                       app="app.bin", bootloader=None, after="no-reset", usb_bridge=True)
-                with patch.dict(sys.modules, modules), patch.object(flash_esp, "validate_firmware", return_value=b"APP"):
+                                       app="app.bin", bootloader=None, after="no-reset", usb_bridge=True,
+                                       clear_ota_pending=True)
+                with patch.dict(sys.modules, modules), patch.object(flash_esp, "validate_firmware", return_value=b"APP"), \
+                        patch.object(flash_esp, "clear_ota_pending") as clear:
                     if changed:
                         with self.assertRaisesRegex(ValueError, "metadata changed"):
                             flash_esp.flash(args)
+                        clear.assert_not_called()
                     else:
                         flash_esp.flash(args)
+                        clear.assert_called_once_with(esp, api.read_flash, original_table)
                 esp.connect.assert_called_once_with(mode="no-reset")
                 esp.hard_reset.assert_not_called()
                 expected = [call(port, 0x53, 0x4550, 3)]

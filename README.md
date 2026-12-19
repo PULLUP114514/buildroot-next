@@ -177,7 +177,7 @@ R0.5 用 `epntool flash` 统一处理刷机。主机先探测 FEL 和齿轮救�
 没有这两种 USB 状态时才通过 BLE 请求进入 FEL。`epntool rescue` 是同一命令的别名。
 `flash` 默认写 opensbi、boot、rootfs。`ota-ble` 和 `ota-wifi` 默认更新
 boot、rootfs。显式选择 `--bmc` 更新带 srgnboot 和触控的管理固件。USB 选择 BMC 时可用 `--no-bmc-bl` 保留 ESP bootloader。
-只写 NAND 时，DFU 完成后由 srgnboot 通知 BMC 启动系统。混合更新在首次 FEL 时预装桥，DFU 完成后直接进入桥接模式。
+USB 固件刷写成功后，工具会清除遗留的 `ota_pending`，保留其余 BMC 配置。单刷开机图和普通 USB 启动不清除此标志。单刷 NAND 时使用配套的 uopbridge 才能自动恢复未完成 OTA 的设备。
 外设回读完成后，`epntool flash` 会在等待 BMC 启动期间重发结束维护帧，
 APP USB 枚举后使用 `epntool verify` 单独回读所选 NAND 镜像并检查 `boot_ready`。
 烧录命令要求当前目录为 Buildroot 根目录，
