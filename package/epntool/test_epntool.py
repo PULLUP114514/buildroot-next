@@ -131,6 +131,37 @@ class CommandTest(unittest.TestCase):
                 probe.assert_not_called()
                 start.assert_not_awaited()
 
+    def test_usb_bmc_only_without_bootloader_preserves_other_targets(self):
+        usb = epntool.backend("flash")
+        for name in ("opensbi.itb", "boot.itb", "rootfs.ubi", "srgnboot.bin",
+                     "boot-logo.c8.gz", "esp/bootloader.bin", "ch32-touch.bin"):
+            (self.images / name).unlink()
+        args = self.args("flash", "--via", "usb", "--only", "bmc", "--no-bmc-bl")
+        options, stages = epntool.flash_options(args, self.images, usb)
+        self.assertEqual(stages, [])
+        self.assertTrue(options.esp)
+        self.assertEqual(options.esp_image, self.images / "esp/epass_bmc.bin")
+        self.assertFalse(options.system or options.boot_logo or options.esp_bootloader)
+        self.assertFalse(options.factory or options.scrub or options.wipe)
+        self.assertIn("--clear-ota-pending", usb.esp_command(options))
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(epntool, "flash_target") as probe:
+            asyncio.run(epntool.flash(self.args("flash", "--via", "usb", "--only", "bmc",
+                                               "--no-bmc-bl", "--dry-run")))
+            probe.assert_not_called()
+
+    def test_only_bmc_target_combinations(self):
+        usb = epntool.backend("flash")
+        for targets in (("bmc",), ("boot", "bmc"), ("bmc", "logo")):
+            with self.subTest(targets=targets):
+                options, stages = epntool.flash_options(self.args("flash", "--only", *targets), self.images, usb)
+                self.assertEqual(stages, [("boot", "boot.itb")] if "boot" in targets else [])
+                self.assertEqual(bool(options.boot_logo), "logo" in targets)
+                self.assertEqual(options.esp_bootloader, self.images / "esp/bootloader.bin")
+                self.assertTrue(options.esp)
+        for flag in ("--no-bmc", "--wipe", "--scrub", "--factory"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                epntool.flash_options(self.args("flash", "--only", "bmc", flag), self.images, usb)
+
     def test_only_logo_from_gear_skips_dfu_and_waits_for_enumeration(self):
         usb = epntool.backend("flash")
         for name in ("boot.itb", "opensbi.itb", "rootfs.ubi",

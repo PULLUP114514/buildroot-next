@@ -68,6 +68,8 @@ epntool flash --manual-fel
 epntool flash --via usb
 epntool flash --via usb --dfu-speed fs --bmc
 epntool flash --only logo --via usb
+epntool flash --via usb --only bmc --no-bmc-bl --dry-run
+epntool flash --via usb --only bmc --no-bmc-bl
 epntool flash --no-logo
 epntool flash --only boot rootfs
 epntool flash --bmc
@@ -90,6 +92,14 @@ wipe，不擦除 BMC 的 NVS/storage。`--no-bmc-bl` 保留 BMC bootloader，照
 `epntool flash --bmc` 可直接首刷空白 ESP。检测到分区表扇区全为 FF 时，
 工具用发布包的分区表和初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。
 首刷需要 bootloader，已有分区表的设备沿用其布局和活动槽。
+
+在已装好系统的设备上，只通过 USB 更新 BMC 应用时，使用
+`epntool flash --via usb --only bmc --no-bmc-bl`。先追加 `--dry-run` 核对目标。
+该操作写入并回读当前活动的 ESP 应用槽，保留 bootloader、分区表、OTA 槽选择、
+D1s NAND 和开机 Logo。请保留可用的旧镜像，保持 USB 供电至重启完成。
+`--only bmc` 和 `--bmc` 一样默认包含 BMC bootloader，不能与 `--no-bmc` 同用。
+`--only` 可以同时选择多个目标，例如 `--only boot bmc`。
+仅加 `--bmc` 会在原有默认目标上增加 BMC。
 
 ### 烧录时设置型号
 

@@ -633,21 +633,25 @@ def flash_options(args, images, usb):
             options.append(f"--{name}")
     if args.no_logo and args.only and "logo" in args.only:
         raise ValueError("--only logo 与 --no-logo 冲突")
+    bmc_selected = "bmc" in (args.only or ())
+    if bmc_selected and args.bmc is False:
+        raise ValueError("--only bmc 与 --no-bmc 冲突")
+    write_bmc = args.bmc or bmc_selected
     write_logo = not args.no_logo and (args.only is None or "logo" in args.only)
     if args.only:
-        nand = [name for name in args.only if name != "logo"]
+        nand = [name for name in args.only if name not in ("logo", "bmc")]
         options += ["--only", *nand] if nand else ["--no-system"]
     if write_logo:
         options += ["--boot-logo", str(images / "boot-logo.c8.gz")]
-    if args.bmc:
+    if write_bmc:
         options.append("--esp")
         if args.bmc_bootloader:
             options += ["--esp-bootloader", str(images / "esp/bootloader.bin")]
     if args.model is not None:
         backend("flash_esp").validate_model(args.model)
-        if args.factory or (args.bmc and args.bmc_bootloader):
+        if args.factory or (write_bmc and args.bmc_bootloader):
             options.append(f"--initial-model={args.model}")
-    if args.bmc or write_logo:
+    if write_bmc or write_logo:
         options += ["--esp-port", args.port or "/dev/ttyACM-epntool-pending"]
     result = usb.parser().parse_args(options)
     stages = usb.prepare(result)
@@ -1279,8 +1283,8 @@ def parser():
         if name == "verify":
             command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs"))
         if name == "flash":
-            command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs", "logo"),
-                                 help="仅写指定分区，默认写全部四项")
+            command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs", "logo", "bmc"),
+                                 help="仅写指定目标，默认写 opensbi、boot、rootfs 和 logo。bmc 含 bootloader，可用 --no-bmc-bl 保留")
             command.add_argument("--no-logo", action="store_true", help="保留设备目前的启动 Logo")
         if name == "sync-apps":
             command.add_argument("--only", nargs="+",
