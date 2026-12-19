@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "epnfiles_upload.h"
 #ifdef EPASS_OPERATOR_CATALOG
 #include <epass_operator_client.h>
 #endif
@@ -304,6 +305,7 @@ static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t 
         struct dirent *entry = readdir(dir);
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!strcmp(entry->d_name, UPLOAD_DIR) && is_stage_directory(dirfd(dir))) continue;
         if (index++ < offset) continue;
         size_t n = strlen(entry->d_name);
         if (n + 2 > limit - *length) {
@@ -352,6 +354,14 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     error = 0;
     int fd;
     struct stat status;
+    bool staged = upload_path(path);
+    if (staged) expire_uploads(false);
+    struct upload *upload = staged ? lookup_upload(path) : NULL;
+    if (upload && (op == FS_STAT || op == FS_READ || op == FS_WRITE || op == FS_TRUNCATE)) {
+        error = check_upload(upload);
+        if (error) goto done;
+        upload->updated = monotonic_ms();
+    }
     switch (op) {
     case FS_SETTINGS:
         if (strcmp(path, "/") || offset) { error = EINVAL; break; }
@@ -400,14 +410,15 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         if (!error) result_count = result_length;
         break;
     case FS_STAT:
-        if (lstat(path, &status)) { error = errno; break; }
+        if (upload ? fstat(upload->file, &status) : lstat(path, &status)) { error = errno; break; }
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);
         put32(out + HEADER + 16, status.st_mode);
         result_length = result_count = 20;
         break;
     case FS_READ:
-        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        fd = upload ? fcntl(upload->file, F_DUPFD_CLOEXEC, 0) :
+                      open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -422,7 +433,10 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     case FS_WRITE:
     case FS_TRUNCATE:
         if (op == FS_WRITE && count > INT64_MAX - offset) { error = EFBIG; break; }
-        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
+        /* A delayed block must not recreate an expired or cancelled upload. */
+        if (staged && !upload) { error = ENOENT; break; }
+        fd = upload ? fcntl(upload->file, F_DUPFD_CLOEXEC, 0) :
+                      open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -446,23 +460,28 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         result_count = result_length;
         break;
     case FS_MKDIR:
-        if (mkdir(path, 0777)) error = errno;
+        if (upload) error = EEXIST;
+        else if (mkdir(path, 0777)) error = errno;
         break;
     case FS_CREATE_EXCL:
         if (offset) { error = EINVAL; break; }
+        if (staged) { error = create_upload(path); break; }
         fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) error = errno;
         else close(fd);
         break;
     case FS_REMOVE:
-        if (remove(path)) error = errno;
+        if (upload) error = cancel_upload(upload);
+        else if (remove(path)) error = errno;
         break;
     case FS_RENAME:
         if (!data_length || memchr(data, 0, data_length)) { error = EINVAL; break; }
         if (data_length >= sizeof(target)) { error = ENAMETOOLONG; break; }
         memcpy(target, data, data_length);
         target[data_length] = 0;
-        if (rename(path, target)) error = errno;
+        if (upload) error = commit_upload(upload, target);
+        else if (lookup_upload(target)) error = EEXIST;
+        else if (rename(path, target)) error = errno;
         break;
     default:
         error = ENOSYS;
@@ -532,6 +551,11 @@ int main(int argc, char **argv)
     enum { fast_polls = 32, network_polls = 64 };
     unsigned active_polls = 0;
     int channel = -1;
+    int64_t next_scan = 0;
+#ifdef EPASS_TEST_VOLUME
+    staging_enabled = true;
+    scan_volumes();
+#endif
     while (!stopped) {
         ssize_t n;
         if (stdio_mode) {
@@ -541,6 +565,13 @@ int main(int argc, char **argv)
         } else {
             if (channel < 0)
                 channel = open(BMC_FILES_DEVICE, O_RDWR | O_CLOEXEC);
+            int64_t now = monotonic_ms();
+            if (channel >= 0 && now >= next_scan) {
+                staging_enabled = true;
+                expire_uploads(false);
+                scan_volumes();
+                next_scan = now + 10000;
+            }
             n = channel < 0 ? -1 : read(channel, input, sizeof(input));
             if (n < 0) {
                 int error = errno;
@@ -599,6 +630,7 @@ int main(int argc, char **argv)
             active_polls = fast_polls + network_polls;
         }
     }
+    expire_uploads(true);
     close_channel(&channel);
     if (singleton >= 0) close(singleton);
     return 0;
