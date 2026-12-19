@@ -34,7 +34,7 @@ R0.5 的日常启动使用 BMC 应用内嵌的 `srgnboot` 首级。D1s 从 SPI0 
 使用独立的 1 MiB 分区，正常启动直接进入 Linux。USB DFU 和无线 OTA
 由同一份 `srgnboot.bin` 执行，USB 由 FEL 注入，无线使用 BMC 内嵌副本。更新管理固件时指定
 `--bmc`，首级随 ESP 应用更新。见 [刷写入口](FLASHING.md) 和
-[srgnboot 构建与启动说明](../srgnboot/README.md)。
+[srgnboot 构建与启动说明](../packages/srgnboot/README.md)。
 
 按电源键开机时，R0.5 的开机图一亮就能松键。srgnboot 打开背光后通过 SPI0 通知
 BMC。过早松键会取消开机，持续按满 5 秒仍进入救援。更新 BMC 应用即可部署。
@@ -53,23 +53,35 @@ ttyS3 登录终端使用 500000 baud。早期首级、FEL 和维护通道使用 
 
 ## 关机充电
 
-`epass_next_defconfig` 启用 `BR2_PACKAGE_CHARGE_INIT`，源代码放在与本仓库
-相邻的 [../packages/charge-init](../packages/charge-init/README.md)。已配置的构建树
-可用 `make -j8 charge-init` 单独生成 `output/target/sbin/charge-init`。修改外部源码后使用
-`make -j8 charge-init-rebuild`。普通启动仍以 `/preinit` 为入口。
+关机插线或接电待机时短按电源键，ESP32-C3 给 D1s 上电，只在本次启动的
+bootinfo 末尾追加独立的一行 `charge=1`。`extracmd` 和 NVS 保持原值。
+[srgnboot](../packages/srgnboot/) 在 DDR 就绪和维护检查之后直接显示充电动画，跳过 BIOS
+和 Logo。充电期间无需读取物理 NAND 或启动 Linux。亮屏短按松手后重新计时
+10 秒。超时或连续放电 2.5 秒后，首级灭屏，通过 SPI0 GET 取得本轮 epoch，
+再发送独立的 `CHARGE_DONE`（op 9）。C3 在 300 ms 后切断 D1s 供电。
+重复请求不会延后断电。整个过程不发送 APP READY，保留正常启动失败计数。
 
-只有当 BMC 在本次启动的 bootinfo 中传入 `extracmd=init=/sbin/charge-init` 时，
-首级才跳过 BIOS、Logo 和显示交接，并把内存设备树的默认背光设为 0。
-充电程序提交首帧并等待扫描完成后打开背光。长按电源键 1.5 秒后，
-充电程序禁用 VI0 图层并等待一帧，保持 CRTC 和 DSI 工作。随后 PID 1 直接执行
-`/preinit`，沿用本次 Linux 启动。主界面接管前会短暂黑屏。
-显示 10 秒后或持续检测到拔线时，充电程序请求 C3 关闭 D1s。
+长按电源键 1.5 秒，充电动画消失后即可松手。首级关闭充电背光和 XRGB 扫描，
+按普通开机流程重新初始化面板、显示开机画面并加载 FIT。切换时会短暂灭屏。
+Linux 沿用设备树中的 `init=/preinit`，D1s 无需复位。充电期间的电量查询
+携带 `CHRG` 心跳。首级报告开机画面状态后，C3 撤销充电倒计时，拒绝本轮迟到的
+`CHARGE_DONE`，转入普通开机的 30 秒 READY 等待。主界面就绪后发送 READY。
 
-启用插线唤醒前，rootfs 需包含该程序，BMC 需内嵌已应用
-[充电启动补丁](package/srgnboot/0001-srgnboot-keep-display-dark-for-charge-init.patch)
-的 srgnboot，并实现仅本次生效的启动参数注入。已有未打补丁的构建缓存需先执行
-`make -j8 srgnboot-dirclean` 再执行 `make -j8 srgnboot`。单独生成这两个文件
-不会更新设备或改变 C3 的唤醒策略。
+充电逻辑和绘图源码分别位于 [charge.c](../packages/srgnboot/charge.c) 和
+[animation.c](../packages/srgnboot/animation.c)。在 `local.mk` 中指定配套的
+外部源码目录。跳过本地覆盖会使用包配方锁定的上游版本。
+
+```make
+SRGNBOOT_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/srgnboot)
+EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/bmc_fw)
+```
+
+从 Buildroot 根目录执行 `make -j8 srgnboot-rebuild`，再按
+[BMC 构建说明](package/epass-bmc-firmware/README.md) 执行
+`make -j8 epass-bmc-firmware-rebuild`，将新首级嵌入 ESP 应用。
+部署关机充电只需更新配套的 ESP 应用，现有 NAND 可沿用。
+新 rootfs 已移除旧版 Linux 充电程序。旧设备若仍由 Linux 显示充电动画，
+请先更新 ESP，再更新 rootfs。
 
 ## D1s 无线网络
 
@@ -305,8 +317,8 @@ SHA256、工具链及协议检查核验。首次启用 BMC 深睡须一并升级
 
 ### srgnboot
 
-首级在 SRAM 初始化 DDR2，展开内置代码后按启动请求进入 Linux、DFU 或无线 OTA。
-正常启动保留一次加载首级与自定义 Logo 的机制。见 [srgnboot](../srgnboot/README.md)。
+首级在 SRAM 初始化 DDR2，展开内置代码后按启动请求进入 Linux、关机充电、DFU 或无线 OTA。
+正常启动保留一次加载首级与自定义 Logo 的机制。见 [srgnboot](../packages/srgnboot/README.md)。
 
 ### Linux 7.3.9
 

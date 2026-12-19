@@ -1,9 +1,0 @@
-config BR2_PACKAGE_CHARGE_INIT
-	bool "charge-init"
-	depends on BR2_riscv && BR2_RISCV_64 && BR2_USE_MMU
-	depends on BR2_TOOLCHAIN_HAS_THREADS # libdrm
-	select BR2_PACKAGE_LIBDRM
-	help
-	  Off-mode charging UI and temporary PID 1 for ePass Next.
-	  Uses the adjacent ../packages/charge-init source directory.
-	  Selected at boot with init=/sbin/charge-init.
