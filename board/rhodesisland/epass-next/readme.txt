@@ -289,7 +289,7 @@ Output
   output/images/boot.itb      dtbs.itb padded to 1M, then kernel.itb
   output/images/rootfs.ubi    ubi0
 
-See FLASHING.md for the USB and wireless update procedures.
+See https://github.com/rhodesepass/next-doc/blob/main/flashing.md for the USB and wireless update procedures.
 
 Memory configuration
 --------------------
