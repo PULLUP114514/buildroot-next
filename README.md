@@ -79,9 +79,22 @@ EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/bmc_fw)
 从 Buildroot 根目录执行 `make -j8 srgnboot-rebuild`，再按
 [BMC 构建说明](package/epass-bmc-firmware/README.md) 执行
 `make -j8 epass-bmc-firmware-rebuild`，将新首级嵌入 ESP 应用。
-部署关机充电只需更新配套的 ESP 应用，现有 NAND 可沿用。
-新 rootfs 已移除旧版 Linux 充电程序。旧设备若仍由 Linux 显示充电动画，
-请先更新 ESP，再更新 rootfs。
+
+首级充电动画需配套包含 [Linux 补丁 0060](board/rhodesisland/epass-next/patches/linux/0060-drm-sun4i-defer-tcon-irq-until-vblank-init.patch)
+的 `boot.itb`。驱动等所有显示控制器和 DRM 帧同步状态就绪后才启用 TCON
+中断，避免长按开机时因中断过早到达而崩溃。若构建目录仍缓存旧版内核源码，
+下次完整构建前先执行 `make linux-dirclean`，让 Buildroot 重新应用补丁。
+
+已更新首级充电版 ESP 的设备只需更新 NAND 的 `boot` 分区。正常开机进入主界面后，
+连接 USB 数据线，在 Buildroot 根目录先预检再刷写，保留 rootfs、启动图和用户数据。
+
+```sh
+output/host/bin/epntool flash --via usb --only boot --dry-run
+output/host/bin/epntool flash --via usb --only boot
+```
+
+新 rootfs 已移除旧版 Linux 充电程序。若从 Linux 充电方案迁移，请在更新
+rootfs 前先更新 ESP 和 `boot`。
 
 ## D1s 无线网络
 
