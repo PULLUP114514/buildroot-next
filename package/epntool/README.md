@@ -52,6 +52,10 @@ epntool pair --forget <id|all>          # 删除本机保存的绑定记录
 
 ## USB 全量烧录
 
+`flash --via usb` 会在请求进入 FEL 前锁定 APP 的物理端口。指定
+`--serial` 时请从 APP 模式开始，先断开其他 FEL 或救援桥设备，
+不要同时使用 `--manual-fel`。切换后只接受原端口上唯一的 D1s FEL。
+
 烧录类命令必须在已配置的 Buildroot 根目录运行，只读取当前
 `output/images`，不接受任意外部镜像目录。`--dry-run` 校验镜像并打印范围，
 不扫描、不连接、不复位设备。

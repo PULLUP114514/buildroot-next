@@ -705,11 +705,21 @@ async def flash(args):
         raise RuntimeError("当前 Python 缺少 esptool>=5,<6")
     target = flash_target(usb)
     requested_fel = target is None
+    if args.serial and (target or args.manual_fel or args.via != "usb"):
+        raise RuntimeError("指定 --serial 时需通过 --via usb 从 APP 模式请求 FEL，请断开其他维护设备")
     if requested_fel:
-        await ensure_fel(args)
-        target = flash_target(usb)
-        if target is None or target[1]:
-            raise RuntimeError("未能定位请求进入 FEL 的 USB 端口")
+        if args.via == "usb" and not args.manual_fel:
+            port = fel_app_port(usb, args.serial)
+            if port is None:
+                raise RuntimeError("未发现目标 APP USB 设备")
+            request = argparse.Namespace(usb_port=port, serial=args.serial, timeout=args.timeout)
+            await asyncio.to_thread(request_usb_fel, request)
+            target = (port, False)
+        else:
+            await ensure_fel(args)
+            target = flash_target(usb)
+            if target is None or target[1]:
+                raise RuntimeError("未能定位请求进入 FEL 的 USB 端口")
     port, bridge_running = target
     options.usb_location = port.name
     options.esp_baud = 500000
@@ -737,8 +747,11 @@ async def flash(args):
             except TimeoutError:
                 if not requested_fel or usb.usb_id(port) == usb.FEL_USB_ID:
                     raise
-                await ensure_fel(args)
-                await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)", args.timeout)
+                if args.via != "usb" or args.manual_fel:
+                    await ensure_fel(args)
+                await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)", args.timeout,
+                                     app_fel=args.via == "usb" and not args.manual_fel,
+                                     serial=args.serial)
             if flash_target(usb) != (port, False):
                 raise RuntimeError("FEL 设备位置已变化，停止烧录")
         if not direct and (stages or not bridge_running):

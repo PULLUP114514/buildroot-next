@@ -315,6 +315,41 @@ class CommandTest(unittest.TestCase):
         self.assertFalse(options.boot)
         self.assertTrue(any(item.startswith("boot=") for item in options.extra_images))
 
+    def test_flash_pins_app_port_before_requesting_fel(self):
+        usb = epntool.backend("flash")
+        ports = self.root / "devices"
+        ports.mkdir()
+        a, b = ports / "1-1", ports / "1-2"
+        for port, serial in ((a, "A"), (b, "B")):
+            port.mkdir()
+            (port / "serial").write_text(serial)
+        for active in ((a,), (b,), (a, b)):
+            with self.subTest(active=active), contextlib.ExitStack() as stack:
+                modes = {a: usb.APP_USB_ID, b: usb.APP_USB_ID}
+                def request(args):
+                    self.assertEqual((args.serial, args.usb_port), ("A", a))
+                    modes.clear()
+                    modes.update(dict.fromkeys(active, usb.FEL_USB_ID))
+
+                stack.enter_context(patch.object(epntool, "backend", return_value=usb))
+                stack.enter_context(patch.object(epntool, "need_tools"))
+                stack.enter_context(patch.object(epntool, "fel_present", return_value=True))
+                stack.enter_context(patch.object(epntool, "request_usb_fel", side_effect=request))
+                stack.enter_context(patch.object(usb, "USB_DEVICES", ports))
+                stack.enter_context(patch.object(usb, "usb_id", side_effect=modes.get))
+                stack.enter_context(patch.object(usb, "usb_accessible", return_value=True))
+                stack.enter_context(patch.object(usb, "finish_fel"))
+                nand = stack.enter_context(patch.object(usb, "flash_usb"))
+                args = self.args("flash", "--via", "usb", "--serial", "A", "--only", "rootfs",
+                                 "--timeout", "0.1")
+                if active == (a,):
+                    asyncio.run(epntool.flash(args))
+                    self.assertEqual(nand.call_args.args[0].usb_location, a.name)
+                else:
+                    with self.assertRaises((RuntimeError, TimeoutError)):
+                        asyncio.run(epntool.flash(args))
+                    nand.assert_not_called()
+
     def test_flash_routes_keep_the_same_usb_port(self):
         usb = epntool.backend("flash")
         port = self.root / "7-1.4"
