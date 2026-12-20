@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-UOPBRIDGE_VERSION = c8abd448e23383c4acfc701c5322b2e978e243ee
+UOPBRIDGE_VERSION = 64807164496839c1263a4cc8f351760c706ccb9f
 UOPBRIDGE_SITE = ssh://git@github.com/rhodesepass/uopbridge.git
 UOPBRIDGE_SITE_METHOD = git
 UOPBRIDGE_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude='/build-*/' \
