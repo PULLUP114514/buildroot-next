@@ -11,6 +11,7 @@ EPASS_APPLICATIONS_DEPENDENCIES = \
 	dosfstools \
 	e2fsprogs \
 	epass-fonts \
+	epass-ime \
 	epass-tools \
 	freetype \
 	jansson \

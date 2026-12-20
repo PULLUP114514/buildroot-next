@@ -8,7 +8,7 @@ EPASS_DRM_APP_VERSION = d380226d25161dcccde1bcce807d8c553d681ed8
 EPASS_DRM_APP_SITE = $(call github,rhodesepass,drm_app_neo,$(EPASS_DRM_APP_VERSION))
 # epass-fonts: 提供 pkg-config 'epass-fonts', app 构建期据此取共享字体目录,
 # 不再自带字体 (字体由 epass-fonts 包装到 /usr/share/fonts/epass)。
-EPASS_DRM_APP_DEPENDENCIES = epass_applications freetype libdrm libpng libevdev epass-fonts epass-tools lvgl srgnvdec
+EPASS_DRM_APP_DEPENDENCIES = epass_applications epass-ime freetype libdrm libpng libevdev epass-fonts epass-tools lvgl srgnvdec
 
 # EPASS_PLATFORM 选 SoC 那套硬件粘合层: D1s 走 DE2 mixer 的 C8 palette 节点和
 # stable 的 H.264 stateless uapi; 不传则是 f1c (DEBE palette + SDROT + 5.4 uapi),

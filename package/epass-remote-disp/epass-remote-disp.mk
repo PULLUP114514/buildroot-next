@@ -8,7 +8,7 @@ EPASS_REMOTE_DISP_VERSION = 6aa321db79b1f2c9da31d0290f71e93505389a58
 EPASS_REMOTE_DISP_SITE = ssh://git@github.com/rhodesepass/epass-remote-disp.git
 EPASS_REMOTE_DISP_SITE_METHOD = git
 EPASS_REMOTE_DISP_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude=/android/
-EPASS_REMOTE_DISP_DEPENDENCIES = epass_applications epass-tools usb_aio_handler host-upx host-xorriso
+EPASS_REMOTE_DISP_DEPENDENCIES = epass_applications epass-ime epass-tools usb_aio_handler host-upx host-xorriso
 EPASS_REMOTE_DISP_CONF_OPTS = \
 	-DCAST_UPX=$(HOST_DIR)/bin/upx \
 	-DCAST_XORRISO=$(HOST_DIR)/bin/xorriso
