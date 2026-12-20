@@ -14,8 +14,12 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 BR = PACKAGE.parents[1]
+SRGNBOOT = BR.parent / "packages/srgnboot"
+if not SRGNBOOT.exists():
+    SRGNBOOT = BR.parent / "srgnboot"
 OUT = BR / "output"
 HOST = OUT / "host"
+APK_HOST = Path(os.getenv("APK_HOST", HOST / "bin/apk"))
 PACK = BR / "board/rhodesisland/epass-next/scripts/package-root.py"
 
 
@@ -164,8 +168,8 @@ class PackageTest(unittest.TestCase):
             for d in ("data","run","test","rom"):
                 (work/d).mkdir()
             subprocess.run(["cc","-Wall","-Wextra","-Werror","-Os",
-                            "-I",BR.parent/"srgnboot","-I",BR/"package/epass-operators/src",
-                            BR.parent/"srgnboot/sha256.c",BR/"package/epass-operators/src/thumbnail.c",
+                            "-I",SRGNBOOT,"-I",BR/"package/epass-operators/src",
+                            SRGNBOOT/"sha256.c",BR/"package/epass-operators/src/thumbnail.c",
                             *sorted((PACKAGE/"src").glob("*.c")),"-ljansson","-lpng","-ljpeg","-o",work/"test/manager"],check=True)
             with tarfile.open(OUT/"images/rootfs.tar") as t:
                 t.extractall(work/"rom",members=[m for m in t if m.name.startswith(
@@ -215,7 +219,7 @@ class PackageTest(unittest.TestCase):
             cmd = ["bwrap","--unshare-user","--uid","0","--gid","0","--unshare-pid","--unshare-net",
                    "--dev","/dev","--proc","/proc","--ro-bind","/usr","/usr","--ro-bind","/etc","/etc",
                    "--symlink","usr/bin","/bin","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
-                   "--ro-bind",HOST,HOST,"--ro-bind",work/"rom","/rom","--ro-bind",HOST/"bin/apk","/rom/usr/bin/apk",
+                   "--ro-bind",HOST,HOST,"--ro-bind",work/"rom","/rom","--ro-bind",APK_HOST,"/rom/usr/bin/apk",
                    "--ro-bind",work/"repo","/repo","--ro-bind",work/"test","/test","--bind",work/"data","/overlay",
                    "--bind",work/"run","/run","--symlink","/run","/var/run","--tmpfs","/tmp",
                    "--ro-bind",Path(__file__).resolve(),"/integration/package/tests/host/check.py","/usr/bin/python3","-B","/integration/package/tests/host/check.py","guest"]

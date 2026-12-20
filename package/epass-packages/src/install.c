@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "packages.h"
 #include <dirent.h>
+#include <ctype.h>
 #include <sys/file.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -27,7 +28,99 @@ static int only_directory(const char *base, char *name, size_t capacity)
     return rc;
 }
 
-static int stage_record(const char *stage, const char *file, json_t *rom, json_t **record)
+/* VFAT synthesizes execute bits and folds case. Check the archive before
+ * extraction so an alias or a non-executable entry cannot pass via stat(). */
+static bool safe_path(json_t *seen, const char *path)
+{
+    char key[256];
+    size_t len=strlen(path);
+    if (!len || len>=sizeof(key) || strpbrk(path,"\\:*?\"<>|")) return false;
+    const char *component=path;
+    for (size_t i=0;i<=len;i++) {
+        key[i]=tolower((unsigned char)path[i]);
+        if (!path[i] || path[i]=='/') {
+            if (path+i==component || path[i-1]=='.' || path[i-1]==' ') return false;
+            component=path+i+1;
+        }
+    }
+    if (json_object_get(seen,key)) return false;
+    return !json_object_set_new(seen,key,json_true());
+}
+
+static int sd_header(json_t *header, const char *root, uint64_t *required)
+{
+    struct statvfs fs;
+    if (statvfs(root,&fs)) return errno;
+    uint64_t block=fs.f_frsize;
+    if (!block || block>UINT32_MAX) return EIO;
+    json_auto_t *seen=json_object();
+    json_t *paths=json_object_get(header,"paths"), *dir, *file;
+    size_t i,j;
+    char prefix[64]={0};
+    uint64_t needed=0;
+    if (!json_array_size(paths)) return EBADMSG;
+    EACH(paths,i,dir) {
+        const char *name=str(dir,"name");
+        json_t *files=json_object_get(dir,"files");
+        if (!*name || !strcmp(name,"app")) {
+            if (json_array_size(files)) return EBADMSG;
+            continue;
+        }
+        if (strncmp(name,"app/",4)) return ENOTSUP;
+        if (!*prefix) {
+            if (!valid_id(name+4)) return EBADMSG;
+            strcpy(prefix,name);
+        }
+        size_t length=strlen(prefix);
+        if (strncmp(name,prefix,length) || (name[length] && name[length]!='/') ||
+            !safe_path(seen,name)) return EBADMSG;
+        needed+=block;
+        EACH(files,j,file) {
+            const char *base=str(file,"name");
+            char path[256];
+            json_t *size=json_object_get(file,"size");
+            json_int_t n=json_integer_value(size);
+            if (!*base || strchr(base,'/') || json_object_get(file,"target") ||
+                (size && !json_is_integer(size)) || n<0 || n>UINT32_MAX ||
+                snprintf(path,sizeof(path),"%s/%s",name,base)>=(int)sizeof(path) ||
+                strlen(path)-length>193 || !safe_path(seen,path)) return EBADMSG;
+            needed+=((uint64_t)n+block-1)/block*block;
+        }
+    }
+    if (!*prefix || !needed) return EBADMSG;
+    *required=needed;
+    return free_space(root,needed,true);
+}
+
+static bool sd_executable(json_t *header, const char *id, const char *entry)
+{
+    json_t *dir,*file;
+    size_t i,j;
+    char path[64];
+    snprintf(path,sizeof(path),"app/%s",id);
+    EACH(json_object_get(header,"paths"),i,dir) {
+        if (strcmp(path,str(dir,"name"))) continue;
+        EACH(json_object_get(dir,"files"),j,file) {
+            if (!strcmp(entry,str(file,"name")))
+                return (json_integer_value(json_object_get(json_object_get(file,"acl"),"mode"))&0111)!=0;
+        }
+    }
+    return false;
+}
+
+static int package_header(const char *file, json_t **header)
+{
+    char *raw=NULL;
+    if (run(&raw,APK,"--no-network","--allow-untrusted","adbdump","--format","json",file)) return EBADMSG;
+    *header=raw ? json_loads(raw,JSON_REJECT_DUPLICATES,NULL) : NULL;
+    free(raw);
+    json_t *info=json_object_get(*header,"info");
+    if (!json_is_object(info) || json_object_get(info,"replaces") || json_object_get(info,"provides") ||
+        json_object_get(info,"install-if") || json_object_get(*header,"scripts")) return EBADMSG;
+    return 0;
+}
+
+static int stage_record(const char *stage, json_t *header, bool sd, json_t *rom, json_t **record)
 {
     char path[PATHBUF], sub[16], id[41];
     if (only_directory(stage,sub,sizeof(sub)) ||
@@ -36,20 +129,15 @@ static int stage_record(const char *stage, const char *file, json_t *rom, json_t
     if (only_directory(path,id,sizeof(id)) || !valid_id(id)) return EBADMSG;
     snprintf(path,sizeof(path),"%s/%s/%s",stage,sub,id);
     if (!valid_tree(path)) return EBADMSG;
-    char *raw=NULL;
-    if (run(&raw,APK,"--no-network","--allow-untrusted","adbdump","--format","json",file)) return EBADMSG;
-    json_auto_t *header=raw ? json_loads(raw,0,NULL) : NULL;
-    free(raw);
     json_t *info=json_object_get(header,"info");
-    if (json_object_get(info,"replaces") || json_object_get(info,"provides") ||
-        json_object_get(info,"install-if") || json_object_get(header,"scripts")) return EBADMSG;
     *record=json_object();
     int rc=package_record(*record,stage,sub,id,info,rom);
     if (rc) return rc;
     if (!strcmp(sub,"app")) {
         struct stat st;
         snprintf(path,sizeof(path),"%s/app/%s/%s",stage,id,str(*record,"entry"));
-        if (lstat(path,&st) || !S_ISREG(st.st_mode) || access(path,X_OK)) return EBADMSG;
+        if (lstat(path,&st) || !S_ISREG(st.st_mode) || access(path,X_OK) ||
+            (sd && !sd_executable(header,id,str(*record,"entry")))) return EBADMSG;
     }
     return 0;
 }
@@ -74,15 +162,17 @@ static const char *supervisor(const char *id)
 
 static int change(json_t *req, json_t *result)
 {
-    const char *storage=str(req,"storage"), *job=str(req,"job"), *action=str(req,"action");
+    const char *storage=str(req,"storage"), *action=str(req,"action");
     bool sd=!strcmp(storage,"sd"), remove=!strcmp(action,"remove"), preview=!strcmp(action,"plan");
     json_int_t mount=json_integer_value(json_object_get(req,"mount"));
     if (sd && (!mount || mount!=mount_id())) return ESTALE;
     const char *root=sd ? SD : NAND;
     int rc = mkdirs(root);
     if (rc) return rc;
-    char file[PATHBUF], tmp[] = STATE "/extract-XXXXXX", dir[PATHBUF], marker[PATHBUF];
-    snprintf(file,sizeof(file),QUEUE "/%s/image.eppk",job);
+    char file[PATHBUF], tmp[WORKDIR+32], dir[PATHBUF], marker[PATHBUF], work[WORKDIR];
+    uint64_t required=0;
+    if (!remove && (rc=job_workspace(req,work))) return rc;
+    snprintf(file,sizeof(file),"%s/image.eppk",remove ? "" : work);
     json_auto_t *record=NULL;
     json_auto_t *rom=read_json(BUILTINS);
     json_t *builtins=json_object_get(rom,"items");
@@ -96,17 +186,23 @@ static int change(json_t *req, json_t *result)
             if (lstat(local,&source) || !S_ISREG(source.st_mode)) return EINVAL;
             if (json_object_get(req,"localMount") &&
                 mount_id()!=json_integer_value(json_object_get(req,"localMount"))) return ESTALE;
+            if ((rc=free_space(work,source.st_size,sd))) return rc;
             if (run(NULL,"/bin/cp",local,file)) return EIO;
         }
         struct stat st;
         if (lstat(file,&st) || !S_ISREG(st.st_mode) || !st.st_size) return EINVAL;
-        struct statvfs space;
-        if (statvfs(root,&space) || (uint64_t)space.f_bavail*space.f_frsize < (uint64_t)st.st_size + 262144)
-            return ENOSPC;
+        json_t *size=json_object_get(req,"bytes");
+        if (size && st.st_size!=json_integer_value(size)) return EBADMSG;
+        json_auto_t *header=NULL;
+        if ((rc=package_header(file,&header))) return rc;
+        if (sd) rc=sd_header(header,root,&required);
+        else rc=free_space(root,st.st_size,false);
+        if (rc) return rc;
+        snprintf(tmp,sizeof(tmp),"%s/extract-XXXXXX",work);
         if (!mkdtemp(tmp)) return errno;
         rc=run(NULL,APK,"--no-network","--allow-untrusted","extract","--destination",tmp,file);
-        if (!rc) rc=stage_record(tmp,file,builtins,&record);
-        run(NULL,"/bin/rm","-r",tmp);
+        if (!rc) rc=stage_record(tmp,header,sd,builtins,&record);
+        if (run(NULL,"/bin/rm","-r",tmp) && !rc) rc=EIO;
         if (rc) return rc;
     } else {
         record=json_incref(lookup(db,str(req,"id"),NULL));
@@ -163,7 +259,8 @@ static int change(json_t *req, json_t *result)
     bool reinstall=prior && !strcmp(action,"repair") &&
                    !strcmp(str(prior,"version"),str(record,"version"));
     if (!remove) {
-        char database[PATHBUF], scratch[] = STATE "/simulate-XXXXXX";
+        char database[PATHBUF], scratch[WORKDIR+32];
+        snprintf(scratch,sizeof(scratch),"%s/simulate-XXXXXX",work);
         snprintf(database,sizeof(database),"%s/lib/apk/db/installed",root);
         if (access(database,F_OK) && errno==ENOENT) {
             /* --simulate opens a read-only database, even with --initdb. */
@@ -171,11 +268,12 @@ static int change(json_t *req, json_t *result)
             rc=run(NULL,APK,"--root",scratch,"--arch",EPASS_ARCH,"--no-network","--no-cache",
                    "add","--initdb","--no-scripts");
             if (!rc) rc=apk_action(scratch,file,record,true,reinstall);
-            run(NULL,"/bin/rm","-r",scratch);
+            if (run(NULL,"/bin/rm","-r",scratch) && !rc) rc=EIO;
         } else rc=apk_action(root,file,record,true,reinstall);
         if (rc) return rc;
     }
     if (preview) return 0;
+    if (sd && !remove && (rc=free_space(root,required,true))) return rc;
     if (!service && in_use(dir)) return EBUSY;
     if (service) {
         sleep(1);
@@ -236,31 +334,26 @@ static int change(json_t *req, json_t *result)
     return rc;
 }
 
-static bool job_id(const char *s)
-{
-    return strlen(s)==32 && strspn(s,"0123456789abcdef")==32;
-}
-
 static int worker(json_t *req, const char *status)
 {
     int lock=open(RUN "/lock",O_RDWR|O_CLOEXEC|O_CREAT,0600);
     int sdlock=-1, err=lock<0 || flock(lock,LOCK_EX) ? EBUSY : 0;
     json_auto_t *result=json_object();
     if (!err && (!strcmp(str(req,"storage"),"sd") || json_object_get(req,"localMount"))) {
-        sdlock=open("/var/run/sdmount.lock",O_RDWR|O_CLOEXEC|O_CREAT,0600);
+        sdlock=open(SD_LOCK,O_RDWR|O_CLOEXEC|O_CREAT,0600);
         if (sdlock<0 || flock(sdlock,LOCK_EX)) err=EBUSY;
     }
     if (err) json_object_set_new(result,"dispatchFailed",json_true());
-    else err=change(req,result);
+    else {
+        err=change(req,result);
+        if (clean_stage(req) && err!=ESTALE) json_object_set_new(result,"cleanupPending",json_true());
+    }
     if (sdlock>=0) close(sdlock);
     json_object_set(result,"request",req);
     put(result,"job",str(req,"job"));
     json_object_set_new(result,"pending",json_false());
     json_object_set_new(result,"error",json_integer(err));
     if (err && !*str(result,"message")) put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
-    char image[PATHBUF];
-    snprintf(image,sizeof(image),QUEUE "/%s/image.eppk",str(req,"job"));
-    if (!yes(result,"dispatchFailed")) unlink(image);
     int rc=atomic_json(status,result,true);
     if (lock>=0) close(lock);
     return rc;
@@ -353,44 +446,26 @@ int manage(json_t *req, json_t *resp)
         return err;
     }
     if (!job_id(job)) return EINVAL;
-    char dir[256], state[320], stage[320], file[320];
+    char dir[256], state[320], file[320];
     snprintf(dir,sizeof(dir),QUEUE "/%s",job);
     snprintf(state,sizeof(state),"%s/status.json",dir);
-    snprintf(stage,sizeof(stage),"%s/image.eppk",dir);
     snprintf(file,sizeof(file),"%s/request.json",dir);
     if (!strcmp(action,"poll")) return job_status(req,resp,dir,state);
     if (strcmp(storage,"sd") && strcmp(storage,"nand")) return EINVAL;
-    if (!strcmp(action,"prepare")) {
-        json_int_t mount=!strcmp(storage,"sd") ? mount_id() : -1;
-        if (!mount) return ENODEV;
-        if (mkdirs(QUEUE)) return EIO;
-        if (mkdir(dir,0700)) return errno;
-        json_object_set_new(req,"mount",json_integer(mount));
-        if (mount > 0) {
-            char boot[38];
-            FILE *f=fopen("/proc/sys/kernel/random/boot_id","r");
-            bool got=f && fgets(boot,sizeof(boot),f);
-            if (f) fclose(f);
-            if (!got) return EIO;
-            put(req,"boot",boot);
-        }
-        int err=atomic_json(file,req,true);
-        if (err) return err;
-        put(resp,"stage",stage);
-        return 0;
-    }
-    if (strcmp(action,"install") && strcmp(action,"plan") && strcmp(action,"repair") && strcmp(action,"remove"))
-        return EINVAL;
+    if (!strcmp(action,"prepare")) return prepare_job(req,resp);
+    if (strcmp(action,"discard") && strcmp(action,"install") && strcmp(action,"plan") &&
+        strcmp(action,"repair") && strcmp(action,"remove")) return EINVAL;
     json_auto_t *prep=read_json(file);
-    if (!prep || strcmp(storage,str(prep,"storage"))) return EINVAL;
+    if (!prep || strcmp(job,str(prep,"job")) || strcmp(storage,str(prep,"storage"))) return EINVAL;
     if (strcmp(str(prep,"scope"),str(req,"scope"))) return EINVAL;
+    if (!strcmp(action,"discard")) return discard_job(prep);
     json_object_set(req,"mount",json_object_get(prep,"mount"));
+    if (json_object_get(prep,"bytes")) json_object_set(req,"bytes",json_object_get(prep,"bytes"));
+    else json_object_del(req,"bytes");
     if (!strcmp(storage,"sd")) {
         char boot[38];
-        FILE *f=fopen("/proc/sys/kernel/random/boot_id","r");
-        bool same=f && fgets(boot,sizeof(boot),f) && !strcmp(boot,str(prep,"boot"));
-        if (f) fclose(f);
-        if (!same) return ESTALE;
+        if (!boot_id(boot) || strcmp(boot,str(prep,"boot"))) return ESTALE;
+        put(req,"boot",boot);
     }
     return job_status(req,resp,dir,state);
 }

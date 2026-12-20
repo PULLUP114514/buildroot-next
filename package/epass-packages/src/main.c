@@ -3,25 +3,6 @@
 #include <dirent.h>
 #include <sys/file.h>
 
-static void interrupted(void)
-{
-    DIR *d=opendir(QUEUE);
-    if (!d) return;
-    struct dirent *entry;
-    while ((entry=readdir(d))) {
-        if (strlen(entry->d_name)!=32) continue;
-        json_auto_t *req=json_pack("{s:s,s:s}","action","poll","job",entry->d_name);
-        json_auto_t *status=json_object();
-        int rc=manage(req,status);
-        if (rc==ENOENT || (!rc && !yes(status,"pending") && !yes(status,"dispatchFailed"))) {
-            char stage[400];
-            snprintf(stage,sizeof(stage),QUEUE "/%s/image.eppk",entry->d_name);
-            unlink(stage);
-        }
-    }
-    closedir(d);
-}
-
 int main(int argc, char **argv)
 {
     if (argc<2 || mkdirs(LIVE)) return EINVAL;
@@ -29,9 +10,6 @@ int main(int argc, char **argv)
         json_auto_t *req=json_pack("{s:s,s:s,s:s}","job",argv[2],"storage",argv[3],"action","prepare");
         json_auto_t *reply=json_object();
         if (strcmp(argv[4],"install") && strcmp(argv[4],"remove")) return EINVAL;
-        int rc=manage(req,reply);
-        if (rc) return rc;
-        put(req,"action",argv[4]);
         if (!strcmp(argv[4],"install")) {
             if (argc==9) {
                 put(req,"fromVersion",argv[6]);
@@ -51,6 +29,9 @@ int main(int argc, char **argv)
             if (len<=5 || strcmp(argv[5]+len-5,".eppk")) return EINVAL;
             put(req,"local",argv[5]);
         } else put(req,"id",argv[5]);
+        int rc=manage(req,reply);
+        if (rc) return rc;
+        put(req,"action",argv[4]);
         json_object_clear(reply);
         return manage(req,reply);
     }
@@ -71,7 +52,7 @@ int main(int argc, char **argv)
     if (fd<0) return errno;
     if (flock(fd,opportunistic ? LOCK_EX|LOCK_NB : LOCK_EX))
         return opportunistic && errno==EWOULDBLOCK ? 0 : errno;
-    if (boot) interrupted();
+    if (boot || opportunistic) recover_jobs(boot);
     int rc=refresh();
     if (!rc && !strcmp(argv[1],"list")) {
         json_auto_t *cat=read_json(CATALOG);

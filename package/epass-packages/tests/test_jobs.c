@@ -28,6 +28,7 @@ static pid_t injected_fork(void)
 #define sync() ((void)0)
 #include "../src/common.c"
 #define fork injected_fork
+#include "../src/staging.c"
 #include "../src/install.c"
 #undef fork
 #define main manager_main
@@ -59,6 +60,74 @@ static void join_worker(void)
 {
     int status;
     assert(wait(&status)>0 && WIFEXITED(status) && WEXITSTATUS(status)==0);
+}
+
+static void check_history(void)
+{
+    char job[33],path[PATHBUF];
+    for (unsigned i=0;i<HISTORY+9;i++) {
+        snprintf(job,sizeof(job),"%032x",i);
+        snprintf(path,sizeof(path),QUEUE "/%s",job);
+        assert(!mkdir(path,0700));
+        strcat(path,"/status.json");
+        json_auto_t *result=json_pack("{s:s,s:b}","job",job,"pending",0);
+        assert(!atomic_json(path,result,false));
+    }
+    recover_jobs(false);
+    DIR *d=opendir(QUEUE);
+    assert(d);
+    struct dirent *entry;
+    unsigned count=0;
+    while ((entry=readdir(d))) if (job_id(entry->d_name)) {
+        count++;
+        drop_receipt(entry->d_name);
+    }
+    closedir(d);
+    assert(count==HISTORY);
+    check("prepare",0,false,0);
+    int hold=open(DIRNAME,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    assert(hold>=0 && !flock(hold,LOCK_EX));
+    check("discard",EBUSY,false,0);
+    recover_jobs(true);
+    assert(!access(DIRNAME,F_OK));
+    close(hold);
+    assert(!close(open(DIRNAME "/image.eppk.part",O_CREAT|O_WRONLY,0600)));
+    check("discard",0,false,0);
+    assert(access(DIRNAME,F_OK) && errno==ENOENT);
+    check("prepare",0,false,0);
+    json_auto_t *prior=read_json(DIRNAME "/request.json");
+    put(prior,"boot","old boot");
+    assert(!atomic_json(DIRNAME "/request.json",prior,false));
+    assert(!close(open(IMAGE,O_CREAT|O_WRONLY,0600)));
+    recover_jobs(false);
+    assert(access(DIRNAME,F_OK) && errno==ENOENT);
+    puts("bounded history, locked discard, partial upload and prior boot receipts passed");
+}
+
+static void check_headers(void)
+{
+    json_auto_t *header=json_loads("{\"paths\":[{}, {\"name\":\"app\"},"
+        "{\"name\":\"app/demo\",\"files\":[{\"name\":\"demo\",\"size\":1,\"acl\":{\"mode\":493}}]}]}",0,NULL);
+    json_t *paths=json_object_get(header,"paths");
+    json_t *files=json_object_get(json_array_get(paths,2),"files"), *exe=json_array_get(files,0);
+    uint64_t n=0;
+    assert(!sd_header(header,".",&n) && n>1 && sd_executable(header,"demo","demo"));
+    assert(!sd_executable(header,"demo","DEMO"));
+    json_object_set_new(json_object_get(exe,"acl"),"mode",json_integer(0644));
+    assert(!sd_executable(header,"demo","demo"));
+    const char *bad[]={"DEMO","demo.","foo ","..","foo/bar","file:bar","bad\\name","?"};
+    for (size_t i=0;i<sizeof(bad)/sizeof(*bad);i++) {
+        json_array_append_new(files,json_pack("{s:s}","name",bad[i]));
+        assert(sd_header(header,".",&n)==EBADMSG);
+        json_array_remove(files,1);
+    }
+    put(exe,"target","demo2");
+    assert(sd_header(header,".",&n)==EBADMSG);
+    json_object_del(exe,"target");
+    json_object_set_new(exe,"size",json_integer((json_int_t)UINT32_MAX+1));
+    assert(sd_header(header,".",&n)==EBADMSG);
+    assert(free_space(".",UINT64_MAX,true)==ENOSPC);
+    puts("SD case aliases, invalid names, links, executable mode, FAT size limit and overflow passed");
 }
 
 int main(void)
@@ -96,13 +165,15 @@ int main(void)
     for (int boot=0;boot<2;boot++) {
         FILE *f=fopen(STATUS,"w");
         assert(f && fputs("{",f)>=0 && !fclose(f));
-        if (boot) interrupted();
+        if (boot) recover_jobs(true);
         check("poll",0,false,EBADMSG);
         json_auto_t *saved=read_json(STATUS);
         assert(saved && !yes(saved,"pending"));
     }
     puts("fork failure, same-job retry, lock failure, live duplicate, orphan and corruption passed");
     assert(!unlink(STATUS) && !unlink(DIRNAME "/request.json") && !rmdir(DIRNAME));
+    check_history();
+    check_headers();
     assert(!rmdir(QUEUE) && !rmdir(STATE) && !rmdir(NAND));
     assert(!unlink(RUN "/lock") && !unlink(RUN "/jobs.log") && !rmdir(RUN));
     assert(!chdir("/") && !rmdir(tmp));

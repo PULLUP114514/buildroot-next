@@ -313,5 +313,7 @@ int refresh_candidate(const char *pending)
     if (sd != mount_id()) return ESTALE;
     json_auto_t *cat = json_pack("{s:i,s:i,s:I,s:o,s:O}", "schema",3,"abi",ABI,"sdMount",sd,
                                 "firmware",firmware(),"items",items);
+    char boot[38];
+    if (sd && boot_id(boot)) put(cat,"sdBoot",boot);
     return atomic_json(CATALOG,cat,false);
 }

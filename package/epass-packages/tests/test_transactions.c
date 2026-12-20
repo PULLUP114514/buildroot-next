@@ -17,6 +17,7 @@
 #include "../src/common.c"
 #undef execute
 #define sleep(n) ((void)(n))
+#include "../src/staging.c"
 #include "../src/install.c"
 
 enum fault { OK, REFRESH, MISSING, START, REINSTALL, REMOVE, WRONG_REMOVE };

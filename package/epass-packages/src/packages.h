@@ -67,3 +67,15 @@ int set_override(json_t *row, json_t *builtin, bool enabled);
 int refresh(void);
 int refresh_candidate(const char *pending);
 int manage(json_t *req, json_t *resp);
+
+#define SD_QUEUE SD "/.jobs"
+#define SD_LOCK "/var/run/sdmount.lock"
+#define WORKDIR 192
+bool job_id(const char *s);
+bool boot_id(char boot[38]);
+int free_space(const char *root, uint64_t bytes, bool sd);
+int job_workspace(json_t *req, char work[WORKDIR]);
+int prepare_job(json_t *req, json_t *resp);
+int discard_job(json_t *req);
+int clean_stage(json_t *req);
+void recover_jobs(bool boot);

@@ -21,9 +21,11 @@ send() {
 }
 prepare() {
     job=$(tr -d '-' </proc/sys/kernel/random/uuid|tr -d '\n')
-    stage=/overlay/persist/packages/jobs/$job
-    send prepare
-    echo
+    stage=/sd/.epass/packages/.jobs/$job
+    result=$(send prepare)
+    echo "$result"
+    test "$result" = "{\"stage\":\"$stage/image.eppk\"}" || return 1
+    test ! -e "/overlay/persist/packages/jobs/$job/image.eppk" || return 1
     cp /pkg$1/epass-sd-trial-1-r$1.eppk "$stage/image.eppk"
 }
 commit() {
@@ -61,6 +63,8 @@ test_all() {
     prepare 2 || return 1
     commit remove 0 || return 1
     test ! -e /sd/.epass/packages/app/sd_trial/sd_trial || return 1
+    . /sd-space
+    space_cases || return 1
     echo FAT32_MANAGER_PASSED
 }
 test_all || { echo FAILED; tail -20 /run/epass-packages/jobs.log; }

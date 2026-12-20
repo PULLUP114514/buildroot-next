@@ -1,0 +1,89 @@
+# Extra cases for sd-init. The two block devices are private QEMU images.
+available() { df -k "$1" | awk 'END { print $4 }'; }
+limit() {
+    rm -f "$1/fill"
+    sync
+    blocks=$(( $(available "$1") - $2 * 1024 ))
+    test "$blocks" -gt 0 || return 1
+    dd if=/dev/zero of="$1/fill" bs=1024 count="$blocks" 2>/dev/null || return 1
+    sync
+    echo "limit $1 $2 MiB, $(available "$1") KiB free"
+}
+wait_job() {
+    for n in $(seq 1 300); do
+        result=$(send poll)
+        case "$result" in *'"pending":false'*) break;; esac
+        sleep 0.1
+    done
+    echo "$result"
+    echo "$result"|grep -q "\"error\":$1[,}]" || return 1
+    test ! -e "/sd/.epass/packages/.jobs/$job" || return 1
+    test ! -e "/overlay/persist/packages/jobs/$job/image.eppk"
+}
+run_job() {
+    verb=$1
+    revision=$2
+    expected=$3
+    src=epass-sd-trial-1-r$revision.eppk
+    job=$(tr -d '\n-' </proc/sys/kernel/random/uuid)
+    before=$(available /overlay)
+    if test "$verb" = local; then
+        $pkg local "$job" sd install "/sd/packages/$src" || return 1
+    else
+        stage=/sd/.epass/packages/.jobs/$job
+        bytes=$(stat -c %s "/pkg$revision/$src")
+        result=$($pkg manage "{\"action\":\"prepare\",\"storage\":\"sd\",\"job\":\"$job\",\"bytes\":$bytes}")
+        echo "$result"
+        test "$result" = "{\"stage\":\"$stage/image.eppk\"}" || return 1
+        cp "/pkg$revision/$src" "$stage/image.eppk" || return 1
+        send install | grep -q '"pending":true' || return 1
+    fi
+    wait_job "$expected" || return 1
+    used=$(( before - $(available /overlay) ))
+    echo "case=$verb r$revision expected=$expected NAND delta=$used KiB SD free=$(available /sd) KiB"
+    test "$used" -le 128 || return 1
+    if test "$expected" = 0; then
+        /sd/.epass/packages/app/sd_trial/sd_trial || return 1
+        echo "$(cat /digest$revision)  /sd/.epass/packages/app/sd_trial/payload" | sha256sum -c - || return 1
+        job=$(tr -d '\n-' </proc/sys/kernel/random/uuid)
+        $pkg local "$job" sd remove sd_trial || return 1
+        wait_job 0 || return 1
+    fi
+    test ! -e /sd/.epass/packages/app/sd_trial/sd_trial
+}
+space_cases() {
+    # No failed mount check may create a job on this card.
+    job=$(tr -d '\n-' </proc/sys/kernel/random/uuid)
+    $pkg manage "{\"action\":\"prepare\",\"job\":\"$job\",\"storage\":\"sd\",\"mount\":123}" |
+        grep -q '"error":116' || return 1
+    test ! -e "/sd/.epass/packages/.jobs/$job" || return 1
+    prepare 1 || return 1
+    mkdir "$stage/extract-ab1234" "$stage/simulate-de1234" || return 1
+    echo part > "$stage/.epass-usb-0123456789abcdef"
+    send discard | grep -q '^{}$' || return 1
+    test ! -e "$stage" && test ! -e "/overlay/persist/packages/jobs/$job" || return 1
+    prepare 1 || return 1
+    $pkg boot || return 1
+    test ! -e "$stage" && test ! -e "/overlay/persist/packages/jobs/$job" || return 1
+    mkdir -p /sd/packages || return 1
+    cp /pkg3/*.eppk /pkg4/*.eppk /sd/packages/ || return 1
+    for free in 60 5; do
+        for entry in local staged; do
+            for revision in 3 4; do
+                limit /overlay "$free" || return 1
+                run_job "$entry" "$revision" 0 || return 1
+            done
+        done
+    done
+    limit /overlay 60 || return 1
+    umount /sd && attach c || return 1
+    mkdir -p /sd/packages || return 1
+    cp /pkg4/*.eppk /sd/packages/ || return 1
+    limit /sd 10 || return 1
+    for entry in local staged; do
+        run_job "$entry" 4 28 || return 1
+        test "$(available /sd)" -ge 5120 || return 1
+        test ! -e /sd/.epass/packages/.pending-sd_trial || return 1
+    done
+    echo SPACE_CASES_PASSED
+}
