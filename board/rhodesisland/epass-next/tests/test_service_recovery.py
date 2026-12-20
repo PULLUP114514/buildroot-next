@@ -1,4 +1,5 @@
 """Run in a disposable tree with BusyBox and an optional unpacked epassctl source."""
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -123,6 +124,17 @@ exit "$CODE"''')
         self.assertEqual(self.call(svc, 'supervise'), 1)
         self.assertEqual(os.readlink(link), 'published')
         self.assertFalse((self.base / 'initialized').exists())
+
+    def test_file_service_control_while_singleton_is_held(self):
+        # Model the lock held by the live epnfiles process. The init script
+        # must still be able to check a running instance and request a stop.
+        svc = self.script('S98epnfiles')
+        with (self.base / 'run/epnfiles.lock').open('w') as singleton:
+            fcntl.flock(singleton, fcntl.LOCK_EX)
+            self.assertEqual(self.call(svc, 'start'), 0)
+            self.assertIn('S98epnfiles', (self.base / 'ssd').read_text())
+            self.command('bin/start-stop-daemon', 'exit 1')
+            self.assertEqual(self.call(svc, 'stop'), 0)
 
     def test_late_daemons(self):
         for script, command in [('S98epnfiles', 'epnfiles'), ('S99usbaio', 'usb_aio_handler')]:

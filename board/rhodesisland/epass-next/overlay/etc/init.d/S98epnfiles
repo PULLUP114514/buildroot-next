@@ -8,7 +8,9 @@ if [ "$1" = await ]; then
     exec "$daemon"
 fi
 
-exec 9>/var/run/epnfiles.lock || exit 1
+# epnfiles holds epnfiles.lock for its lifetime. Stop must be able to
+# signal it before that lock is released.
+exec 9>/var/run/epnfiles-service.lock || exit 1
 flock -x 9 || exit 1
 running() {
     start-stop-daemon -K -q -t -p "$pidfile" -n S98epnfiles ||
