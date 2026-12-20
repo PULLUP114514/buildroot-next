@@ -103,6 +103,10 @@ class BuildTests(unittest.TestCase):
         checksum = sum(struct.unpack("<256I", spl)) & 0xFFFFFFFF
         struct.pack_into("<I", spl, 12, checksum)
         (self.images / "srgnboot.bin").write_bytes(spl)
+        (self.images / "uopbridge").mkdir()
+        spl[-1] = 1
+        struct.pack_into("<I", spl, 12, (checksum + (1 << 24)) & 0xffffffff)
+        (self.images / "uopbridge/d1s-recovery-spl.bin").write_bytes(spl)
         self.write_app(builder.project_version(self.revision))
         self.args = SimpleNamespace(source=self.source, images=self.images, sdk=self.sdk,
                                     sdk_lock=self.sdk_lock, cmake="/private/bin/cmake",
@@ -120,6 +124,7 @@ class BuildTests(unittest.TestCase):
         if embed:
             desc += (self.images / "srgnboot.bin").read_bytes()
             desc += (self.images / "ch32-touch.bin").read_bytes()
+            desc += (self.images / "uopbridge/d1s-recovery-spl.bin").read_bytes()
         (self.work / "epass_bmc.bin").write_bytes(firmware(desc))
 
     def lock_source(self):
@@ -384,6 +389,7 @@ show:
                          {0: "bootloader.bin", 0x8000: "partition-table.bin", 0xF000: "ota_data_initial.bin",
                           0x20000: "epass_bmc.bin"})
         self.assertEqual(layout["write_flash_args"], self.layout["write_flash_args"])
+        self.assertEqual(manifest["recovery_spl_sha256"], sha(self.args.uopbridge_image.read_bytes()))
         self.assertEqual(manifest["srgnboot_sha256"], sha(self.args.srgnboot_image.read_bytes()))
         self.assertNotIn("d1s_spl.bin", layout["flash_files"].values())
 
@@ -426,6 +432,40 @@ show:
                 self.write_layout()
                 with self.assertRaises(ValueError):
                     builder.install(self.args)
+
+    def test_recovery_rebuild_invalidates_bmc(self):
+        makefile = self.root / "Makefile"
+        makefile.write_text(f"""BR2_PACKAGE_EPASS_BMC_FIRMWARE = y
+EPASS_BMC_FIRMWARE_TARGET_BUILD = built
+include {PACKAGE}/epass-bmc-firmware.mk
+UOPBRIDGE_TARGET_INSTALL_IMAGES = recovery
+SRGNBOOT_TARGET_INSTALL_IMAGES = normal
+CH32_TOUCH_FIRMWARE_TARGET_INSTALL_IMAGES = touch
+built:
+	@echo rebuild
+	@touch built
+""")
+        files = [self.root / name for name in ("recovery", "normal", "touch", "built")]
+        for file in files:
+            file.touch()
+            os.utime(file, (12345, 12345))
+        def run():
+            return subprocess.check_output(["make", "-s", "-j2", "built"], cwd=self.root, text=True)
+        self.assertEqual(run(), "")
+        for file in files[:-1]:
+            os.utime(self.root / "built", (12345, 12345))
+            os.utime(file, (12346, 12346))
+            self.assertEqual(run(), "rebuild\n")
+            self.assertEqual(run(), "")
+            os.utime(file, (12345, 12345))
+
+    def test_recovery_corruption_rejected_before_install(self):
+        original = self.args.uopbridge_image.read_bytes()
+        for data in (b"", original[:-1], original[:-1] + b"X"):
+            self.args.uopbridge_image.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "recovery SPL"):
+                builder.install(self.args)
+            self.assertFalse((self.images / "esp/manifest.json").exists())
 
     def test_invalid_spl_rejected(self):
         self.args.srgnboot_image.write_bytes(b"not a sunxi SPL")

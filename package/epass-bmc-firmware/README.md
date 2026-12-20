@@ -23,7 +23,9 @@ BMC 固件包依赖 `uopbridge`，并嵌入其生成的
 `output/images/uopbridge/d1s-recovery-spl.bin`。桥源码由 [uopbridge 配方](../uopbridge/uopbridge.mk) 锁定，
 救援首级内嵌的 `bridge-srgncity.bin` 同时安装在这个输出目录，供主机从 FEL 加载。
 修改桥接或救援源码后，先执行 `make uopbridge-rebuild`，再执行
-`make epass-bmc-firmware-rebuild`。
+`make epass-bmc-firmware`。恢复桥、正常首级或触摸固件重新安装后，
+下一次构建 BMC 会重新嵌入镜像。安装和整包发布均核对救援首级的头部、校验和与应用内的实际内容。
+旧版清单缺少 `recovery_spl_sha256` 时，先执行一次 `make epass-bmc-firmware-rebuild`。
 
 ## 源码与维护
 
