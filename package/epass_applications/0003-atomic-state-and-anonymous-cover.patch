@@ -1,0 +1,347 @@
+Subject: [PATCH] Save bookmarks and scores atomically and keep embedded covers anonymous
+
+diff --git a/applications/classic_games/src/main.c b/applications/classic_games/src/main.c
+index a2fd813..f670f6d 100644
+--- a/applications/classic_games/src/main.c
++++ b/applications/classic_games/src/main.c
+@@ -6,6 +6,8 @@
+ #include <limits.h>
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
+ #include <string.h>
+
+ typedef struct {
+@@ -36,12 +38,23 @@ static void load_scores(int scores[CG_GAME_COUNT])
+
+ static void save_scores(const int scores[CG_GAME_COUNT])
+ {
+-    char path[PATH_MAX];
++    char path[PATH_MAX], temp[PATH_MAX + 16];
+     if(!epass_data_path(path, sizeof(path), "scores")) return;
+-    FILE *f = fopen(path, "w");
+-    if(!f) return;
+-    for(int i = 0; i < CG_GAME_COUNT; i++) fprintf(f, "%d\n", scores[i]);
+-    fclose(f);
++    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
++    int fd = mkstemp(temp);
++    if(fd < 0) { perror("scores"); return; }
++    FILE *f = fdopen(fd, "w");
++    bool ok = f != NULL;
++    if(f) {
++        for(int i = 0; ok && i < CG_GAME_COUNT; i++)
++            ok = fprintf(f, "%d\n", scores[i]) > 0;
++        ok = ok && !fflush(f) && !fsync(fd);
++        if(fclose(f)) ok = false;
++    } else close(fd);
++    if(!ok || rename(temp, path)) {
++        perror("save scores");
++        unlink(temp);
++    }
+ }
+
+ static void draw_game_icon(const cg_theme_t *t, game_framebuffer_t *fb,
+diff --git a/applications/ebook_reader/src/main.c b/applications/ebook_reader/src/main.c
+index 2e6cfc8..e6ef302 100644
+--- a/applications/ebook_reader/src/main.c
++++ b/applications/ebook_reader/src/main.c
+@@ -23,7 +23,8 @@ static void tick(void)
+ static void destroy(void)
+ {
+     if(!ui) return;
+-    ebook_ui_save_position(ui);
++    if(!ebook_ui_should_exit(ui) && !ebook_ui_save_position(ui))
++        fprintf(stderr, "ebook: failed to save progress on shutdown\n");
+     ebook_ui_destroy(ui);
+ }
+
+diff --git a/applications/ebook_reader/src/reader/reader.c b/applications/ebook_reader/src/reader/reader.c
+index 21cdb6a..9cbfe02 100644
+--- a/applications/ebook_reader/src/reader/reader.c
++++ b/applications/ebook_reader/src/reader/reader.c
+@@ -366,9 +366,15 @@ bool ebook_state_save(const ebook_document_t *doc, const ebook_state_t *state)
+     char path[384], temp[400];
+     FILE *fp;
+     if(!state_path(doc, path)) return false;
+-    snprintf(temp, sizeof(temp), "%s.tmp", path);
+-    fp = fopen(temp, "w");
+-    if(!fp) return false;
++    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
++    int fd = mkstemp(temp);
++    if(fd < 0) return false;
++    fp = fdopen(fd, "w");
++    if(!fp) {
++        close(fd);
++        unlink(temp);
++        return false;
++    }
+     bool ok = fprintf(fp,
+         "version=1\nfile_size=%llu\nposition=%zu\nfont_px=%d\nbrightness=%d\n",
+         (unsigned long long)doc->source_size, state->position, state->font_px,
+@@ -376,9 +382,10 @@ bool ebook_state_save(const ebook_document_t *doc, const ebook_state_t *state)
+     for(int i = 0; ok && i < state->bookmark_count; i++)
+         ok = fprintf(fp, "bookmark=%zu|%s\n", state->bookmarks[i].offset,
+                      state->bookmarks[i].summary) > 0;
+-    ok = ok && fflush(fp) == 0;
++    ok = ok && fflush(fp) == 0 && fsync(fd) == 0;
+     if(fclose(fp) != 0) ok = false;
+-    if(ok) ok = rename(temp, path) == 0; else unlink(temp);
++    if(ok) ok = rename(temp, path) == 0;
++    if(!ok) unlink(temp);
+     return ok;
+ }
+
+diff --git a/applications/ebook_reader/src/ui/ui.c b/applications/ebook_reader/src/ui/ui.c
+index 4fde23e..ed43b9a 100644
+--- a/applications/ebook_reader/src/ui/ui.c
++++ b/applications/ebook_reader/src/ui/ui.c
+@@ -17,7 +17,8 @@ typedef enum {
+     VIEW_BOOKMARK_DELETE,
+     VIEW_BRIGHTNESS,
+     VIEW_FONT,
+-    VIEW_EXIT_CONFIRM
++    VIEW_EXIT_CONFIRM,
++    VIEW_SAVE_FAILED
+ } view_t;
+
+ struct ebook_ui {
+@@ -51,6 +52,7 @@ struct ebook_ui {
+     int selection;
+     size_t jump_page;
+     bool should_exit;
++    bool retry_exit;
+ };
+
+ static const char *menu_items[] = {
+@@ -358,6 +360,21 @@ static void render_exit_confirm(ebook_ui_t *ui)
+     ui->view = VIEW_EXIT_CONFIRM;
+ }
+
++static bool save_or_warn(ebook_ui_t *ui, bool exiting)
++{
++    if(ebook_ui_save_position(ui)) return true;
++    ui->retry_exit = exiting;
++    close_msgbox(ui);
++    ui->msgbox = lv_msgbox_create(NULL);
++    lv_obj_set_style_text_font(ui->msgbox, ui->ui_font, 0);
++    lv_obj_set_width(ui->msgbox, ui->platform->width - scaled(ui, 40));
++    lv_msgbox_add_title(ui->msgbox, "保存失败");
++    lv_msgbox_add_text(ui->msgbox, "进度和书签仍在内存中，请检查存储空间。轻触重试，长按返回阅读。");
++    lv_label_set_text(ui->status, "轻触 重试  长按 返回阅读");
++    ui->view = VIEW_SAVE_FAILED;
++    return false;
++}
++
+ static void activate_menu(ebook_ui_t *ui)
+ {
+     size_t old_offset = ui->document->pages[ui->document->current_page];
+@@ -368,8 +385,7 @@ static void activate_menu(ebook_ui_t *ui)
+         break;
+     case 1:
+         ebook_state_add_bookmark(ui->document, ui->state, old_offset);
+-        ebook_state_save(ui->document, ui->state);
+-        render_menu(ui);
++        if(save_or_warn(ui, false)) render_menu(ui);
+         break;
+     case 2:
+         ui->selection = 0;
+@@ -504,8 +520,7 @@ void ebook_ui_tick(ebook_ui_t *ui)
+             if(ui->selection >= ui->state->bookmark_count)
+                 ui->selection = ui->state->bookmark_count - 1;
+             if(ui->selection < 0) ui->selection = 0;
+-            ebook_state_save(ui->document, ui->state);
+-            render_bookmarks(ui, true);
++            if(save_or_warn(ui, false)) render_bookmarks(ui, true);
+         } else if(action == MEDIA_HOLD) {
+             render_menu(ui);
+         }
+@@ -515,15 +530,13 @@ void ebook_ui_tick(ebook_ui_t *ui)
+         else if(action == MEDIA_UP && ui->state->brightness < 9)
+             ui->state->brightness++;
+         else if(action == MEDIA_TAP || action == MEDIA_HOLD) {
+-            ebook_state_save(ui->document, ui->state);
+-            render_menu(ui);
++            if(save_or_warn(ui, false)) render_menu(ui);
+             return;
+         } else {
+             return;
+         }
+         ebook_platform_set_brightness(ui->state->brightness);
+-        ebook_state_save(ui->document, ui->state);
+-        update_brightness(ui);
++        if(save_or_warn(ui, false)) update_brightness(ui);
+     } else if(ui->view == VIEW_FONT) {
+         int size = EBOOK_FONT_MIN + lv_roller_get_selected(ui->roller);
+         if(action == MEDIA_TAP || action == MEDIA_HOLD) {
+@@ -533,7 +546,7 @@ void ebook_ui_tick(ebook_ui_t *ui)
+                     lv_label_set_text(ui->status, "无法应用字号，已保留原字号");
+                     return;
+                 }
+-                ebook_state_save(ui->document, ui->state);
++                if(!save_or_warn(ui, false)) return;
+             }
+             render_menu(ui);
+         } else if(action == MEDIA_UP || action == MEDIA_DOWN) {
+@@ -552,9 +565,12 @@ void ebook_ui_tick(ebook_ui_t *ui)
+             lv_roller_set_selected(ui->roller, next - EBOOK_FONT_MIN, LV_ANIM_OFF);
+             lv_label_set_text(ui->status, "上下滑选择　轻触或长按应用");
+         }
+-    } else if(ui->view == VIEW_EXIT_CONFIRM) {
++    } else if(ui->view == VIEW_EXIT_CONFIRM || ui->view == VIEW_SAVE_FAILED) {
+         if(action == MEDIA_TAP) {
+-            ui->should_exit = true;
++            bool exiting = ui->view == VIEW_EXIT_CONFIRM || ui->retry_exit;
++            if(!save_or_warn(ui, exiting)) return;
++            if(exiting) ui->should_exit = true;
++            else render_reader(ui);
+         } else if(action == MEDIA_HOLD) {
+             close_msgbox(ui);
+             render_reader(ui);
+@@ -564,11 +580,11 @@ void ebook_ui_tick(ebook_ui_t *ui)
+
+ bool ebook_ui_should_exit(const ebook_ui_t *ui) { return ui->should_exit; }
+
+-void ebook_ui_save_position(ebook_ui_t *ui)
++bool ebook_ui_save_position(ebook_ui_t *ui)
+ {
+-    if (!ui->document->page_count) return;
++    if (!ui->document->page_count) return true;
+     ui->state->position = ui->document->pages[ui->document->current_page];
+-    ebook_state_save(ui->document, ui->state);
++    return ebook_state_save(ui->document, ui->state);
+ }
+
+ void ebook_ui_destroy(ebook_ui_t *ui)
+diff --git a/applications/ebook_reader/src/ui/ui.h b/applications/ebook_reader/src/ui/ui.h
+index f8d9107..cad3a02 100644
+--- a/applications/ebook_reader/src/ui/ui.h
++++ b/applications/ebook_reader/src/ui/ui.h
+@@ -10,4 +10,4 @@ ebook_ui_t *ebook_ui_create(media_platform_t *platform, ebook_document_t *docume
+ void ebook_ui_destroy(ebook_ui_t *ui);
+ void ebook_ui_tick(ebook_ui_t *ui);
+ bool ebook_ui_should_exit(const ebook_ui_t *ui);
+-void ebook_ui_save_position(ebook_ui_t *ui);
++bool ebook_ui_save_position(ebook_ui_t *ui);
+diff --git a/applications/music_player/src/metadata.c b/applications/music_player/src/metadata.c
+index 2f80c84..a4607ac 100644
+--- a/applications/music_player/src/metadata.c
++++ b/applications/music_player/src/metadata.c
+@@ -2,6 +2,8 @@
+ #include "metadata_internal.h"
+
+ #include <dirent.h>
++#include <errno.h>
++#include <sys/mman.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -55,7 +57,7 @@ static void parse_lyrics(music_metadata_t *m, const unsigned char *p, size_t siz
+
+ static void clear_cover(music_metadata_t *m)
+ {
+-    if (m->temporary_cover && m->cover_path) unlink(m->cover_path);
++    if (m->temporary_cover) close(m->cover_fd);
+     free(m->cover_path);
+     m->cover_path = NULL;
+     m->temporary_cover = false;
+@@ -72,22 +74,23 @@ static bool save_cover(music_metadata_t *m, const unsigned char *p, size_t n)
+ {
+     const char *suffix = image_suffix(p, n);
+     if (!suffix || n > TAG_LIMIT) return false;
+-    char path[] = "/tmp/epass-cover-XXXXXX.jpg";
+-    memcpy(path + sizeof(path) - 5, suffix, 5);
+-    int fd = mkstemps(path, 4);
++    /* The decoder probes the signature. Keep no named file in tmpfs,
++     * including when the player is killed before metadata cleanup. */
++    int fd = memfd_create("epass-cover", MFD_CLOEXEC);
+     if (fd < 0) return false;
+-    FILE *f = fdopen(fd, "wb");
+-    bool ok = false;
+-    if (f) {
+-        ok = fwrite(p, 1, n, f) == n;
+-        if (fclose(f)) ok = false;
+-    } else close(fd);
+-    char *copy = ok ? strdup(path) : NULL;
+-    if (!copy) {
+-        unlink(path);
+-        return false;
++    size_t done = 0;
++    while (done < n) {
++        ssize_t written = write(fd, p + done, n - done);
++        if (written < 0 && errno == EINTR) continue;
++        if (written <= 0) { close(fd); return false; }
++        done += written;
+     }
++    char path[48];
++    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++    char *copy = strdup(path);
++    if (!copy) { close(fd); return false; }
+     clear_cover(m);
++    m->cover_fd = fd;
+     m->cover_path = copy;
+     m->temporary_cover = true;
+     return true;
+diff --git a/applications/music_player/src/metadata.h b/applications/music_player/src/metadata.h
+index 2f20989..c5915d9 100644
+--- a/applications/music_player/src/metadata.h
++++ b/applications/music_player/src/metadata.h
+@@ -18,6 +18,7 @@ typedef struct {
+     size_t lyric_count;
+     bool lyrics_timed;
+     bool temporary_cover;
++    int cover_fd;
+ } music_metadata_t;
+
+ /* Initialize to zero before the first load. Release any LVGL reference to
+diff --git a/applications/music_player/tests/test_metadata.c b/applications/music_player/tests/test_metadata.c
+index b0293bf..7f64fc8 100644
+--- a/applications/music_player/tests/test_metadata.c
++++ b/applications/music_player/tests/test_metadata.c
+@@ -9,6 +9,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
+
+ typedef struct {
+     unsigned char data[2048];
+@@ -75,19 +77,34 @@ static void test_mp3(void)
+     assert(music_metadata_lyric_index(&m, 0) == -1);
+     check_cover(&m);
+     char *old_cover = strdup(m.cover_path);
+-    assert(old_cover);
++    assert(old_cover && m.temporary_cover && !strncmp(old_cover, "/proc/self/fd/", 14));
++    struct stat before, after;
++    assert(!stat(old_cover, &before) && !before.st_nlink);
++    pid_t pid = fork();
++    assert(pid >= 0);
++    if (!pid) {
++        music_metadata_load(&m, "song.mp3");
++        check_cover(&m);
++        assert(!stat(m.cover_path, &after) && !after.st_nlink);
++        _exit(0); /* No metadata cleanup on abnormal termination. */
++    }
++    int status;
++    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+     static const char lrc[] = "\xef\xbb\xbf[ar:测试]\r\n[00:02.50][00:04]副歌\n[00:01.201]第一行\n[offset:100]";
+     write_data("song.LRC", lrc, sizeof(lrc) - 1);
+     music_metadata_load(&m, "song.mp3");
+-    assert(access(old_cover, F_OK) != 0);
++    /* File descriptor numbers can be reused when switching tracks. */
++    assert(stat(old_cover, &after) || before.st_ino != after.st_ino);
++    check_cover(&m);
+     assert(m.lyrics_timed && m.lyric_count == 3 && !strcmp(m.lyrics[0].text, "第一行"));
+     assert(music_metadata_lyric_index(&m, 1100) == -1);
+     assert(music_metadata_lyric_index(&m, 1101) == 0);
+     assert(music_metadata_lyric_index(&m, 2399) == 0);
+     assert(music_metadata_lyric_index(&m, 2400) == 1);
+     assert(music_metadata_lyric_index(&m, 3900) == 2);
+-    free(old_cover);
+     music_metadata_clear(&m);
++    assert(access(old_cover, F_OK) != 0);
++    free(old_cover);
+     unlink("song.LRC");
+     unlink("song.mp3");
+ }
