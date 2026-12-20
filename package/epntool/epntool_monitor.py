@@ -135,10 +135,11 @@ async def monitor(args):
                 tmux("split-window", "-v", "-t", session, pane_command("bmc"))
                 tmux("select-pane", "-t", f"{session}:0.0")
                 await asyncio.wait_for(asyncio.gather(*(event.wait() for event in connected.values())), 10)
-                await client.start_notify(UART_TX, receiver("app"))
-                await client.start_notify(LOG, receiver("bmc"))
+                # Set both history cursors before either stream can deliver a prefix.
                 await control(client, "uart-replay", args.timeout)
                 await control(client, "log-replay", args.timeout)
+                await client.start_notify(UART_TX, receiver("app"))
+                await client.start_notify(LOG, receiver("bmc"))
                 environment = os.environ.copy()
                 environment.pop("TMUX", None)
                 attached = await asyncio.create_subprocess_exec("tmux", "-L", session, "attach-session", "-t", session, env=environment)

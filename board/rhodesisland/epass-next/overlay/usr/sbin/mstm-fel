@@ -5,15 +5,26 @@ for nvmem in /sys/bus/nvmem/devices/*/nvmem; do
 	[ -e "$nvmem" ] || continue
 	case "$(readlink -f "$(dirname "$nvmem")/device/of_node")" in
 	*/rtc@7090000)
-		printf '\115\124\123\115' | dd of="$nvmem" bs=1 seek=28 conv=notrunc 2>/dev/null
-		value=$(dd if="$nvmem" bs=1 skip=28 count=4 2>/dev/null | od -An -tx4)
+		# RTC NVMEM accepts aligned, full 32-bit accesses only.
+		cancel() {
+			printf '\000\000\000\000' | dd of="$nvmem" bs=4 seek=7 conv=notrunc
+		}
+		trap cancel EXIT
+		trap 'exit 1' HUP INT
+		printf '\115\124\123\115' | dd of="$nvmem" bs=4 seek=7 conv=notrunc 2>/dev/null
+		value=$(dd if="$nvmem" bs=4 skip=7 count=1 2>/dev/null | od -An -tx4)
 		[ "$value" = " 4d53544d" ] || {
 			echo "mstm-fel: RTC MSTM write verification failed" >&2
 			exit 1
 		}
 		sync
 		echo "mstm-fel: restarting into FEL"
-		exec reboot
+		reboot
+		# A successful request is asynchronous. Normal shutdown terminates
+		# this process before the watchdog can undo the RTC intent.
+		sleep 30
+		echo "mstm-fel: reboot did not occur, cancelling" >&2
+		exit 1
 		;;
 	esac
 done
