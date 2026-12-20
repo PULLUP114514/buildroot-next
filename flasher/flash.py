@@ -300,7 +300,7 @@ def prepare(args):
 
 def snapshot(args, stages, directory):
     """Pin every DFU and peripheral input before entering maintenance mode."""
-    source, images = args.images, Path(directory)
+    source, images = args.images, Path(directory) / "images"
 
     def copy(path, name):
         target = images / name
@@ -317,6 +317,15 @@ def snapshot(args, stages, directory):
     if args.esp_image:
         args.esp_image = copy(args.esp_image, "esp/epass_bmc.bin")
     if args.esp_bootloader:
+        if args.initial_model is not None:
+            # ESP's NVS generator locates its virtual environment relative to the
+            # bootloader. Preserve only that tool path outside the image snapshot.
+            venv = Path("host/opt/esp-idf/venv")
+            original = args.esp_bootloader.resolve().parent.parent.parent / venv
+            if original.is_dir():
+                link = images.parent / venv
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(original, target_is_directory=True)
         for name in ("partition-table.bin", "ota_data_initial.bin"):
             sibling = args.esp_bootloader.with_name(name)
             if sibling.is_file():

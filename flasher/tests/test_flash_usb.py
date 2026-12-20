@@ -377,6 +377,27 @@ class UsbTest(unittest.TestCase):
             flash.main()
         usb.assert_not_called()
 
+    def test_snapshot_preserves_generator_but_copies_initial_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            esp = root / "source/images/esp"
+            esp.mkdir(parents=True)
+            bootloader = esp / "bootloader.bin"
+            for name in ("partition-table.bin", "ota_data_initial.bin", "bootloader.bin"):
+                (esp / name).write_bytes(b"before")
+            generator = root / "source/host/opt/esp-idf/venv/bin/python"
+            generator.parent.mkdir(parents=True)
+            generator.touch()
+            args = self.args("--no-system", "--esp", "--esp-port", "/dev/mock",
+                             "--esp-bootloader", str(bootloader), "--initial-model", "Test")
+            args.bridge_bin = self.images / "bridge.bin"
+            with patch.object(flash, "prepare"):
+                flash.snapshot(args, [], root / "snapshot")
+            self.assertTrue((args.images.parent / "host/opt/esp-idf/venv/bin/python").samefile(generator))
+            for file in esp.iterdir():
+                file.write_bytes(b"after")
+                self.assertEqual((args.images / "esp" / file.name).read_bytes(), b"before")
+
     def test_dry_run_never_connects_or_creates_workdir(self):
         with patch.object(flash.sys, "argv", ["flash.py", "--images", str(self.images), "--dry-run"]), \
                 patch.object(flash.subprocess, "run") as run:
