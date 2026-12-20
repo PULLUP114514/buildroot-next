@@ -3,5 +3,9 @@ config BR2_PACKAGE_EPASS_IME
 	depends on BR2_TOOLCHAIN_HAS_THREADS
 	select BR2_PACKAGE_LVGL
 	select BR2_PACKAGE_EPASS_FONTS
+	select BR2_PACKAGE_EPASS_IME_DATA
 	help
 	  Slider input engine and LVGL overlay for the ePass SDK.
+
+config BR2_PACKAGE_EPASS_IME_DATA
+	bool
