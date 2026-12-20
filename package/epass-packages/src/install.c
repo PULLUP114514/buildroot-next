@@ -353,7 +353,13 @@ static int worker(json_t *req, const char *status)
     put(result,"job",str(req,"job"));
     json_object_set_new(result,"pending",json_false());
     json_object_set_new(result,"error",json_integer(err));
-    if (err && !*str(result,"message")) put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
+    if (err && !*str(result,"message")) {
+        /* The local UI displays the receipt directly, without a client-side
+         * errno translation. Keep any more specific recovery instructions. */
+        if (err==ENOSPC && !strcmp(str(req,"storage"),"sd"))
+            put(result,"message","SD 卡空间不足，请清理后重试");
+        else put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
+    }
     int rc=atomic_json(status,result,true);
     if (lock>=0) close(lock);
     return rc;
