@@ -48,7 +48,8 @@
 enum { FS_STAT = 1, FS_READ, FS_WRITE, FS_LIST, FS_MKDIR, FS_REMOVE, FS_RENAME, FS_TRUNCATE,
        FS_DEVINFO, FS_RELOAD_ASSETS, FS_CREATE_EXCL, FS_OPERATOR_CATALOG = 12, FS_OPERATOR_THUMBNAIL = 13,
        FS_MATERIAL_CAPACITY = 14, FS_OPERATOR_MANAGE = 15, FS_POWER = 16, FS_PACKAGE_MANAGE = 17,
-       FS_WIFI_DISPLAY = 18, FS_SETTINGS = 19 };
+       FS_WIFI_DISPLAY = 18, FS_SETTINGS = 19, FS_BIND_UPLOAD = 20,
+       FS_COMMIT_UPLOAD = 21, FS_CANCEL_UPLOAD = 22 };
 #ifndef MENU_SOCKET
 #define MENU_SOCKET "/tmp/epass_drm_app.sock"
 #endif
@@ -456,7 +457,8 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     path[path_length] = 0;
     const uint8_t *data = input + HEADER + path_length;
     size_t data_length = length - HEADER - path_length;
-    if (op == FS_WRITE || op == FS_RENAME || op == FS_OPERATOR_MANAGE || op == FS_PACKAGE_MANAGE || op == FS_SETTINGS) {
+    if (op == FS_WRITE || op == FS_RENAME || op == FS_BIND_UPLOAD ||
+        op == FS_OPERATOR_MANAGE || op == FS_PACKAGE_MANAGE || op == FS_SETTINGS) {
         if (count != data_length) goto done;
     } else if (data_length) goto done;
     if (op == FS_READ || op == FS_LIST) {
@@ -468,7 +470,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     bool staged = upload_path(path);
     if (staged) expire_uploads(false);
     struct upload *upload = staged ? lookup_upload(path) : NULL;
-    bool file_op = (op >= FS_STAT && op <= FS_TRUNCATE) || op == FS_CREATE_EXCL;
+    bool file_op = (op >= FS_STAT && op <= FS_TRUNCATE) || op == FS_CREATE_EXCL || op == FS_BIND_UPLOAD;
     bool reading = op == FS_STAT || op == FS_LIST || op == FS_READ;
     if (file_op && !(upload && op == FS_REMOVE)) {
         error = resolve_file(path, !reading, &src);
@@ -527,8 +529,43 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         error = material_capacity(out + HEADER, &result_length);
         if (!error) result_count = result_length;
         break;
+    case FS_BIND_UPLOAD:
+        if (!staged || offset || !data_length || data_length >= sizeof(target) ||
+            memchr(data, 0, data_length)) { error = EINVAL; break; }
+        memcpy(target, data, data_length);
+        target[data_length] = 0;
+        dst.sd_mount = src.sd_mount;
+        error = resolve_file(target, true, &dst);
+        if (error) break;
+        if (src.dispimg && (error = dispimg_space(src.dir, 1))) break;
+        error = create_upload(path, src.dir, src.name);
+        if (error) break;
+        upload = lookup_upload(path);
+        if (src.dispimg && (error = dispimg_space(src.dir, 0))) {
+            cancel_upload(upload);
+            break;
+        }
+        error = bind_upload(upload, target, dst.dir);
+        if (error) { cancel_upload(upload); break; }
+        if (upload->original < 0) break;
+        status = upload->before;
+        goto stat_reply;
+    case FS_COMMIT_UPLOAD:
+    case FS_CANCEL_UPLOAD:
+        if (offset) { error = EINVAL; break; }
+        if (!upload || !upload->target) { error = ENOENT; break; }
+        if (op == FS_CANCEL_UPLOAD) { error = cancel_upload(upload); break; }
+        error = resolve_file(upload->target, true, &dst);
+        if (error) break;
+        if (dst.dispimg && (error = dispimg_space(dst.dir, 0))) {
+            cancel_upload(upload);
+            break;
+        }
+        error = commit_bound_upload(upload, dst.dir);
+        break;
     case FS_STAT:
         if (upload ? fstat(upload->file, &status) : fstatat(src.dir, src.name, &status, AT_SYMLINK_NOFOLLOW)) { error = errno; break; }
+stat_reply:
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);
         put32(out + HEADER + 16, status.st_mode);
@@ -604,11 +641,13 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         else close(fd);
         break;
     case FS_REMOVE:
-        if (upload) error = cancel_upload(upload);
+        if (upload && upload->target) error = EPERM;
+        else if (upload) error = cancel_upload(upload);
         else if (unlinkat(src.dir, src.name, 0) &&
                  (errno != EISDIR || unlinkat(src.dir, src.name, AT_REMOVEDIR))) error = errno;
         break;
     case FS_RENAME:
+        if (upload && upload->target) { error = EPERM; break; }
         if (!data_length || memchr(data, 0, data_length)) { error = EINVAL; break; }
         if (data_length >= sizeof(target)) { error = ENAMETOOLONG; break; }
         memcpy(target, data, data_length);

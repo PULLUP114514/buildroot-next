@@ -77,6 +77,23 @@ class DisplayImageQuota(unittest.TestCase):
         self.request(7, data=target.encode())
         self.assertEqual((self.root / target).read_bytes(), body)
 
+    def test_guarded_file_manager_checks_both_bind_and_commit(self):
+        target = b"dispimg/old.jpg"
+        self.quota(RESERVE)
+        self.request(20, data=target, error=errno.ENOSPC)
+        self.quota(RESERVE + 8)
+        self.request(20, data=target)
+        self.request(3, data=b"PUT")
+        self.quota(RESERVE)
+        self.request(21, error=errno.ENOSPC)
+        self.assertEqual(list(self.stage.iterdir()), [])
+        self.request(22, error=errno.ENOENT)
+        self.quota(RESERVE + 2)
+        self.request(20, data=target)
+        self.request(3, data=b"PUT", error=errno.ENOSPC)
+        self.request(21, error=errno.ENOENT)
+        self.assertEqual((self.photos / "old.jpg").read_bytes(), KEEP)
+
     def test_baseline_insufficient_even_when_the_image_itself_fits(self):
         for size in (65535, 65536, 65537):
             for free in (size - 1, size, 2 * size + 256, RESERVE):
