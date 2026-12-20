@@ -27,6 +27,45 @@ class LayoutTest(unittest.TestCase):
             cwd=self.base, timeout=10)
         self.assertEqual(result.returncode == 0, success)
 
+    def test_switch(self):
+        system = self.data / 'system'
+        current = system / 'current'
+        pending = system / 'pending'
+        self.boot()
+        for version in ('2', '3', '4', '5'):
+            with self.subTest(version=version):
+                (current / 'upper/old').write_text(version)
+                if version != '2':
+                    (pending / 'upper').mkdir(parents=True)
+                    (pending / 'upper/.hidden').write_text(version)
+                    (pending / 'work').symlink_to(self.base)
+                    if version == '5':
+                        (pending / 'rootfs-id').symlink_to(self.base / 'sentinel')
+                        (self.base / 'sentinel').write_text('safe')
+                    else:
+                        (pending / 'rootfs-id').write_text(('a' if version == '3' else version) * 64)
+                self.boot(version)
+                self.assertEqual((current / 'rootfs-id').read_text().strip(), version * 64)
+                self.assertFalse((current / 'work').is_symlink())
+                self.assertEqual(list((current / 'upper').iterdir()), [])
+                self.assertIn(version, [f.read_text() for f in system.glob('retired/*/layer/upper/old')])
+                if version != '2':
+                    self.assertIn(version, [f.read_text() for f in system.glob(
+                        'retired/pending.*/layer/upper/.hidden')])
+                (current / 'upper/user').touch()
+                self.boot(version)
+                self.assertTrue((current / 'upper/user').exists())
+        self.assertEqual((self.base / 'sentinel').read_text(), 'safe')
+
+    def test_interrupted_switch(self):
+        pending = self.data / 'system/pending'
+        (pending / 'upper').mkdir(parents=True)
+        (pending / 'work').mkdir()
+        (pending / 'rootfs-id').write_text('2' * 64)
+        self.boot('2')
+        self.assertFalse(pending.exists())
+        self.assertTrue((self.data / 'system/current/upper').is_dir())
+
     def test_merge(self):
         paths = [('root', 'home'), ('assets', 'assets'), ('dispimg', 'dispimg')]
         for old, new in paths:

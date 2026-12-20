@@ -8,6 +8,10 @@
 
 首次迁移时，若主目录、素材或扩列图的目标目录已存在，系统会逐层迁入互不冲突的文件，包含隐藏文件。遇到同名文件时沿用持久目录的版本，旧件留在 `/overlay/system/retired/legacy/upper/` 下对应目录。可先导出旧件再手动选择。应用目录仍按整包迁移，避免混用不同版本。已经隔离的旧目录不会自动再次合并。
 
+## 更换系统版本
+
+换版时只使用全新创建的可写层。若发现中断留下的 `system/pending`，会将它移入 `/overlay/system/retired/pending.<随机后缀>/layer/`，即使版本号相同也保留现场。正常同版启动仍使用当前层。可先导出隔离目录，确认不需要后再回收空间。
+
 ## 回归测试
 
 将 `DRM_SRC` 设为已应用 Buildroot 补丁的主界面源码根目录，从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。

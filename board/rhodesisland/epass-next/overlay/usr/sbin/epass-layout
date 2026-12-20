@@ -6,7 +6,7 @@ builtin=$3
 case "$id" in ''|*[!a-f0-9]*) exit 1;; esac
 [ "${#id}" = 64 ]
 cd "$data"
-for d in system persist packages upper work; do [ ! -L "$d" ]; done
+for d in system system/current system/current/upper system/current/work system/current/rootfs-id persist packages upper work; do [ ! -L "$d" ]; done
 if [ -f system/current/upper/.factory_reset ] || [ -f upper/.factory_reset ]; then
     touch .resetting
     sync
@@ -90,9 +90,15 @@ if [ -d current ]; then
     fi
 fi
 
-# pending contains only an empty overlay. Its durable identity and current's
-# presence distinguish the two sides of a power loss between the renames.
-mkdir -p pending/upper pending/work
+# Even a matching pending ID does not establish that its layer is empty.
+# Preserve any interrupted candidate (including whiteouts and xattrs)
+# without following its entries, then create fresh directories.
+if [ -e pending ]; then
+    retired=$(mktemp -d "retired/pending.XXXXXX")
+    mv pending "$retired/layer"
+    sync
+fi
+mkdir pending pending/upper pending/work
 echo "$id" > pending/rootfs-id
 sync
 if [ -d current ]; then
