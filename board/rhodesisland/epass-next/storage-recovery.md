@@ -12,6 +12,10 @@
 
 换版时只使用全新创建的可写层。若发现中断留下的 `system/pending`，会将它移入 `/overlay/system/retired/pending.<随机后缀>/layer/`，即使版本号相同也保留现场。正常同版启动仍使用当前层。可先导出隔离目录，确认不需要后再回收空间。
 
+## 启动时挂载点异常
+
+若同版可写层把挂载目录替换成链接，或绑定后的目录与对应持久目录不一致，系统会停止进入主界面并记录异常路径。进入救援后请先备份持久数据，检查当前可写层中的对应目录。不要为恢复挂载而格式化数据盘。
+
 ## 回归测试
 
 将 `DRM_SRC` 设为已应用 Buildroot 补丁的主界面源码根目录，从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。
