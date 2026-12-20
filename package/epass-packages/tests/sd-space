@@ -11,14 +11,59 @@ limit() {
 }
 wait_job() {
     for n in $(seq 1 300); do
-        result=$(send poll)
+        result=$(send poll "${2:-sd}")
         case "$result" in *'"pending":false'*) break;; esac
         sleep 0.1
     done
     echo "$result"
+    echo "$result"|grep -q '"pending":false' || return 1
     echo "$result"|grep -q "\"error\":$1[,}]" || return 1
     test ! -e "/sd/.epass/packages/.jobs/$job" || return 1
     test ! -e "/overlay/persist/packages/jobs/$job/image.eppk"
+}
+nand_cases() {
+    # A NAND request must still use the original queue and support repair.
+    entry=/overlay/packages/app/sd_trial/sd_trial
+    for action in install repair remove; do
+        job=$(tr -d '\n-' </proc/sys/kernel/random/uuid)
+        image=/overlay/persist/packages/jobs/$job/image.eppk
+        result=$(send prepare nand)
+        test "$result" = "{\"stage\":\"$image\"}" || return 1
+        test ! -e "/sd/.epass/packages/.jobs/$job" || return 1
+        if test "$action" != remove; then
+            cp /pkg1/*.eppk "$image" || return 1
+        fi
+        send "$action" nand | grep -q '"pending":true' || return 1
+        wait_job 0 nand || return 1
+        case "$action" in
+            install) "$entry" && rm "$entry" || return 1;;
+            repair) "$entry" || return 1;;
+            remove) test ! -e "$entry" || return 1;;
+        esac
+    done
+    echo NAND_CASES_PASSED
+}
+failed_upgrade() {
+    # The small revision fits, but unpacking r4 with only 10 MiB free must
+    # fail before either the installed tree or the package database changes.
+    root=/sd/.epass/packages
+    prepare 1 || return 1
+    send install | grep -q '"pending":true' || return 1
+    wait_job 0 || return 1
+    sha256sum "$root/app/sd_trial/sd_trial" "$root/lib/apk/db/installed" > /original.sha256 || return 1
+    prepare 4 || return 1
+    send install | grep -q '"pending":true' || return 1
+    wait_job 28 || return 1
+    sha256sum -c /original.sha256 || return 1
+    "$root/app/sd_trial/sd_trial" || return 1
+    test ! -e "$root/.pending-sd_trial" || return 1
+    $pkg refresh || return 1
+    grep -q '"version":"1-r1".*"path":"/sd/.epass/packages/app/sd_trial"' /run/epass-packages/catalog.json || return 1
+    job=$(tr -d '\n-' </proc/sys/kernel/random/uuid)
+    $pkg local "$job" sd remove sd_trial || return 1
+    wait_job 0 || return 1
+    test ! -e "$root/app/sd_trial/sd_trial" || return 1
+    echo FAILED_UPGRADE_PRESERVED
 }
 run_job() {
     verb=$1
@@ -76,6 +121,7 @@ space_cases() {
         done
     done
     limit /overlay 60 || return 1
+    nand_cases || return 1
     umount /sd && attach c || return 1
     mkdir -p /sd/packages || return 1
     cp /pkg4/*.eppk /sd/packages/ || return 1
@@ -85,5 +131,6 @@ space_cases() {
         test "$(available /sd)" -ge 5120 || return 1
         test ! -e /sd/.epass/packages/.pending-sd_trial || return 1
     done
+    failed_upgrade || return 1
     echo SPACE_CASES_PASSED
 }

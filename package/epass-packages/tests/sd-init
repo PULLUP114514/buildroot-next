@@ -17,7 +17,7 @@ attach() {
 }
 pkg=/rom/usr/bin/epass-packages
 send() {
-    $pkg manage "{\"action\":\"$1\",\"job\":\"$job\",\"storage\":\"sd\",\"id\":\"sd_trial\"}"
+    $pkg manage "{\"action\":\"$1\",\"job\":\"$job\",\"storage\":\"${2:-sd}\",\"id\":\"sd_trial\"}"
 }
 prepare() {
     job=$(tr -d '-' </proc/sys/kernel/random/uuid|tr -d '\n')
