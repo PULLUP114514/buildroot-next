@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import struct
 import unittest
@@ -7,7 +8,7 @@ import tempfile
 import shutil
 import subprocess
 import types
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import zlib
 from pathlib import Path
 
@@ -313,10 +314,63 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                     await ota.run(args)
                 transaction.assert_not_called()
 
+    async def test_previous_bmc_stage_is_never_inherited_by_nand_only(self):
+        for states, result in [([False, False], ['ota', 'ota-finish']),
+                               ([True, False, False], ['ota-abort', 'ota', 'ota-finish']),
+                               ([True, True], ['ota-abort']), ([False, True], ['ota'])]:
+            with self.subTest(states=states):
+                events = []
+                uploader = ota.Uploader(None)
+                async def control(command):
+                    if command == 'ota-status':
+                        return f'bmc_staged={int(states.pop(0))} bmc_committed=0'
+                    events.append(command)
+                uploader.control = control
+                uploader.wait_stage = AsyncMock()
+                uploader.upload = AsyncMock()
+                operation = ota.update_transaction(uploader, types.SimpleNamespace(boot=False), [(b'fit', 1)])
+                if 'ota-finish' in result:
+                    await operation
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await operation
+                self.assertEqual(events, result)
+                self.assertFalse(states)
+
+    async def test_combination_reply_binds_session_and_digest(self):
+        for capable in (False, True):
+            uploader = ota.HttpUploader('http://192.0.2.1', 'test')
+            self.addCleanup(uploader.close)
+            events = []
+            async def request(method, path, body=None):
+                self.assertEqual(path, '/v1/control')
+                events.append(body.decode())
+                return b'OK ota-bmc: ESP_OK combine=1' if capable else b'OK ota-bmc: ESP_OK'
+            uploader.request = request
+            uploader.upload = AsyncMock(return_value=99)
+            uploader.wait_stage = AsyncMock()
+            await ota.update_transaction(uploader, types.SimpleNamespace(boot=False),
+                                         [(b'bmc', 7), (b'boot', 1), (b'sbi', 3)])
+            command = 'ota-combine 00000063 5 ' + hashlib.sha256(b'bmc').hexdigest() if capable else 'ota'
+            self.assertEqual(events, ['ota-bmc', command, 'ota-finish'])
+
+    async def test_http_stage_flags_are_required(self):
+        uploader = ota.HttpUploader('http://192.0.2.1', 'test')
+        self.addCleanup(uploader.close)
+        for bad in (b'{}', b'{"staged":0,"committed":false}', b'{"staged":true,"committed":true}'):
+            uploader.request = AsyncMock(return_value=bad)
+            with self.assertRaises(RuntimeError):
+                await uploader.bmc_staged()
+        uploader.request = AsyncMock(return_value=b'{"staged":true,"committed":false}')
+        self.assertTrue(await uploader.bmc_staged())
+
     async def test_opensbi_only_transaction_success_and_failure(self):
         for fail in (False, True):
             events = []
             class Updater:
+                async def bmc_staged(self):
+                    return False
+
                 async def control(self, command):
                     events.append(command)
                 async def wait_stage(self, stage):
@@ -382,6 +436,9 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         class Updater:
+            async def bmc_staged(self):
+                return False
+
             def __init__(self, *args):
                 pass
 
