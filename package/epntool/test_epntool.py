@@ -143,7 +143,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(options.esp_image, self.images / "esp/epass_bmc.bin")
         self.assertFalse(options.system or options.boot_logo or options.esp_bootloader)
         self.assertFalse(options.factory or options.scrub or options.wipe)
-        self.assertIn("--clear-ota-pending", usb.esp_command(options))
+        self.assertNotIn("--clear-ota-pending", usb.esp_command(options))
         with contextlib.redirect_stdout(io.StringIO()), patch.object(epntool, "flash_target") as probe:
             asyncio.run(epntool.flash(self.args("flash", "--via", "usb", "--only", "bmc",
                                                "--no-bmc-bl", "--dry-run")))
@@ -155,6 +155,10 @@ class CommandTest(unittest.TestCase):
             with self.subTest(targets=targets):
                 options, stages = epntool.flash_options(self.args("flash", "--only", *targets), self.images, usb)
                 self.assertEqual(stages, [("boot", "boot.itb")] if "boot" in targets else [])
+                options.usb_location = "1-2"
+                command = usb.esp_command(options)
+                self.assertNotIn("--clear-ota-pending", command)
+                self.assertIn("--usb-location", command)
                 self.assertEqual(bool(options.boot_logo), "logo" in targets)
                 self.assertEqual(options.esp_bootloader, self.images / "esp/bootloader.bin")
                 self.assertTrue(options.esp)
@@ -229,7 +233,7 @@ class CommandTest(unittest.TestCase):
         with patch.object(epntool, "backend", return_value=usb), patch.object(epntool, "need_tools"), \
                 patch.object(epntool, "flash_target", return_value=(port, False)), \
                 patch.object(epntool, "wait_flash_usb", new_callable=AsyncMock), \
-                patch.object(usb, "flash_usb", side_effect=[RuntimeError("DFU failed"), port]), \
+                patch.object(usb, "flash_usb", side_effect=[RuntimeError("DFU failed"), port, port]), \
                 patch.object(usb, "wait_ram_bridge", return_value=True) as wait, \
                 patch.object(usb, "finish_fel") as finish, patch.object(usb, "flash_peripherals") as write:
             with self.assertRaisesRegex(RuntimeError, "DFU failed"):
@@ -237,6 +241,8 @@ class CommandTest(unittest.TestCase):
             wait.assert_not_called()
             finish.assert_not_called()
             asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            self.assertFalse(finish.call_args.kwargs["nand_recovery"])
+            asyncio.run(epntool.flash(self.args("flash", "--no-logo")))
             self.assertTrue(finish.call_args.kwargs["nand_recovery"])
             write.assert_not_called()
 

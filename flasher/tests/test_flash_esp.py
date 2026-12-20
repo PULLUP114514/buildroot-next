@@ -77,6 +77,13 @@ class PendingTest(unittest.TestCase):
             call(6), call(2, bytes(expected[4128:4132]), addr=0xa020, addr_len=24)])
         self.assertEqual(read.call_args_list, [call(esp, 0x9000, 0x6000, no_progress=True)] * 3)
 
+    def test_partition_marker_is_recognized_after_full_recovery(self):
+        for mask in range(8):
+            entry = nvs_item(7, b"pending", 0x80 | mask)
+            self.assertIsNotNone(flash_esp.pending_word(nvs_page(self.namespace, entry)))
+        with self.assertRaises(ValueError):
+            flash_esp.pending_word(nvs_page(self.namespace, nvs_item(7, b"pending", 0x88)))
+
     def test_missing_zero_or_erased_is_already_clear(self):
         page = nvs_page(self.namespace, self.pending)
         page[32] &= ~8

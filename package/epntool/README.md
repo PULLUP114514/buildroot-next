@@ -133,9 +133,9 @@ USB 控制请求切至 FEL。FEL 注入和齿轮救援首级启动的是同一�
 
 配套的 uopbridge 在第一次 FEL 时预装，srgnboot 校验长度、入口标识和 SHA-256 后在 DFU 结束时进入桥接。主机在原物理端口核对桥和 CDC。没有维护入口的旧桥在组合刷写时仍通过 FEL 加载。
 
-USB 刷写固件后，工具自动处理上次 OTA 留下的 `ota_pending`。更新 BMC 或同时刷写 NAND 和开机图时，工具在回读校验成功后、复位前检查 BMC 的 `app_ota/pending`。只刷 NAND 时先尝试正常启动，连续两次结束维护后设备仍在配套 USB 桥上才连接 ESP 检查。缺少配套桥时，单刷 NAND 沿用直接启动流程，无法自动清理挂起标志。
+USB 仅在完整刷写 opensbi、boot 和 rootfs 后处理上次 OTA 留下的 `ota_pending`。若还选择了 BMC 或开机图，工具在回读校验成功后、复位前检查 BMC 的 `app_ota/pending`。只刷 NAND 时先尝试正常启动，连续两次结束维护后设备仍在配套 USB 桥上才连接 ESP 检查。缺少配套桥时，单刷 NAND 沿用直接启动流程，无法自动清理挂起标志。
 
-只有标志置位时才删除该键，随后回读整个 NVS 核对其他内容。仅刷开机图、普通 USB 启动和 `--dry-run` 均不会触发清理。若此前 OTA 中断，请在本次刷写中选齐受影响的系统分区。
+只有标志置位时才删除该键，随后回读整个 NVS 核对其他内容。仅刷 BMC、开机图或部分 NAND、普通 USB 启动和 `--dry-run` 均不会触发清理。若仍处于救援状态，请完整刷写三个系统分区，或通过无线升级修复 `ota-status` 报告的全部目标。
 桥接 CDC 串口可用 `--port` 指定。同一 USB 端口重新枚举出 MTP、APP、FIDO、
 Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。需要回读 NAND 镜像时，
 进入 APP USB 模式后运行 `epntool verify`。从桥切换到 FEL 依赖 BMC 预置 FEL。

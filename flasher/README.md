@@ -35,9 +35,9 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 可加 `--esp-bootloader PATH` 同时更新 bootloader。
 
 ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
-刷写 BMC 或组合刷写系统与 Logo 后，工具先核对镜像、分区表和 OTA 选槽数据，
+完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，
 再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，
-不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 Logo 不清除此标志。
+不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 BMC、Logo 或部分 NAND 时保留此标志。
 分区表扇区全为 FF 时，同时选择 ESP 应用和 bootloader 即可首刷。工具使用发布包的
 `partition-table.bin` 和 `ota_data_initial.bin`，完成镜像回读后写入分区表。
 空片及出厂全擦可加 `--initial-model "ArkEPassNext R0.6"`。工具从发布分区表获取 NVS 范围，使用 ESP-IDF 的 `esp_idf_nvs_partition_gen` 生成 `bootinfo/model` 并回读。已有设备沿用原 NVS。如需对已有设备单独设置型号，使用 `epntool model set "ArkEPassNext R0.6"`，或在升级命令中加 `epntool flash` 的 `--model` 参数。

@@ -228,6 +228,7 @@ def prepare(args):
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
     selected = args.only
     stages = select_stages(selected, args.scrub) if args.system else []
+    args.full_nand = stages == DFU_STAGES
     files = [args.images / name for _, name in stages]
     if args.system:
         files += [args.images / name for name in required_images(stages)]
@@ -297,10 +298,10 @@ def esp_command(args, *, logo_result=None, model_result=None):
         cmd += ["--factory-port", args.usb_location, "--after", "no-reset"]
     else:
         cmd += ["--usb-bridge", "--connect-mode", "no-reset", "--after", "no-reset"]
-        if args.esp or args.system:
+        if args.full_nand:
             cmd.append("--clear-ota-pending")
-            if getattr(args, "usb_location", None):
-                cmd += ["--usb-location", args.usb_location]
+        if getattr(args, "usb_location", None):
+            cmd += ["--usb-location", args.usb_location]
     if args.esp:
         cmd += ["--app", str(args.esp_image)]
     if args.boot_logo:
@@ -580,7 +581,7 @@ def main():
         port = flash_usb(args, stages)
         if args.ram_bridge:
             direct = wait_ram_bridge(port, args.timeout)
-            nand_recovery = direct and not (args.esp or args.boot_logo)
+            nand_recovery = args.full_nand and direct and not (args.esp or args.boot_logo)
     else:
         port = bridge_device()
         if port is None:

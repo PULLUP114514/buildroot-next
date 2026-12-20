@@ -367,8 +367,8 @@ def pending_word(data):
     if not matches:
         return None
     item, offset, shift = matches[0]
-    if len(matches) != 1 or item[1:3] != b"\x01\x01" or item[24] not in (0, 1):
-        raise ValueError("app_ota/pending 不是唯一的布尔 U8 条目")
+    if len(matches) != 1 or item[1:3] != b"\x01\x01" or (item[24] not in (0, 1) and not 0x80 <= item[24] <= 0x87):
+        raise ValueError("app_ota/pending 不是唯一且受支持的 U8 条目")
     if not item[24]:
         return None
     # IDF Page::alterEntryState: WRITTEN (10) -> ERASED (00). app_ota_init

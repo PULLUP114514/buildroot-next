@@ -339,7 +339,7 @@ class UsbTest(unittest.TestCase):
                 self.assertEqual(flash.prepare(args), [])
             helper.return_value.validate_firmware.assert_called_once_with(firmware)
         self.assertEqual(args.esp_image, firmware)
-        self.assertIn("--clear-ota-pending", flash.esp_command(args))
+        self.assertNotIn("--clear-ota-pending", flash.esp_command(args))
         with self.assertRaisesRegex(ValueError, "esp-port"):
             flash.prepare(self.args("--no-system", "--esp"))
 
