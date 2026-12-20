@@ -1,0 +1,56 @@
+Subject: [PATCH] spi: sun6i: honor the HYF2GQ4U sample delay at 75 MHz
+
+diff --git a/drivers/spi/spi-sun6i.c b/drivers/spi/spi-sun6i.c
+index 809cc882a..c73ef851c 100644
+--- a/drivers/spi/spi-sun6i.c
++++ b/drivers/spi/spi-sun6i.c
+@@ -49,6 +49,7 @@
+ #define SUN6I_TFR_CTL_SDC			BIT(11)
+ #define SUN6I_TFR_CTL_FBS			BIT(12)
+ #define SUN6I_TFR_CTL_SDM			BIT(13)
++#define SUN6I_TFR_CTL_SDC1			BIT(15)
+ #define SUN6I_TFR_CTL_XCH			BIT(31)
+
+ #define SUN6I_INT_CTL_REG		0x10
+@@ -214,9 +215,10 @@ static size_t sun6i_spi_max_transfer_size(struct spi_device *spi)
+ 	return SUN6I_MAX_XFER_SIZE - 1;
+ }
+
+-static unsigned int sun6i_spi_setup_clock(struct sun6i_spi *sspi,
++static unsigned int sun6i_spi_setup_clock(struct spi_device *spi,
+ 					  unsigned int speed_hz)
+ {
++	struct sun6i_spi *sspi = spi_controller_get_devdata(spi->controller);
+ 	unsigned int effective_speed_hz;
+ 	u32 reg;
+
+@@ -278,6 +280,11 @@ static unsigned int sun6i_spi_setup_clock(struct sun6i_spi *sspi,
+
+ 		if (effective_speed_hz <= 24000000)
+ 			reg |= SUN6I_TFR_CTL_SDM;
++		/* srgnboot marks only the HYF2GQ4U child after reading its ID. */
++		else if (effective_speed_hz == 75000000 &&
++			 of_property_read_bool(spi->dev.of_node,
++					       "allwinner,spi-one-cycle-at-75mhz"))
++			reg = (reg & ~SUN6I_TFR_CTL_SDC1) | SUN6I_TFR_CTL_SDC;
+ 		else if (effective_speed_hz >= 80000000)
+ 			reg |= SUN6I_TFR_CTL_SDC;
+
+@@ -454,7 +461,7 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
+
+ 	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+
+-	tfr->effective_speed_hz = sun6i_spi_setup_clock(sspi, tfr->speed_hz);
++	tfr->effective_speed_hz = sun6i_spi_setup_clock(spi, tfr->speed_hz);
+
+ 	/* Finally enable the bus - doing so before might raise SCK to HIGH */
+ 	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);
+@@ -646,7 +653,7 @@ static int sun6i_spi_exec_op_once(struct spi_mem *mem,
+
+ 	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+
+-	sun6i_spi_setup_clock(sspi, speed_hz);
++	sun6i_spi_setup_clock(spi, speed_hz);
+
+ 	/* Finally enable the bus - doing so before might raise SCK to HIGH */
+ 	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);

@@ -117,6 +117,8 @@ epntool model set "ArkEPassNext R0.6"
 
 ### 擦回空片待刷
 
+`erase-nand.bin` 由 srgnboot 包构建，与正常启动及维护共用 SPI1 NAND 驱动。HYF2GQ4U（C9 52）在 75 MHz 四线回读时延迟一周期采样。更新首级后请执行 `make srgnboot-rebuild` 刷新擦除程序。
+
 **不可撤销。** `epntool erase` 清除系统、用户数据、触控固件、BMC、型号、开机图和设备端蓝牙绑定，不重装固件。保留 NAND 坏块标记、芯片出厂信息和 SD 卡内容。坏块不保证可擦除，此命令不用于安全销毁数据。
 
 旧构建树先运行 `make srgnboot-rebuild uopbridge-rebuild host-epntool-reinstall`。只接一台 srgncity，可从原生 FEL、配套 USB 救援桥或「管理 APP」开始。在「快速上手」时先退出，在通行证「主菜单 → 设置 → 连接与设备 → USB 模式」选择「管理 APP」。执行期间保持供电。

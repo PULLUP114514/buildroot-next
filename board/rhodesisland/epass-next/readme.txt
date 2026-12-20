@@ -178,7 +178,10 @@ erase blocks. The system partitions use the same offsets on every part.
 
 The Linux board DTS describes the 128 MiB baseline. After validating the FIT,
 srgnboot adjusts the data partition and SPI1 frequency limit in the handoff DTB.
-The HYF2GQ4U (C9 52) uses a maximum of 80 MHz and 128 OOB bytes per page.
+The HYF2GQ4U (C9 52) uses a maximum of 75 MHz and 128 OOB bytes per page.
+Only this part requests one-cycle sampling at 75 MHz via the flash node's
+allwinner,spi-one-cycle-at-75mhz flag. The FEL erase helper shares the
+srgnboot NAND driver. Keep the kernel and BMC boot stage paired.
 Keep the fixed offsets in sync with srgnboot/flash.c and post-image.sh.
 
 The bus runs quad: SPI1 uses PD10 CS, PD11 CLK, PD12 IO0, PD13 IO1,
