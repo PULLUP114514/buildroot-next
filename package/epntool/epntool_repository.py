@@ -78,11 +78,13 @@ def verify_package(pkg, row):
 
 
 def add_firmware(root, manifest, archive, version):
-    from epntool_packages import release_catalog
+    from epntool_packages import release_catalog, verify_system_images
     if not version or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
         raise ValueError("请用 --release 指定数字发布版本，例如 2026.12.13.1")
-    with zipfile.ZipFile(archive) as z:
+    payload = archive.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
         data, _ = release_catalog(z)
+        verify_system_images(data)
         index = json.loads(z.read("packages/packages.json"))
         names = z.namelist()
         expected = {"release-manifest.json", "packages/packages.json", *data["artifacts"]}
@@ -98,13 +100,11 @@ def add_firmware(root, manifest, archive, version):
                 raise ValueError(f"固件内容与清单不符：{name}")
             if target in ("boot", "rootfs", "opensbi", "bmc"):
                 targets[target] = record["sha256"]
-        if not targets:
-            raise ValueError("固件缺少更新目标")
         row = dict(version=version, rootfs=data["packages"]["rootfs_id"], abi=data["packages"]["abi"],
                    compatibility=compatibility(dict(platforms=[index["platform"]], arch=[index["arch"]]), firmware=True),
                    linux=data.get("linux_version", ""), bmc=data.get("esp_firmware", {}).get("version", ""),
                    touch=data.get("touch_firmware", {}).get("firmware_version", ""), targets=targets,
-                   artifact=put(root, "firmware", "zip", archive.read_bytes()))
+                   artifact=put(root, "firmware", "zip", payload))
     add_version(manifest["firmware"], row, lambda v: tuple(map(int, v.split("."))))
 
 

@@ -158,10 +158,32 @@ def release_catalog(archive):
     return manifest, items
 
 
+def verify_system_images(manifest):
+    """Only complete builds can become a system ZIP or repository release."""
+    required = {"boot": ("boot.itb", 10 << 20), "rootfs": ("rootfs.ubi", 28 << 20)}
+    defaults = manifest.get("default_ota_targets")
+    if (not isinstance(defaults, list) or len(defaults) != len(required) or
+            any(target not in defaults for target in required)):
+        raise ValueError("整机包的默认目标必须为 boot 和 rootfs")
+    identity = manifest.get("packages", {}).get("rootfs_id")
+    if not isinstance(identity, str) or not re.fullmatch("[a-f0-9]{64}", identity):
+        raise ValueError("整机包缺少有效的 rootfs_id")
+    artifacts = manifest.get("artifacts", {})
+    if not isinstance(artifacts, dict) or any(not isinstance(item, dict) for item in artifacts.values()):
+        raise ValueError("整机包的制品清单无效")
+    for target, (name, limit) in required.items():
+        row = artifacts.get(name, {})
+        if (row.get("ota_target") != target or type(row.get("bytes")) is not int or
+                not 0 < row["bytes"] <= limit or row.get("rootfs_id") != identity or
+                sum(item.get("ota_target") == target for item in artifacts.values()) != 1):
+            raise ValueError(f"整机包缺少有效的 {name} 或构建标识不一致，请重新构建")
+
+
 def bundle(images, output):
     if not output or output.exists():
         raise ValueError("使用 --output 指定尚不存在的 zip 文件")
     manifest = json.loads((images / "release-manifest.json").read_bytes())
+    verify_system_images(manifest)
     files = []
     for name in manifest["artifacts"]:
         path = Path(name)
@@ -179,9 +201,14 @@ def bundle(images, output):
                     raise ValueError(f"无效的发布路径：{f}")
                 archive.write(f,f.relative_to(images).as_posix())
         with zipfile.ZipFile(path) as archive:
-            _, items = release_catalog(archive)
-            if archive.testzip() is not None:
-                raise RuntimeError("压缩包写入校验失败")
+            packed, items = release_catalog(archive)
+            if packed != manifest:
+                raise ValueError("打包期间发布清单发生变化")
+            for name, row in packed["artifacts"].items():
+                with archive.open(name) as payload:
+                    if (archive.getinfo(name).file_size != row["bytes"] or
+                            hashlib.file_digest(payload, "sha256").hexdigest() != row["sha256"]):
+                        raise ValueError(f"压缩包内容与发布清单不一致：{name}")
         path.rename(output)
     print(f"{output}  内置组件版本清单 {len(items)} 项，SHA256={hashlib.sha256(output.read_bytes()).hexdigest()}")
 

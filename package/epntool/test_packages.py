@@ -113,15 +113,19 @@ class ReleaseTest(unittest.TestCase):
 
         metadata = manifest(feed/"packages.json", dict(schema=3,platform="srgncity", arch="riscv64", abi=1,
                            platform_package=package("platform"), items=[package("player"), package("drm-app")]))
+        identity = "a" * 64
+        files = {name: dict(emit(self.images / name, name.encode()), ota_target=target, rootfs_id=identity)
+                 for name, target in [("boot.itb", "boot"), ("rootfs.ubi", "rootfs")]}
         manifest(self.images/"release-manifest.json",
-               dict(board="epass-next", platform="srgncity", packages=dict(metadata, abi=1), artifacts={"boot.itb": emit(self.images/"boot.itb", b"fit")}))
+                 dict(board="epass-next", platform="srgncity", default_ota_targets=["boot", "rootfs"],
+                      packages=dict(metadata, abi=1, rootfs_id=identity), artifacts=files))
         (self.images/"ch32-touch.bin").write_bytes(b"component")
         self.archive = self.images/"release.zip"
         packages.bundle(self.images, self.archive)
 
     def test_only_images_and_catalogs_are_bundled(self):
         with zipfile.ZipFile(self.archive) as archive:
-            self.assertEqual(sorted(archive.namelist()), ["boot.itb", "packages/packages.json", "release-manifest.json"])
+            self.assertEqual(sorted(archive.namelist()), ["boot.itb", "packages/packages.json", "release-manifest.json", "rootfs.ubi"])
             _, versions = packages.release_catalog(archive)
             self.assertEqual([r["package"] for r in versions], ["epass-player", "epass-drm-app"])
             self.assertEqual(archive.read("packages/packages.json"), (self.images/"packages/packages.json").read_bytes())

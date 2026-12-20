@@ -31,8 +31,8 @@ DATA_OFF=$((0x2740000))
 FLASH_SIZE=$((128 * 1024 * 1024))
 
 need() {
-	if [ ! -f "$1" ]; then
-		echo "post-image: missing $1" >&2
+	if [ ! -f "$1" ] || [ ! -s "$1" ]; then
+		echo "post-image: missing or empty $1" >&2
 		exit 1
 	fi
 }
@@ -99,10 +99,10 @@ fits "$BOOTIMG"                      boot  $((ROOTFS_OFF - BOOT_OFF))
 
 rm -f "${BINARIES_DIR}/env.txt"
 
-if [ -f "${BINARIES_DIR}/rootfs.ubi" ]; then
-	fits "${BINARIES_DIR}/rootfs.ubi" rootfs $((DATA_OFF - ROOTFS_OFF))
-else
-	echo "post-image: no rootfs.ubi built" >&2
+need "${BINARIES_DIR}/rootfs.ubi"
+fits "${BINARIES_DIR}/rootfs.ubi" rootfs $((DATA_OFF - ROOTFS_OFF))
+if grep -qx BR2_PACKAGE_EPASS_PACKAGES=y "$BR2_CONFIG"; then
+	python3 "${BOARD_DIR}/scripts/image_identity.py" boot "$BINARIES_DIR"
 fi
 
 rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINARIES_DIR}/u-boot.dtb" "${BINARIES_DIR}/sunxi-spl.bin"

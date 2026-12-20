@@ -326,6 +326,10 @@ epntool package retired
 
 `bundle` 只导出固件制品、`release-manifest.json` 和内置版本清单 `packages/packages.json`。主机用 `package check --feed "$RELEASE_ZIP"` 读取清单比对版本。预检、安装、升级和修复使用独立 .eppk 或软件包目录。
 
+整机打包和仓库导入均要求非空的 `boot.itb` 和 `rootfs.ubi`。两个默认更新目标必须与组件清单引用同一份根文件系统标识。Buildroot 在生成 UBIFS、封装 UBI 和组装启动镜像时依次写入 `output/images/epass-image-identity.json`，此文件只用于生成发布清单。若记录缺失、镜像被替换或标识不符，请按标准流程重新生成根文件系统和启动镜像，再执行 `bundle`。请勿手工补写标识或混用不同构建目录的产物。
+
+缺少上述标识的历史 ZIP 仍可供 `package check` 比对组件版本，重新收录到仓库前须从对应版本重新构建。单独选择目标的刷写命令不受整机打包规则影响。
+
 `repository` 将固件 ZIP、系统组件和用户应用分别放入静态仓库，由同一个 `manifest.json` 索引并保留版本历史。`--scope app` 或 `--scope system` 可分别导入软件包目录。`--feed` 指定历史系统 ZIP 时只导入固件，拒绝夹带 .eppk 的 ZIP。`package plan` 会标记降级，确认后使用 `package install "$FILE" --allow-downgrade`。
 
 v3 全量清单按渠道汇总，兼容条件在每个版本的 `compatibility` 中。同一版本可以有适用范围互斥的构建，已发布的制品不可改写。制包时从应用的 `appconfig.json` 读取可选的 `compatibility.platforms`、`compatibility.arch`、`compatibility.abi`。默认使用 `srgncity`、`riscv64` 和 ABI 1。例如 `"abi":[1,3]` 只允许 1 和 3。主机会核对制品的平台标签与依赖，查询更新时按平台、架构和 ABI 筛选。出厂型号只影响显示。

@@ -7,6 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import image_identity
 
 
 def digest(path):
@@ -43,9 +47,14 @@ def generate(images, config, bmc_override=None):
     for name, target in (('srgnboot.bin', None), ('opensbi.itb', 'opensbi'),
                          ('boot.itb', 'boot'), ('rootfs.ubi', 'rootfs')):
         path = images / name
-        if path.is_file():
-            result['artifacts'][name] = {'bytes': path.stat().st_size,
-                                          'sha256': digest(path), 'ota_target': target}
+        if name in image_identity.IMAGES:
+            sha256 = image_identity.fingerprint(path)
+        elif path.is_file():
+            sha256 = digest(path)
+        else:
+            continue
+        result['artifacts'][name] = {'bytes': path.stat().st_size,
+                                      'sha256': sha256, 'ota_target': target}
     logo = images / 'boot-logo.c8.gz'
     result['artifacts'][logo.name] = {'bytes': logo.stat().st_size, 'sha256': digest(logo),
                                       'usb_target': 'boot_logo', 'ota_target': None}
@@ -101,6 +110,9 @@ def generate(images, config, bmc_override=None):
             result[name] = match[1]
     packages = images / 'packages'
     if "BR2_PACKAGE_EPASS_PACKAGES=y" in config.splitlines():
+        identity = image_identity.verify(images, result['artifacts'])
+        for name in image_identity.IMAGES:
+            result['artifacts'][name]['rootfs_id'] = identity
         catalog = json.loads((packages / 'packages.json').read_text())
         if catalog.get('schema') != 3 or catalog.get('platform') != 'srgncity' or catalog.get('arch') != 'riscv64':
             raise ValueError('wrong package catalog for srgncity')
@@ -110,8 +122,7 @@ def generate(images, config, bmc_override=None):
                     digest(packages / item['file']) != item['sha256']):
                 raise ValueError('stale EPPK payload')
         result['packages'] = {'catalog': 'packages/packages.json', 'sha256': digest(packages / 'packages.json'),
-                              'abi': catalog['abi'],
-                              'rootfs_id': (packages / 'rootfs-id').read_text().strip()}
+                              'abi': catalog['abi'], 'rootfs_id': identity}
     return result
 
 
