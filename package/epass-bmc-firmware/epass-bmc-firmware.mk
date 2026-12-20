@@ -13,10 +13,16 @@ EPASS_BMC_FIRMWARE_DEPENDENCIES = host-esp-idf srgnboot uopbridge ch32-touch-fir
 EPASS_BMC_FIRMWARE_INSTALL_TARGET = NO
 EPASS_BMC_FIRMWARE_INSTALL_IMAGES = YES
 
+# The post-image script needs the same selection, including command-line overrides.
+export EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR
+EPASS_BMC_FIRMWARE_SOURCE_ARGS = $(if $(EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR),\
+	--override-source "$(EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR)",\
+	--revision $(EPASS_BMC_FIRMWARE_DL_VERSION) --source-url $(EPASS_BMC_FIRMWARE_SITE))
+
 define EPASS_BMC_FIRMWARE_BUILD_CMDS
 	$(HOST_DIR)/bin/python3 $(EPASS_BMC_FIRMWARE_PKGDIR)/build.py build \
 		--source $(@D) --sdk $(HOST_DIR)/opt/esp-idf \
-		--revision $(EPASS_BMC_FIRMWARE_DL_VERSION) --source-url $(EPASS_BMC_FIRMWARE_SITE) \
+		$(EPASS_BMC_FIRMWARE_SOURCE_ARGS) \
 		--cmake $(BR2_CMAKE) --ninja $(HOST_DIR)/bin/ninja \
 		--uopbridge-image "$(BINARIES_DIR)/uopbridge/d1s-recovery-spl.bin" \
 		--srgnboot-image "$(BINARIES_DIR)/srgnboot.bin" \
@@ -26,7 +32,7 @@ endef
 define EPASS_BMC_FIRMWARE_INSTALL_IMAGES_CMDS
 	$(HOST_DIR)/bin/python3 $(EPASS_BMC_FIRMWARE_PKGDIR)/build.py install \
 		--source $(@D) --images $(BINARIES_DIR) \
-		--revision $(EPASS_BMC_FIRMWARE_DL_VERSION) --source-url $(EPASS_BMC_FIRMWARE_SITE) \
+		$(EPASS_BMC_FIRMWARE_SOURCE_ARGS) \
 		--sdk-lock $(EPASS_BMC_FIRMWARE_PKGDIR)/../esp-idf/esp-idf.hash
 endef
 

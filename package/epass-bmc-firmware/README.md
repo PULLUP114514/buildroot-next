@@ -49,7 +49,24 @@ BMC 在 `device-info.capabilities` 声明 `wifi_ap_owned`。手机通过 BLE 发
 不将私钥或令牌写进包。缓存保存于 `dl/epass-bmc-firmware/`，普通 clean
 不会删除下载缓存，可用 `make epass-bmc-firmware-source` 预下载。
 源配置保留不动，CMake 在 build 子目录使用 sdkconfig 工作副本。
-固件版本由 `br-` 和提交号前 12 位组成，清单的 `source_revision` 保存完整提交号。
+固定配方构建的固件版本由 `br-` 和提交号前 12 位组成，清单的 `source_revision` 保存完整提交号。
+
+本地覆盖时，固件版本为 `local-<HEAD 前 12 位>-<源码摘要前 12 位>`。
+`source_url` 固定记录 `local-override`，不写入本地路径或远端凭据。
+`source_revision` 保存本地完整提交号，`source_dirty` 记录 Git 工作树是否有改动，
+`source_tree_sha256` 标识实际文件内容，包含 `sdkconfig` 和未提交源码。
+无 Git 元数据的目录使用 `local-tree-<源码摘要前 12 位>`，提交号与改动状态均为空。
+摘要排除版本控制目录、顶层 build 和 build-*、缓存、虚拟环境和 Buildroot 状态文件。
+请用普通文件提供覆盖源码，校验时会拒绝符号链接。
+
+构建前后和安装时会比较覆盖目录与 Buildroot 同步副本。若出现 `differs from the synced source tree`，
+通常表示同步后留下旧文件或较新的目标文件。先执行 `make epass-bmc-firmware-dirclean`，
+再重新构建该包。若构建期间或安装后改了源码，请先重新构建，再生成发布清单。
+Buildroot 会将覆盖目录传给发布脚本。单独调用 `release-manifest.py` 生成覆盖版清单时，
+需设置相同的 `EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR` 环境变量。
+
+安装时核验 ESP 应用描述中的项目名、版本和 ELF 的 SHA-256。发布时重新校验版本来源、
+应用描述及清单中的 `app_elf_sha256`。老清单缺少该字段时需要重新构建并安装 BMC 包。
 
 更新固件时先推送 BMC 仓库，再更新包配方的版本并执行
 `make epass-bmc-firmware`。原工作区工程仍可单独使用 ESP-IDF 开发。
