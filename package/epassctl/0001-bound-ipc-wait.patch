@@ -1,0 +1,36 @@
+diff --git a/src/ipc_client.c b/src/ipc_client.c
+index 285694e..b5a5610 100644
+--- a/src/ipc_client.c
++++ b/src/ipc_client.c
+@@ -3,6 +3,7 @@
+ #define _GNU_SOURCE
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <sys/time.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <errno.h>
+@@ -22,6 +23,14 @@ static int connect_sock(const char *path) {
+         fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+     }
+ 
++    const struct timeval deadline = { .tv_sec = 2 };
++    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof(deadline)) ||
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline))) {
++        log_error("IPC timeout setup: %s", strerror(errno));
++        close(fd);
++        return -1;
++    }
++
+     struct sockaddr_un addr;
+     memset(&addr, 0, sizeof(addr));
+     addr.sun_family = AF_UNIX;
+@@ -84,7 +93,7 @@ int ipc_client_send(ipc_client_t *client, const ipc_req_t *req) {
+         return -1;
+     }
+ 
+-    ssize_t w = send(client->fd, req, len, 0);
++    ssize_t w = send(client->fd, req, len, MSG_NOSIGNAL);
+     if (w < 0 || (size_t)w != len) {
+         log_error("send: %s", (w < 0) ? strerror(errno) : "short write");
+         return -1;

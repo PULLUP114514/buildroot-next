@@ -21,9 +21,20 @@ log() {
     echo "sd-hotplug: $*" > /dev/kmsg
 }
 
-# app 未运行时 unix socket 连接立刻失败, 只记日志
+# mdev must not wait for IPC. If the UI is still starting, refresh the
+# snapshot first (including for the next launch), then retry the notification.
 notify() {
-    epassctl app reload_list 2> /dev/null || log "app reload failed"
+    (
+        exec 9>/var/run/sd-reload.lock || exit 1
+        flock -x 9 || exit 1
+        epassctl app reload_list && exit 0
+        /rom/usr/bin/epass-packages refresh || log "catalog refresh failed"
+        for delay in 1 2 3 4 5; do
+            sleep "$delay"
+            epassctl app reload_list && exit 0
+        done
+        log "app reload deferred until next launch"
+    ) </dev/null >/dev/null 2>&1 &
 }
 
 warn() {
@@ -37,8 +48,6 @@ case "$ACTION:$MDEV" in
         [ -d /sys/block/mmcblk0/mmcblk0p1 ] || warn
         ;;
     add:mmcblk0p1)
-        # S10mdev initial_scan coldplug 时 S01app(S01<S10) 已挂好, 跳过
-        grep -q '^/dev/mmcblk0p1 /sd ' /proc/mounts && exit 0
         if /usr/sbin/sdmount mount; then
             notify
         else

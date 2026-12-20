@@ -1,0 +1,15 @@
+diff --git a/applications/quick_start/src/main.c b/applications/quick_start/src/main.c
+index 692596e..0fe49c5 100644
+--- a/applications/quick_start/src/main.c
++++ b/applications/quick_start/src/main.c
+@@ -98,8 +98,8 @@ int main(int argc, char **argv)
+     epass_loop(tick, &app);
+ 
+     result = app.platform.display_failed ? 1 : 0;
+-    /* 手动重看时只有读完才恢复标记；首次开机由 S01app 写回。 */
+-    if(had_done_marker && app.platform.slider_guide && tutorial_ui_should_exit(app.ui) && !result) {
++    /* 首次运行和重看都只在末页确认后记录完成，信号退出不能代替确认。 */
++    if(app.platform.slider_guide && tutorial_ui_should_exit(app.ui) && !result) {
+         FILE *done = fopen(QUICK_START_DONE, "a");
+         if(!done || fclose(done) != 0) {
+             perror("quick_start: restore " QUICK_START_DONE);
