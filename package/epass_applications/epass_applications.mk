@@ -5,7 +5,7 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-EPASS_APPLICATIONS_VERSION = 522369ce2dc1a692a7bbb6ee767cbb5c3aaac053
+EPASS_APPLICATIONS_VERSION = 3e33e0142ddf0289a829be894f979831233b0b08
 EPASS_APPLICATIONS_SITE = $(call github,rhodesepass,epass-applications,$(EPASS_APPLICATIONS_VERSION))
 EPASS_APPLICATIONS_DEPENDENCIES = \
 	dosfstools \
