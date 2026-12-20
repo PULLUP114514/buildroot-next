@@ -1,4 +1,4 @@
-"""Exercise patched DRM source and host formatting tools against sparse files only."""
+"""Exercise drm_app_neo and the board's host formatting tools on sparse files only."""
 import os
 from pathlib import Path
 import subprocess

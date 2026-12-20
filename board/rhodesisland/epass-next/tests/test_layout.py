@@ -105,7 +105,6 @@ class LayoutTest(unittest.TestCase):
             self.assertEqual((self.data / 'persist' / new / 'personal').read_text(), old)
 
     def test_reset(self):
-        # DRM_SRC must point to a patched application source tree.
         source = Path(os.environ['DRM_SRC']).resolve() / 'src/system'
         probe = self.base / 'reset'
         subprocess.run(['cc', '-Wall', '-Werror', '-I', source,

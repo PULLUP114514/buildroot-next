@@ -84,7 +84,11 @@ int __wrap_execv(const char *path,char *const argv[])
     assert(!strcmp(argv[1],"--epass-diskseq=101"));
     int i=0;
     while (argv[i+1]) i++;
-    assert(!strcmp(argv[i],fdisk ? "card" : test("p4") ? "cardp4" : "cardp1"));
+    /* The formatter may receive a descriptor path for the same fixture. */
+    const char *target=fdisk ? "card" : test("p4") ? "cardp4" : "cardp1";
+    struct stat expected,actual;
+    assert(!__real_stat(target,&expected) && !__real_stat(argv[i],&actual));
+    assert(expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
     assert(!access(SD_FORMAT_GUARD,F_OK));
     bool changed=test(fdisk ? "open-fdisk" : "open-mkfs");
     assert(!setenv("SEQUENCE",changed ? "102" : "101",1));

@@ -32,7 +32,7 @@
 
 ## 回归测试
 
-将 `DRM_SRC` 设为已应用 Buildroot 补丁的主界面源码根目录，从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。
+将 `DRM_SRC` 设为待验证的 `drm_app_neo` 源码根目录（包配方展开的目录或本地覆盖目录），从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。
 
 
 运行 `python3 board/rhodesisland/epass-next/tests/test_sd_format.py -v` 前，另外设置 `BUSYBOX` 和 `MKFS_FAT` 指向已应用本板补丁、动态链接的主机版 BusyBox 和 mkfs.fat。BusyBox 需启用可写 fdisk。测试在临时目录用普通稀疏文件模拟整卡及分区，替代内核设备序号、挂载和分区重读操作。实际执行两种主机工具，不使用块设备。
