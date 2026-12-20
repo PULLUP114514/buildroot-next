@@ -33,6 +33,8 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 使用 `--esp` 选择 BMC（包含 srgnboot、CH32），`--no-system` 跳过 NAND。ESP 需要 `--esp-port`，默认应用为 Buildroot
 产物 `images/esp/epass_bmc.bin`，可通过 `--esp-image PATH` 覆盖；
 可加 `--esp-bootloader PATH` 同时更新 bootloader。
+进入下载模式前，应用必须包含 epass_bmc 项目描述，引导程序必须包含 ESP32-C3 引导描述。
+即使不更新 Logo，两种镜像也不能互换。
 
 ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
 完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，

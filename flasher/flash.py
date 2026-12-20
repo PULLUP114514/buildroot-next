@@ -276,9 +276,9 @@ def prepare(args):
         if args.boot_logo:
             logo = helper.validate_logo(args.boot_logo, args.images / "srgnboot.bin")
         if args.esp:
-            app = helper.validate_firmware(args.esp_image)
+            app = helper.validate_firmware(args.esp_image, role="app")
         if args.esp_bootloader:
-            bootloader = helper.validate_firmware(args.esp_bootloader)
+            bootloader = helper.validate_firmware(args.esp_bootloader, role="bootloader")
         if args.initial_model is not None:
             table, _, _ = helper.initial_layout(args.esp_bootloader)
             helper.initial_model_image(table, args.initial_model, args.esp_bootloader)

@@ -15,6 +15,9 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import epntool
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "flasher/tests"))
+from firmware_fixtures import esp_firmware
+
 
 class CommandTest(unittest.TestCase):
     def setUp(self):
@@ -38,12 +41,9 @@ class CommandTest(unittest.TestCase):
         for name, data in files.items():
             (self.images / name).write_bytes(data)
         (self.images / "esp").mkdir()
-        header = bytearray(24)
-        header[0:2] = b"\xe9\x01"
-        struct.pack_into("<H", header, 12, 5)
-        firmware = header + struct.pack("<II", 0x3C000000, 256) + bytes(271) + b"\xef"
-        (self.images / "esp/epass_bmc.bin").write_bytes(firmware)
-        (self.images / "esp/bootloader.bin").write_bytes(firmware)
+        (self.images / "esp/epass_bmc.bin").write_bytes(esp_firmware())
+        (self.images / "esp/bootloader.bin").write_bytes(esp_firmware(True))
+
         (self.images / "uopbridge").mkdir()
         (self.images / "uopbridge/bridge-srgncity.bin").write_bytes(b"bridge")
         self.cwd = Path.cwd()

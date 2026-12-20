@@ -61,7 +61,7 @@ def prepare(args):
                                                 ("rootfs", "rootfs.ubi")) if name in selected]
     if args.esp:
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
-        esp_image.validate_firmware(args.esp_image)
+        esp_image.validate_firmware(args.esp_image, role="app")
         args.extra_images.insert(0, f"bmc={args.esp_image}")
     args.target = args.image = args.sha256 = args.token = args.wifi_password = None
     client.load_images(args)

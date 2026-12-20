@@ -6,6 +6,8 @@ import json
 import struct
 import tempfile
 import unittest
+
+from firmware_fixtures import esp_firmware
 from pathlib import Path
 from unittest.mock import patch
 
@@ -275,10 +277,8 @@ class UsbTest(unittest.TestCase):
         receipt = {"gzip_len": self.logo.stat().st_size, "egon_len": 4096, "egon_checksum": 0xfe123456}
         (self.images / "esp").mkdir()
         firmware = self.images / "esp/epass_bmc.bin"
-        header = bytearray(24)
-        header[:2] = b"\xe9\x01"
-        struct.pack_into("<H", header, 12, 5)
-        firmware.write_bytes(header + struct.pack("<II", 0x3c000000, 256) + bytes(271) + b"\xef")
+        firmware.write_bytes(esp_firmware())
+
         for with_bmc in (False, True):
             with self.subTest(with_bmc=with_bmc):
                 args = self.args("--no-system", "--boot-logo", str(self.logo), "--esp-port", "/dev/mock",
@@ -337,7 +337,7 @@ class UsbTest(unittest.TestCase):
         with patch.object(flash.importlib.util, "module_from_spec") as helper:
             with patch.object(flash.importlib.util, "spec_from_file_location"):
                 self.assertEqual(flash.prepare(args), [])
-            helper.return_value.validate_firmware.assert_called_once_with(firmware)
+            helper.return_value.validate_firmware.assert_called_once_with(firmware, role="app")
         self.assertEqual(args.esp_image, firmware)
         self.assertNotIn("--clear-ota-pending", flash.esp_command(args))
         with self.assertRaisesRegex(ValueError, "esp-port"):

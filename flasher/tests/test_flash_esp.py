@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import Mock, call, patch
 import zlib
 
+from firmware_fixtures import esp_firmware
+
 
 SPEC = importlib.util.spec_from_file_location("flash_esp", Path(__file__).resolve().parents[1] / "flash_esp.py")
 flash_esp = importlib.util.module_from_spec(SPEC)
@@ -301,6 +303,19 @@ class FlashEspTests(unittest.TestCase):
                 self.assertEqual(api.write_flash.call_args.args[1], [(0x1A0000, b"APP")])
                 esp._port.close.assert_called_once()
 
+    def test_image_roles_before_download(self):
+        for image, role, valid in ((esp_firmware(), "app", True),
+                                   (esp_firmware(True), "bootloader", True),
+                                   (esp_firmware(True), "app", False),
+                                   (esp_firmware(), "bootloader", False),
+                                   (esp_firmware(project=b"another_project"), "app", False)):
+            with self.subTest(role=role, valid=valid), patch.object(Path, "read_bytes", return_value=image):
+                if valid:
+                    self.assertEqual(flash_esp.validate_firmware("fixture", role=role), image)
+                else:
+                    with self.assertRaises(ValueError):
+                        flash_esp.validate_firmware("fixture", role=role)
+
     def test_valid_c3_firmware(self):
         image = firmware()
         with patch.object(Path, "read_bytes", return_value=image):
@@ -411,6 +426,7 @@ def bare_srgnboot(size=2048, limit=0x1E000):
 def logo_app(boot):
     drom = bytearray(257)
     struct.pack_into("<I", drom, 0, 0xABCD5432)
+    drom[48:57] = b"epass_bmc"
     drom[144:176] = bytes(range(32))
     drom += b"eGON.BT0 is an unrelated string in this image. " + boot
     header = bytearray(24)

@@ -3,6 +3,8 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+
+from firmware_fixtures import esp_firmware
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("ota_entry", Path(__file__).resolve().parents[1] / "ota.py")
@@ -19,11 +21,7 @@ class OtaEntryTest(unittest.TestCase):
                            ("rootfs.ubi", bytes(128 << 10)), ("ch32-touch.bin", b"WCH!")):
             (self.images / name).write_bytes(data)
         (self.images / "esp").mkdir()
-        header = bytearray(24)
-        header[0:2] = b"\xe9\x01"
-        struct.pack_into("<H", header, 12, 5)
-        firmware = header + struct.pack("<II", 0x3C000000, 256) + bytes(271) + b"\xef"
-        (self.images / "esp/epass_bmc.bin").write_bytes(firmware)
+        (self.images / "esp/epass_bmc.bin").write_bytes(esp_firmware())
 
     def args(self, *extra):
         return ota.parser().parse_args(["--images", str(self.images), *extra])
