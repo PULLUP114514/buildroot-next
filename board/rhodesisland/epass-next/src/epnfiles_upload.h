@@ -20,6 +20,7 @@ struct upload {
     int original, events;
     struct stat before;
     int64_t updated;
+    bool cancelling;
 };
 static struct upload uploads[16];
 static bool staging_enabled;
@@ -220,8 +221,11 @@ static struct upload *lookup_upload(const char *path)
 static int check_upload(struct upload *u)
 {
     struct stat st;
-    if (fstatat(u->stage, u->part, &st, AT_SYMLINK_NOFOLLOW) ||
-        !S_ISREG(st.st_mode) || !matches_fd(&st, u->file)) return ESTALE;
+    if (fstatat(u->stage, u->part, &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? ESTALE : errno;
+    struct stat held;
+    if (fstat(u->file, &held)) return errno;
+    if (!S_ISREG(st.st_mode) || st.st_dev != held.st_dev || st.st_ino != held.st_ino) return ESTALE;
     return 0;
 }
 
@@ -241,6 +245,13 @@ static int cancel_upload(struct upload *u)
 {
     int error = check_upload(u);
     if (!error && unlinkat(u->stage, u->part, 0)) error = errno;
+    if (error && error != ESTALE && error != ENOENT) {
+        /* The mount may never change again. Keep the descriptors for a
+         * verified retry, but never let late data revive this upload. */
+        u->cancelling = true;
+        u->updated = monotonic_ms();
+        return error;
+    }
     release_upload(u);
     return error;
 }
@@ -250,7 +261,7 @@ static void expire_uploads(bool all)
     int64_t now = monotonic_ms();
     for (size_t i = 0; i < sizeof(uploads) / sizeof(*uploads); ++i) {
         struct upload *u = &uploads[i];
-        if (u->path && (all || now - u->updated >= UPLOAD_TIMEOUT * 1000))
+        if (u->path && (all || now - u->updated >= (u->cancelling ? 1 : UPLOAD_TIMEOUT) * 1000))
             cancel_upload(u);
     }
 }
@@ -280,6 +291,7 @@ static int create_upload(const char *path, int dir, const char *name)
         int fd = openat(stage, u->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
             u->path = key;
+            u->cancelling = false;
             u->target = NULL;
             u->original = u->events = -1;
             u->parent = parent;
