@@ -37,6 +37,7 @@ static pid_t injected_fork(void)
 /* No ROM metadata, so change() stops before any command can run. */
 bool valid_rom(json_t *rom) { assert(!rom); return false; }
 int refresh(void) { abort(); }
+int refresh_candidate(const char *pending) { (void)pending; abort(); }
 bool newer(const char *v,const char *old) { (void)v; (void)old; abort(); }
 bool selected_override(json_t *row,json_t *builtin) { (void)row; (void)builtin; abort(); }
 int set_override(json_t *row,json_t *builtin,bool enabled)

@@ -65,4 +65,5 @@ bool newer(const char *v, const char *old);
 bool selected_override(json_t *row, json_t *builtin);
 int set_override(json_t *row, json_t *builtin, bool enabled);
 int refresh(void);
+int refresh_candidate(const char *pending);
 int manage(json_t *req, json_t *resp);

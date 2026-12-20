@@ -54,12 +54,12 @@ static int stage_record(const char *stage, const char *file, json_t *rom, json_t
     return 0;
 }
 
-static int apk_action(const char *root, const char *file, json_t *record, bool simulate)
+static int apk_action(const char *root, const char *file, json_t *record, bool simulate, bool reinstall)
 {
     const char *args[] = {APK,"--root",root,"--no-network","--no-cache","--sync","--allow-untrusted",
                           "--repositories-file","/dev/null","--arch",EPASS_ARCH,
                           file?"add":"del","--no-scripts",
-                          file?"--initdb":str(record,"package"), file?"--upgrade":NULL,
+                          file?"--initdb":str(record,"package"), file?(reinstall?"--reinstall":"--upgrade"):NULL,
                           BASE "/platform.eppk",file,simulate?"--simulate":NULL,NULL};
     return execute(NULL,args);
 }
@@ -160,6 +160,8 @@ static int change(json_t *req, json_t *result)
     const char *service=app || !builtin ? NULL : supervisor(id);
     if (service) put(result,"restart",service);
     if (sd && mount_id()!=mount) return ESTALE;
+    bool reinstall=prior && !strcmp(action,"repair") &&
+                   !strcmp(str(prior,"version"),str(record,"version"));
     if (!remove) {
         char database[PATHBUF], scratch[] = STATE "/simulate-XXXXXX";
         snprintf(database,sizeof(database),"%s/lib/apk/db/installed",root);
@@ -168,9 +170,9 @@ static int change(json_t *req, json_t *result)
             if (!mkdtemp(scratch)) return errno;
             rc=run(NULL,APK,"--root",scratch,"--arch",EPASS_ARCH,"--no-network","--no-cache",
                    "add","--initdb","--no-scripts");
-            if (!rc) rc=apk_action(scratch,file,record,true);
+            if (!rc) rc=apk_action(scratch,file,record,true,reinstall);
             run(NULL,"/bin/rm","-r",scratch);
-        } else rc=apk_action(root,file,record,true);
+        } else rc=apk_action(root,file,record,true,reinstall);
         if (rc) return rc;
     }
     if (preview) return 0;
@@ -187,25 +189,50 @@ static int change(json_t *req, json_t *result)
     }
     if (in_use(dir)) rc=EBUSY;
     if (!rc) rc=atomic_json(marker,req,true);
+    bool marked=!rc, applied=false;
     if (!rc && prior) rc=refresh();
     if (!rc && sd && mount_id()!=mount) rc=ESTALE;
-    if (!rc && prior && !strcmp(action,"repair") && !strcmp(str(prior,"version"),str(record,"version")))
-        rc=apk_action(root,NULL,prior,false);
-    if (!rc) rc=apk_action(root,remove?NULL:file,record,false);
+    if (!rc) {
+        rc=apk_action(root,remove?NULL:file,record,false,reinstall);
+        applied=!rc;
+        json_object_set_new(result,"applied",json_boolean(applied));
+    }
     if (!rc && sd && mount_id()!=mount) rc=ESTALE;
     if (!rc && builtin) rc=set_override(record,builtin,below_rom);
-    if (!rc && unlink(marker)) rc=errno;
-    if (!rc) sync();
-    int update=refresh();
-    if (!rc) rc=update;
-    if (!rc && !remove) {
+    if (!rc) rc=refresh_candidate(marker);
+    if (!rc) {
         json_auto_t *cat=read_json(CATALOG);
-        json_t *item=lookup(json_object_get(cat,"items"),id,storage);
-        if (!item || strcmp(str(item,"version"),str(record,"version")) ||
-            !strcmp(str(item,"state"),"repair") || !strcmp(str(item,"state"),"incompatible")) rc=EBADMSG;
+        json_t *items=json_object_get(cat,"items");
+        json_t *item=lookup(items,id,storage);
+        if (!json_is_array(items) || (remove ? item!=NULL :
+            !item || strcmp(str(item,"version"),target) ||
+            !strcmp(str(item,"state"),"repair") || !strcmp(str(item,"state"),"incompatible")))
+            rc=EBADMSG;
     }
-    if (service && run(NULL,service,"start") && !rc) rc=EIO;
-    if (!service) run(NULL,"/usr/bin/epassctl","app","reload_list");
+    if (!rc && sd && mount_id()!=mount) rc=ESTALE;
+    if (!rc) json_object_set_new(result,"verified",json_true());
+    if (!rc && service && run(NULL,service,"start")) rc=EIO;
+    if (!rc && unlink(marker)) rc=errno;
+    if (!rc) {
+        sync();
+        json_object_set_new(result,"activated",json_true());
+    } else {
+        if (marked) {
+            /* Revert live selection to the safe copy. Keep the journal
+             * until the user has a verified replacement or removal. */
+            json_object_set_new(result,"recoveryRequired",json_true());
+            if (refresh()) json_object_set_new(result,"refreshFailed",json_true());
+        }
+        if (service) run(NULL,service,"start");
+        if (applied) {
+            put(result,"message",remove ? "包已移除，收尾未完成。请检查目录和服务，勿重复移除" :
+                "包已写入，校验或启用未完成。请检查目录和服务，必要时使用修复");
+        }
+    }
+    if (!service && run(NULL,"/usr/bin/epassctl","app","reload_list") && !rc) {
+        json_object_set_new(result,"reloadPending",json_true());
+        put(result,"message","包变更已完成，主界面未刷新，请重新打开应用列表");
+    }
     return rc;
 }
 
@@ -230,7 +257,7 @@ static int worker(json_t *req, const char *status)
     put(result,"job",str(req,"job"));
     json_object_set_new(result,"pending",json_false());
     json_object_set_new(result,"error",json_integer(err));
-    if (err) put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
+    if (err && !*str(result,"message")) put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
     char image[PATHBUF];
     snprintf(image,sizeof(image),QUEUE "/%s/image.eppk",str(req,"job"));
     if (!yes(result,"dispatchFailed")) unlink(image);
