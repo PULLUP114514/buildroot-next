@@ -1,0 +1,353 @@
+Subject: [PATCH] apps: bound serial cleanup and retain new seeks and gallery paths
+
+diff --git a/applications/common/media_files/media_files.c b/applications/common/media_files/media_files.c
+index 63fd5f4..8239b04 100644
+--- a/applications/common/media_files/media_files.c
++++ b/applications/common/media_files/media_files.c
+@@ -30,7 +30,7 @@ static bool append(media_files_t *files, size_t *capacity, const char *path)
+     return true;
+ }
+
+-bool media_files_load(media_files_t *files, const char *start_path,
++static bool load(media_files_t *files, char *directory, const char *start_path,
+                       bool (*accept)(const char *name))
+ {
+     *files = (media_files_t){0};
+@@ -41,10 +41,12 @@ bool media_files_load(media_files_t *files, const char *start_path,
+     size_t prefix = (size_t)(basename - start);
+     memcpy(path, start, prefix);
+     path[prefix] = '\0';
++    if (directory) memcpy(directory, path, prefix + 1);
+     DIR *dir = opendir(path);
+     if (!dir) return false;
+     size_t capacity = 0;
+-    if (!append(files, &capacity, start)) goto fail;
++    const char *initial = directory ? basename : start;
++    if (!append(files, &capacity, initial)) goto fail;
+     for (;;) {
+         errno = 0;
+         struct dirent *entry = readdir(dir);
+@@ -58,12 +60,12 @@ bool media_files_load(media_files_t *files, const char *start_path,
+         if (length >= sizeof(path) - prefix) continue;
+         memcpy(path + prefix, name, length + 1);
+         if (stat(path, &st) || !S_ISREG(st.st_mode)) continue;
+-        if (!append(files, &capacity, path)) goto fail;
++        if (!append(files, &capacity, directory ? name : path)) goto fail;
+     }
+     closedir(dir);
+     qsort(files->paths, files->count, sizeof(*files->paths), compare_paths);
+     for (size_t i = 0; i < files->count; ++i) {
+-        if (!strcmp(files->paths[i], start)) {
++        if (!strcmp(files->paths[i], initial)) {
+             files->current = i;
+             break;
+         }
+@@ -81,3 +83,14 @@ void media_files_free(media_files_t *files)
+     free(files->paths);
+     *files = (media_files_t){0};
+ }
++
++bool media_files_load(media_files_t *files, const char *start_path, bool (*accept)(const char *))
++{
++    return load(files, NULL, start_path, accept);
++}
++
++bool media_files_load_names(media_files_t *files, char directory[PATH_MAX],
++                            const char *start_path, bool (*accept)(const char *))
++{
++    return load(files, directory, start_path, accept);
++}
+diff --git a/applications/common/media_files/media_files.h b/applications/common/media_files/media_files.h
+index 01a0845..917ed73 100644
+--- a/applications/common/media_files/media_files.h
++++ b/applications/common/media_files/media_files.h
+@@ -2,6 +2,7 @@
+
+ #include <stdbool.h>
+ #include <stddef.h>
++#include <limits.h>
+
+ typedef struct {
+     char **paths;
+@@ -11,4 +12,6 @@ typedef struct {
+
+ bool media_files_load(media_files_t *files, const char *start_path,
+                       bool (*accept)(const char *name));
++bool media_files_load_names(media_files_t *files, char directory[PATH_MAX],
++                            const char *start_path, bool (*accept)(const char *));
+ void media_files_free(media_files_t *files);
+diff --git a/applications/image_viewer/src/ui/ui.c b/applications/image_viewer/src/ui/ui.c
+index f400ee5..ffba5ff 100644
+--- a/applications/image_viewer/src/ui/ui.c
++++ b/applications/image_viewer/src/ui/ui.c
+@@ -39,10 +39,10 @@ static void update_status(iv_ui_t *ui, const lv_image_header_t *header)
+ {
+     const char *path = iv_gallery_current(ui->gallery);
+     lv_label_set_text(ui->filename, basename_of(path));
+-    lv_label_set_text_fmt(ui->counter, "%zu / %zu", ui->gallery->current + 1, ui->gallery->count);
++    lv_label_set_text_fmt(ui->counter, "%zu / %zu", ui->gallery->files.current + 1, ui->gallery->files.count);
+     if (header)
+-        lv_label_set_text_fmt(ui->details, "%zu / %zu     %u × %u", ui->gallery->current + 1,
+-                              ui->gallery->count, (unsigned)header->w, (unsigned)header->h);
++        lv_label_set_text_fmt(ui->details, "%zu / %zu     %u × %u", ui->gallery->files.current + 1,
++                              ui->gallery->files.count, (unsigned)header->w, (unsigned)header->h);
+     else
+         lv_label_set_text(ui->details, lv_label_get_text(ui->counter));
+     ui->changed_at = lv_tick_get();
+diff --git a/applications/image_viewer/src/viewer/gallery.c b/applications/image_viewer/src/viewer/gallery.c
+index 03efe05..ae533b2 100644
+--- a/applications/image_viewer/src/viewer/gallery.c
++++ b/applications/image_viewer/src/viewer/gallery.c
+@@ -38,31 +38,44 @@ bool iv_gallery_is_gif(const char *path)
+     return ext && extension_equals(ext, ".gif");
+ }
+
++static void update_path(iv_gallery_t *gallery)
++{
++    size_t prefix = strlen(gallery->directory);
++    memcpy(gallery->path, gallery->directory, prefix);
++    /* media_files_load_names checks prefix + name against PATH_MAX. */
++    strcpy(gallery->path + prefix, gallery->files.paths[gallery->files.current]);
++}
++
+ bool iv_gallery_load(iv_gallery_t *gallery, const char *start_path)
+ {
+-    return media_files_load(gallery, start_path, iv_gallery_is_image);
++    if(!media_files_load_names(&gallery->files, gallery->directory, start_path, iv_gallery_is_image))
++        return false;
++    update_path(gallery);
++    return true;
+ }
+
+ void iv_gallery_free(iv_gallery_t *gallery)
+ {
+-    media_files_free(gallery);
++    media_files_free(&gallery->files);
+ }
+
+ const char *iv_gallery_current(const iv_gallery_t *gallery)
+ {
+-    return gallery->paths[gallery->current];
++    return gallery->path;
+ }
+
+ bool iv_gallery_prev(iv_gallery_t *gallery)
+ {
+-    if(gallery->current == 0) return false;
+-    gallery->current--;
++    if(gallery->files.current == 0) return false;
++    gallery->files.current--;
++    update_path(gallery);
+     return true;
+ }
+
+ bool iv_gallery_next(iv_gallery_t *gallery)
+ {
+-    if(gallery->current + 1 >= gallery->count) return false;
+-    gallery->current++;
++    if(gallery->files.current + 1 >= gallery->files.count) return false;
++    gallery->files.current++;
++    update_path(gallery);
+     return true;
+ }
+diff --git a/applications/image_viewer/src/viewer/gallery.h b/applications/image_viewer/src/viewer/gallery.h
+index 249f5b7..9d007a8 100644
+--- a/applications/image_viewer/src/viewer/gallery.h
++++ b/applications/image_viewer/src/viewer/gallery.h
+@@ -2,7 +2,11 @@
+
+ #include "media_files.h"
+
+-typedef media_files_t iv_gallery_t;
++typedef struct {
++    media_files_t files;
++    char directory[PATH_MAX];
++    char path[PATH_MAX];
++} iv_gallery_t;
+
+ bool iv_gallery_is_image(const char *path);
+ bool iv_gallery_is_gif(const char *path);
+diff --git a/applications/terminal/serial-session.sh b/applications/terminal/serial-session.sh
+index 2a4dee4..b8649d8 100644
+--- a/applications/terminal/serial-session.sh
++++ b/applications/terminal/serial-session.sh
+@@ -25,20 +25,35 @@ wait_role() {
+ restore() {
+     if [ -n "$child" ]; then
+         kill "$child" 2>/dev/null || :
++        for attempt in 1 2 3 4 5; do
++            kill -0 "$child" 2>/dev/null || break
++            sleep .1
++        done
++        kill -KILL "$child" 2>/dev/null || :
+         wait "$child" 2>/dev/null || :
+         child=
+     fi
+     exec 8>&-
+     if [ "$boost" = 1 ]; then
+-        until echo otg-off >"$power/bmc_control"; do
+-            echo '关闭升压失败，正在重试。请勿接回电脑。'
++        for attempt in 1 2 3; do
++            if echo otg-off >"$power/bmc_control"; then boost=0; break; fi
+             sleep 1
+         done
+-        boost=0
++        if [ "$boost" = 1 ]; then
++            echo '无法确认升压已关闭，请勿接回电脑，请重启设备。' >&2
++            logger -t terminal 'USB 升压关闭失败'
++            return 1
++        fi
+     fi
+     if [ "$host" = 1 ]; then
+-        until echo peripheral >"$mode" && wait_role 0; do sleep 1; done
+-        host=0
++        for attempt in 1 2; do
++            if echo peripheral >"$mode" && wait_role 0; then host=0; break; fi
++        done
++        if [ "$host" = 1 ]; then
++            echo '无法恢复 USB 外设角色，请重启设备。' >&2
++            logger -t terminal 'USB 外设角色恢复失败'
++            return 1
++        fi
+     fi
+     if [ "$detached" = 1 ]; then
+         case "$prior" in
+@@ -100,7 +115,7 @@ echo otg-off >"$power/bmc_control" || fail 'BMC 不支持 OTG 控制或暂时无
+ reply=$(usbaioctl status) || fail '无法连接 USB 管理器。'
+ prior=${reply#*func=}
+ prior=${prior%% *}
+-case "$reply" in
++case " $reply " in
+     *" state=RETRYING "*) prior=greeter ;;
+ esac
+ detached=1
+diff --git a/applications/terminal/src/session.c b/applications/terminal/src/session.c
+index dd6a5df..218a234 100644
+--- a/applications/terminal/src/session.c
++++ b/applications/terminal/src/session.c
+@@ -10,11 +10,36 @@
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
++#include <time.h>
+
+ static int master = -1;
+ static pid_t shell;
+ static int local_master = -1;
+ static pid_t serial;
++static time_t stop_deadline;
++
++static time_t now_seconds(void)
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return now.tv_sec;
++}
++
++static void reap_serial(pid_t pid)
++{
++    time_t end = stop_deadline ? stop_deadline : now_seconds() + 18;
++    while (waitpid(pid, NULL, WNOHANG) == 0) {
++        if (now_seconds() >= end) {
++            /* forkpty created a private session, including microcom. */
++            kill(-pid, SIGKILL);
++            kill(pid, SIGKILL);
++            waitpid(pid, NULL, WNOHANG);
++            break;
++        }
++        usleep(20000);
++    }
++    stop_deadline = 0;
++}
+ static char pending[4096];
+ static size_t queued;
+
+@@ -80,7 +105,7 @@ bool session_start_serial(int rows, int cols, const serial_params_t *params)
+     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+         close(fd);
+         kill(pid, SIGTERM);
+-        waitpid(pid, NULL, 0);
++        reap_serial(pid);
+         return false;
+     }
+     local_master = master;
+@@ -91,7 +116,10 @@ bool session_start_serial(int rows, int cols, const serial_params_t *params)
+
+ void session_stop_serial(void)
+ {
+-    if (serial > 0) kill(serial, SIGTERM);
++    if (serial > 0 && !stop_deadline) {
++        stop_deadline = now_seconds() + 18;
++        kill(serial, SIGTERM);
++    }
+ }
+
+ static void restore_shell(void)
+@@ -99,7 +127,7 @@ static void restore_shell(void)
+     close(master);
+     master = local_master;
+     local_master = -1;
+-    while (waitpid(serial, NULL, 0) < 0 && errno == EINTR) {}
++    reap_serial(serial);
+     serial = 0;
+     queued = 0;
+ }
+@@ -122,6 +150,10 @@ void session_send(const char *bytes, size_t length, void *user)
+
+ int session_read(char *data, size_t capacity)
+ {
++    if (session_is_serial() && stop_deadline && now_seconds() >= stop_deadline) {
++        restore_shell();
++        return 0;
++    }
+     if (queued) {
+         ssize_t n = write(master, pending, queued);
+         if (n > 0) {
+diff --git a/applications/video_player/src/player/mediaplayer.c b/applications/video_player/src/player/mediaplayer.c
+index 4854b83..73794d2 100644
+--- a/applications/video_player/src/player/mediaplayer.c
++++ b/applications/video_player/src/player/mediaplayer.c
+@@ -386,6 +386,9 @@ static void mp_wait_offscreen(mediaplayer_t *mp)
+ static void mp_do_seek(mediaplayer_t *mp)
+ {
+     mp_dev_priv_t *p = mp->priv;
++    /* Consume this request before reset. A concurrent new seek must remain
++     * pending even if the current reset fails. */
++    atomic_store(&mp->seek_pending, 0);
+     uint32_t target = atomic_load(&mp->seek_target_ms);
+
+     mp_pacer_hold_begin(mp);
+@@ -400,12 +403,12 @@ static void mp_do_seek(mediaplayer_t *mp)
+     srgnvdec_playback_reset(p->playback,
+         srgnvdec_stream_sample_pts_us(p->stream, p->sample_idx));
+     atomic_store(&mp->pos_ms, (uint32_t)p->seek_base_ms);
++    atomic_store(&mp->exhausted, false);
+     if (atomic_load(&mp->paused))
+         atomic_store(&mp->step_one, 1);
+     log_info("seek -> %llums (sync sample %u)",
+              (unsigned long long)p->seek_base_ms, p->sample_idx);
+ out:
+-    atomic_store(&mp->seek_pending, 0);
+     mp_pacer_hold_end(mp);
+ }
+
+@@ -528,15 +531,15 @@ static void *mp_decode_thread(void *arg)
+     int out;
+
+     while (!mp_stop_requested(mp)) {
++        if (atomic_load(&mp->seek_pending)) {
++            mp_do_seek(mp);
++            continue;
++        }
+         if (atomic_load(&mp->exhausted)) {
+             mp_reclaim_free_items(mp);
+             usleep(5000);
+             continue;
+         }
+-        if (atomic_load(&mp->seek_pending)) {
+-            mp_do_seek(mp);
+-            continue;
+-        }
+         if (atomic_load(&mp->rot_request) != p->current_angle) {
+             if (mp_do_rotation(mp, atomic_load(&mp->rot_request)) < 0)
+                 goto decode_error;

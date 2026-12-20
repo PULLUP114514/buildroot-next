@@ -1,0 +1,209 @@
+Subject: [PATCH] app: require successful DRM presentation and index all display images
+
+diff --git a/src/config.h b/src/config.h
+index d44ee9b..128d2ad 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -451,7 +451,6 @@
+
+
+ // ========== Display Image Configuration ==========
+-#define DISPLAYIMG_MAX_COUNT 128
+ #define DISPLAYIMG_MAX_PATH_LENGTH 128
+ #define DISPLAYIMG_PATH "/dispimg/"
+
+diff --git a/src/driver/drm_warpper.c b/src/driver/drm_warpper.c
+index 5c0113c..9d41265 100644
+--- a/src/driver/drm_warpper.c
++++ b/src/driver/drm_warpper.c
+@@ -208,6 +208,7 @@ static void* drm_warpper_display_thread(void *arg){
+         drm_warpper_fence_t *fences[4] = { 0 };
+         int pose_error[4] = {0};
+         int commit_ret = 0;
++        bool video_frame = false, visible_ui = false;
+
+         for(int i = 0; i < 4; i++){
+             layer_t* layer = &drm_warpper->layer[i];
+@@ -255,8 +256,10 @@ static void* drm_warpper_display_thread(void *arg){
+             // 多个待翻帧只上最后一帧(60fps 素材 vs 40Hz 屏，跳帧在此发生)
+             if(drained[i].n > 0){
+                 if(!req) req = drmModeAtomicAlloc();
+-                drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i], p->fb_id,
+-                                         drained[i].items[drained[i].n - 1]->fb_id);
++                uint32_t fb = drained[i].items[drained[i].n - 1]->fb_id;
++                int added = drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i], p->fb_id, fb);
++                if (i == DRM_WARPPER_LAYER_VIDEO && fb && added >= 0)
++                    video_frame = true;
+                 // 惰性挂载：plane 处于 disabled 时随首帧一并启用
+                 if(layer->needs_full_mount){
+                     uint32_t pl = drm_warpper->plane_ids[i];
+@@ -278,6 +281,10 @@ static void* drm_warpper_display_thread(void *arg){
+             }
+             if (move || fade) {
+                 pose_error[i] = add_layer_pose(&req, drm_warpper->plane_ids[i], p, &pose, move, fade);
++                if (i == DRM_WARPPER_LAYER_OVERLAY && !pose_error[i] && move && fade &&
++                    pose.alpha && pose.x < layer->width && pose.x > -layer->width &&
++                    pose.y < layer->height && pose.y > -layer->height)
++                    visible_ui = atomic_load(&drm_warpper->ui_drawn);
+                 if (pose_error[i])
+                     log_error("Could not queue plane %u pose: %d", drm_warpper->plane_ids[i], pose_error[i]);
+             }
+@@ -295,6 +302,10 @@ static void* drm_warpper_display_thread(void *arg){
+             pthread_mutex_lock(&drm_warpper->commit_mutex);
+             ret = drmModeAtomicCommit(drm_warpper->fd, req, 0, NULL);
+             commit_ret = ret;
++            /* The idle spinner plays video with LVGL off-screen. A rendered
++             * overlay becoming visible is the other valid first frame. */
++            if (!ret && (video_frame || visible_ui))
++                atomic_store(&drm_warpper->frame_presented, true);
+             pthread_mutex_unlock(&drm_warpper->commit_mutex);
+             cdt = dw_now_us() - c0;
+             if(cdt > 60000)
+diff --git a/src/driver/drm_warpper.h b/src/driver/drm_warpper.h
+index db6ae4b..8a4a137 100644
+--- a/src/driver/drm_warpper.h
++++ b/src/driver/drm_warpper.h
+@@ -106,6 +106,8 @@ typedef struct {
+   drmVBlank blank;
+   pthread_t display_thread;
+   atomic_int thread_running;
++  atomic_bool ui_drawn;
++  atomic_bool frame_presented;
+ } drm_warpper_t;
+
+
+diff --git a/src/main.c b/src/main.c
+index d4b4c73..882ecb1 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -258,7 +258,9 @@ int main(int argc, char *argv[]){
+
+     // ============ 主循环 ===============
+     while(g_running){
+-        if (bmc_boot_ready_poll(atomic_load(&g_lvgl_drm_warp.frame_ready) &&
++        if (bmc_boot_ready_poll(atomic_load(&g_drm_warpper.frame_presented) &&
++                                atomic_load(&g_drm_warpper.thread_running) &&
++                                atomic_load(&g_lvgl_drm_warp.frame_ready) &&
+                                 atomic_load(&g_lvgl_drm_warp.running)) > 0)
+             log_info("BMC acknowledged complete application startup");
+ #ifndef _WIN32
+diff --git a/src/render/lvgl_drm_warp.c b/src/render/lvgl_drm_warp.c
+index 2ed3847..f28ecd1 100644
+--- a/src/render/lvgl_drm_warp.c
++++ b/src/render/lvgl_drm_warp.c
+@@ -50,6 +50,8 @@ static void lvgl_drm_warp_flush_cb(lv_display_t * disp, const lv_area_t * area,
+             for (int y = area->y1; y <= area->y2; ++y, px_map += stride, dst += fb->pitch)
+                 ui_palette_row(dst, (const uint32_t *)px_map, lv_area_get_width(area));
+         }
++        if (lv_display_flush_is_last(disp))
++            atomic_store(&lvgl_drm_warp->drm_warpper->ui_drawn, true);
+     }
+
+     if (lv_display_flush_is_last(disp))
+diff --git a/src/ui_screens/platform/ui_backend_device.c b/src/ui_screens/platform/ui_backend_device.c
+index 8739921..7abc041 100644
+--- a/src/ui_screens/platform/ui_backend_device.c
++++ b/src/ui_screens/platform/ui_backend_device.c
+@@ -58,12 +58,12 @@ static apps_t *s_apps;
+
+ // ================= 扩列图 (原 actions_displayimg.c) =================
+ typedef struct {
+-    char img_path[DISPLAYIMG_MAX_PATH_LENGTH];
++    char *img_path;
+     bool is_gif;
+ } dispimg_file_t;
+
+ static struct {
+-    dispimg_file_t files[DISPLAYIMG_MAX_COUNT];
++    dispimg_file_t *files;
+     int  count;
+     int  index;
+     char forced[DISPLAYIMG_MAX_PATH_LENGTH]; // IPC 强制显图 (优先于列表)
+@@ -88,30 +88,59 @@ static int dispimg_type(const char *name) // 0=jpg 1=png 2=bmp 3=gif -1=非法
+     return -1;
+ }
+
++static void dispimg_free(dispimg_file_t *files, int count)
++{
++    for (int i = 0; i < count; ++i) free(files[i].img_path);
++    free(files);
++}
++
+ static void dispimg_scan(void)
+ {
+-    s_di.revision++;
+-    s_di.count = 0;
+-    s_di.index = 0;
+-    s_di.forced_active = false;
+     DIR *dir = opendir(DISPLAYIMG_PATH);
+     if (!dir) {
+         log_error("dispimg: open dir %s failed", DISPLAYIMG_PATH);
+         return;
+     }
+-    struct dirent *e;
+-    while ((e = readdir(dir)) != NULL && s_di.count < DISPLAYIMG_MAX_COUNT) {
++    dispimg_file_t *files = NULL;
++    int count = 0, capacity = 0;
++    for (;;) {
++        errno = 0;
++        struct dirent *e = readdir(dir);
++        if (!e) {
++            if (errno) goto failed;
++            break;
++        }
+         int t = dispimg_type(e->d_name);
+         if (t < 0) continue;
+-        char abs[PATH_MAX];
++        char abs[PATH_MAX], path[PATH_MAX + 3];
+         join_path(abs, sizeof(abs), DISPLAYIMG_PATH, e->d_name);
+         if (!path_is_file(abs)) continue;
+-        set_lvgl_path(s_di.files[s_di.count].img_path, DISPLAYIMG_MAX_PATH_LENGTH, abs);
+-        s_di.files[s_di.count].is_gif = (t == 3);
+-        s_di.count++;
++        if (count == capacity) {
++            if (capacity > INT_MAX / 2) goto failed;
++            capacity = capacity ? 2 * capacity : 32;
++            if ((size_t)capacity > SIZE_MAX / sizeof(*files)) goto failed;
++            dispimg_file_t *next = realloc(files, (size_t)capacity * sizeof(*files));
++            if (!next) goto failed;
++            files = next;
++        }
++        set_lvgl_path(path, sizeof(path), abs);
++        files[count].img_path = strdup(path);
++        if (!files[count].img_path) goto failed;
++        files[count++].is_gif = (t == 3);
+     }
+     closedir(dir);
+-    log_info("dispimg: found %d valid files", s_di.count);
++    dispimg_free(s_di.files, s_di.count);
++    s_di.files = files;
++    s_di.count = count;
++    s_di.index = 0;
++    s_di.forced_active = false;
++    s_di.revision++;
++    log_info("dispimg: found %d valid files", count);
++    return;
++failed:
++    closedir(dir);
++    dispimg_free(files, count);
++    log_error("dispimg: incomplete scan, keeping previous list");
+ }
+
+ const char *ui_backend_dispimg_size(void)
+diff --git a/src/ui_screens/screens/screen_displayimg.c b/src/ui_screens/screens/screen_displayimg.c
+index e7a2982..6b285a2 100644
+--- a/src/ui_screens/screens/screen_displayimg.c
++++ b/src/ui_screens/screens/screen_displayimg.c
+@@ -5,10 +5,11 @@
+ #include "ui_screens/ui_backend.h"
+ #include "ui_metrics.h"
+ #include <string.h>
++#include <limits.h>
+
+ static struct {
+     lv_obj_t *root, *image, *empty, *message, *counter, *path;
+-    char shown[256];
++    char shown[PATH_MAX + 3];
+     unsigned revision;
+ } view;
+
