@@ -24,6 +24,15 @@
 
 主界面返回 1 时，监护程序等待 2 秒再尝试启动，不会卸载和重挂 SD 卡。开机挂载与插拔检测仍由原有流程处理。
 
+## 格式化数据盘
+
+打开确认页时，系统记录当前 SD 卡在内核中的设备序号。确认后若换卡、重新插拔、无法读取设备序号或有其他任务持有挂载锁，格式化会停止。请退出维护页，检查插入的卡，再重新进入确认。若在分区操作开始后拔卡，原卡可能已经部分改写，停止操作不会回滚原卡。
+
+主界面、BusyBox 的 `fdisk` 和 dosfstools 的 `mkfs.fat` 需要随同一版系统部署。主界面向工具传入 `--epass-diskseq`，工具会在已打开的写入描述符上核验该序号。旧版工具不支持该选项时，格式化会报错。挂载锁与热插拔保护在离开维护页时一起释放。
+
 ## 回归测试
 
 将 `DRM_SRC` 设为已应用 Buildroot 补丁的主界面源码根目录，从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。
+
+
+运行 `python3 board/rhodesisland/epass-next/tests/test_sd_format.py -v` 前，另外设置 `BUSYBOX` 和 `MKFS_FAT` 指向已应用本板补丁、动态链接的主机版 BusyBox 和 mkfs.fat。BusyBox 需启用可写 fdisk。测试在临时目录用普通稀疏文件模拟整卡及分区，替代内核设备序号、挂载和分区重读操作。实际执行两种主机工具，不使用块设备。

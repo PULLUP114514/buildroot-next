@@ -1,0 +1,29 @@
+Subject: [PATCH] refuse unconfirmed media before modifying the open device
+
+Check BLKGETDISKSEQ on the actual writable file descriptor. The board
+passes an explicit option so an older tool also fails closed.
+
+Upstream: Board specific (ePass maintenance UI)
+
+--- a/util-linux/fdisk.c
++++ b/util-linux/fdisk.c
+@@ -3059,0 +3060,10 @@
++#if ENABLE_FEATURE_FDISK_WRITABLE
++	ullong required_diskseq = 0;
++	if (argc > 1 && is_prefixed_with(argv[1], "--epass-diskseq=")) {
++		required_diskseq = xatoull(argv[1] + sizeof("--epass-diskseq=") - 1);
++		if (!required_diskseq)
++			bb_show_usage();
++		argv[1] = argv[0];
++		argv++;
++	}
++#endif
+@@ -3144,0 +3155,8 @@
++	if (required_diskseq) {
++		ullong actual;
++#ifndef BLKGETDISKSEQ
++# define BLKGETDISKSEQ _IOR(0x12,128,ullong)
++#endif
++		if (ioctl(dev_fd, BLKGETDISKSEQ, &actual) != 0 || actual != required_diskseq)
++			bb_simple_error_msg_and_die("disk changed");
++	}
