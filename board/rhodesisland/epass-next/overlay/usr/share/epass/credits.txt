@@ -1,0 +1,92 @@
+linux-sunxi 社区
+感谢社区为全志平台提供的开发文档和 Linux 支持。
+https://linux-sunxi.org/
+https://github.com/linux-sunxi
+
+Linux 内核
+https://www.kernel.org/
+
+Buildroot · 系统构建
+https://buildroot.org/
+
+OpenSBI · 启动固件
+https://github.com/riscv-software-src/opensbi
+
+BusyBox · 系统工具
+https://busybox.net/
+
+apk-tools · 软件包管理
+https://gitlab.alpinelinux.org/alpine/apk-tools
+
+感谢以上社区和以下开源库的作者与维护者。
+
+Linux 系统和预装应用
+至少使用了 20 个外部开源库项目。
+
+界面与输入
+
+LVGL · 界面绘制
+https://lvgl.io/
+
+FreeType · 字体渲染
+https://freetype.org/
+
+libdrm · 显示控制
+https://gitlab.freedesktop.org/mesa/libdrm
+
+libevdev · 输入事件
+https://wiki.freedesktop.org/Software/libevdev/
+
+libvterm · 终端模拟
+https://www.leonerd.org.uk/code/libvterm/
+
+图像与声音
+
+libpng · PNG 图片
+https://www.libpng.org/pub/png/libpng.html
+
+libjpeg-turbo · JPEG 图片
+https://libjpeg-turbo.org/
+
+stb_image · 图像解码
+https://github.com/nothings/stb
+
+TinyALSA · 音频输出
+https://github.com/tinyalsa/tinyalsa
+
+FAAD2 · AAC 解码
+https://github.com/knik0/faad2
+
+dr_libs · MP3、WAV 和 FLAC
+https://github.com/mackron/dr_libs
+
+数据与安全
+
+cJSON · JSON 解析
+https://github.com/DaveGamble/cJSON
+
+Jansson · JSON 解析
+https://github.com/akheron/jansson
+
+zlib · 数据压缩
+https://zlib.net/
+
+Mbed TLS · 软件包签名验证
+https://github.com/Mbed-TLS/mbedtls
+
+micro-ecc · 身份认证
+https://github.com/kmackay/micro-ecc
+
+系统与存储
+
+musl · C 标准库
+https://musl.libc.org/
+
+i2c-tools · I2C 通信
+https://git.kernel.org/pub/scm/utils/i2c-tools/i2c-tools.git/
+
+util-linux · 存储设备识别
+https://github.com/util-linux/util-linux
+
+e2fsprogs · 文件系统维护
+https://e2fsprogs.sourceforge.net/

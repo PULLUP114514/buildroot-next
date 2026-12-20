@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+
+ubi=/sys/class/ubi/ubi1
+device=/dev/ubi1
+ctrl=/sys/class/power_supply/epass-bmc/bmc_control
+read -r mtd < "$ubi/mtd_num"
+[ "$(cat "/sys/class/mtd/mtd$mtd/name")" = data ]
+[ "$(cat "$ubi/ro_mode")" = 0 ]
+[ "$(cat "$ubi/min_io_size")" = 2048 ]
+[ "$(cat "$ubi/eraseblock_size")" = 126976 ]
+read -r free < "$ubi/avail_eraseblocks"
+read -r count < "$ubi/volumes_count"
+case "$count" in 1|2) ;; *) exit 0 ;; esac
+
+volume() {
+    for v in "${ubi}_"*; do
+        if [ "$(cat "$v/name")" = "$1" ]; then
+            [ "$(cat "$v/type")" = dynamic ] && [ "$(cat "$v/alignment")" = 1 ] || return 1
+            echo "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+source=$(volume rootfs_data)
+[ "$(cat "$source/corrupted")" = 0 ] && [ "$(cat "$source/upd_marker")" = 0 ] || exit 1
+read -r size < "$source/reserved_ebs"
+node=/dev/${source##*/}
+if [ "$count" = 1 ] && [ "$free" = 0 ]; then exit 0; fi
+
+expand() {
+    read -r current < "$1/reserved_ebs"
+    read -r available < "$ubi/avail_eraseblocks"
+    [ "$available" -gt 0 ] || return 0
+    total=$((current + available))
+    [ "$total" -le "$2" ]
+    /usr/sbin/ubirsvol "$device" -N rootfs_data -S "$total"
+    [ "$(cat "$1/reserved_ebs")" = "$total" ]
+}
+
+work=$(mktemp -d /dev/epass-grow.XXXXXX)
+export TMPDIR="$work"
+old=$work/old
+new=$work/new
+extended=0
+cleanup() {
+    if [ "$extended" = 1 ]; then echo boot-grow-done > "$ctrl" || :; fi
+    umount "$new" 2>/dev/null || :
+    umount "$old" 2>/dev/null || :
+    rm -f "$work/image" "$work/diff"
+    rmdir "$new" "$old" "$work" 2>/dev/null || :
+}
+trap cleanup EXIT
+mkdir "$old" "$new"
+mount -t ubifs -o ro,noatime,chk_data_crc,bulk_read ubi1:rootfs_data "$old"
+
+# UBIFS validates the superblock on mount. Its max_leb_cnt bounds native growth.
+limit=$(hexdump -s 44 -n 4 -e '1/4 "%u"' "$node")
+case "$limit" in ''|*[!0-9]*) exit 1 ;; esac
+if [ "$count" = 1 ] && [ "$limit" -ge "$((size + free))" ]; then
+    umount "$old"
+    expand "$source" "$limit"
+    exit 0
+fi
+
+# An old kernel-created UBIFS has no room to increase its LPT height.
+# Tie the only disposable staging volume to the mounted source UUID.
+uuid=$(hexdump -s 108 -n 16 -e '16/1 "%02x"' "$node")
+[ "${#uuid}" = 32 ] && [ "$uuid" != 00000000000000000000000000000000 ] || exit 1
+stage=epass-grow-$uuid
+if [ "$count" = 2 ]; then
+    target=$(volume "$stage") || exit 0
+    read -r spare < "$target/reserved_ebs"
+else
+    spare=$free
+fi
+[ "$spare" -ge "$size" ] || exit 0
+[ "$(cat "$ubi/total_eraseblocks")" -le 4096 ]
+echo boot-grow-start > "$ctrl"
+extended=1
+echo "preinit: copying rootfs_data into a growable UBIFS"
+gzip -dc /usr/share/epass/grow.ubifs.gz > "$work/image"
+if [ "$count" = 1 ]; then
+    ubimkvol "$device" -N "$stage" -m
+    target=$(volume "$stage")
+fi
+ubiupdatevol "/dev/${target##*/}" "$work/image"
+rm "$work/image"
+capacity=$(hexdump -s 44 -n 4 -e '1/4 "%u"' "/dev/${target##*/}")
+[ "$capacity" = 4096 ]
+mount -t ubifs -o rw,noatime,chk_data_crc "ubi1:$stage" "$new"
+rsync -aHXXS --numeric-ids --modify-window=-1 "$old/" "$new/"
+umount "$new"
+mount -t ubifs -o ro,noatime,chk_data_crc,bulk_read "ubi1:$stage" "$new"
+rsync -aHXXnci --numeric-ids --modify-window=-1 --delete "$old/" "$new/" > "$work/diff"
+[ ! -s "$work/diff" ]
+umount "$new"
+umount "$old"
+
+# UBI replaces the old name atomically. A reset after this point takes the
+# native growth path on the next boot, with the verified copy already active.
+/usr/sbin/ubirename "$device" "$stage" rootfs_data
+expand "$target" "$capacity"

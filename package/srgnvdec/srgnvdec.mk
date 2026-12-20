@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-SRGNVDEC_VERSION = 1726156b646452fab9e5a13a3ae846474e85dc2a
+SRGNVDEC_VERSION = 20c0e38ee0d227718accaa088f3fbf4b05227e21
 SRGNVDEC_SITE = https://github.com/rhodesepass/libsrgnvdec.git
 SRGNVDEC_SITE_METHOD = git
 SRGNVDEC_LICENSE = GPL-3.0+

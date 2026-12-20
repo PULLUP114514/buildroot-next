@@ -456,7 +456,31 @@ def finish_fel(port, images, timeout, bridge_bin=None, *, nand_recovery=False):
     raise RuntimeError(f"USB 端口 {port.name} 在维护结束后未检测到 ePass 的正常 USB 模式")
 
 
-def flash_touch(args, port):
+def erase_touch(port):
+    import usb.core
+    import usb.util
+
+    bridge = usb.core.find(idVendor=0x1a86, idProduct=0x8010,
+                           bus=int((port / "busnum").read_text()),
+                           address=int((port / "devnum").read_text()))
+    if bridge is None or bridge.serial_number != BRIDGE_SERIAL:
+        raise RuntimeError("CH32 擦除前未找到原 USB 桥")
+
+    def command(request, expected):
+        if bridge.write(0x01, request, timeout=2000) != len(request) or bytes(
+                bridge.read(0x81, 64, timeout=5000)) != expected:
+            raise RuntimeError("CH32V006 识别或主 Flash 擦除失败")
+
+    try:
+        # uopbridge 的 02/01 仅触发主 Flash mass erase，不下发 loader 或编程数据。
+        command(bytes.fromhex("81 0d 01 02"), bytes.fromhex("82 0d 05 4e 00 62 06 20"))
+        command(bytes.fromhex("81 02 01 01"), bytes.fromhex("82 02 01 01"))
+        command(bytes.fromhex("81 0d 01 ff"), bytes.fromhex("82 0d 01 ff"))
+    finally:
+        usb.util.dispose_resources(bridge)
+
+
+def flash_touch(args, port, *, erase_only=False):
     if not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", port.name):
         raise ValueError("无法确定 CH32 烧录的 USB 物理端口")
     if [device for device in USB_DEVICES.iterdir() if usb_id(device) == BRIDGE_USB_ID] != [port]:
@@ -464,17 +488,26 @@ def flash_touch(args, port):
     command = [str(args.openocd), "-f", str(WCH_OPENOCD_CONFIG),
                "-c", f"adapter serial {BRIDGE_SERIAL}", "-c", f"adapter usb location {port.name}",
                "-c", "gdb_port disabled; tcl_port disabled; telnet_port disabled", "-c", "init"]
-    image = args.touch_image.read_bytes()
-    print("CH32 主 Flash 全片擦除、重写和回读", flush=True)
+    image = b"" if erase_only else args.touch_image.read_bytes()
+    print("CH32 主 Flash 全片擦除和回读" if erase_only else "CH32 主 Flash 全片擦除、重写和回读", flush=True)
     with tempfile.TemporaryDirectory(prefix="epass-wch-") as directory:
         # 固定文件名避免把用户路径当成 Tcl 代码。
         work = Path(directory)
-        (work / "image.bin").write_bytes(image)
-        run(*command, "-c", "halt", "-c", "program image.bin 0x00000000",
+        program = []
+        if erase_only:
+            erase_touch(port)
+            if bridge_device() != port:
+                raise RuntimeError("CH32 回读前 USB 桥已变化")
+        else:
+            (work / "image.bin").write_bytes(image)
+            program = ["-c", "program image.bin 0x00000000"]
+        run(*command, "-c", "halt", *program,
             "-c", f"dump_image readback.bin 0x00000000 {CH32_FLASH_SIZE}", "-c", "shutdown",
             cwd=work, timeout=args.timeout)
         if (work / "readback.bin").read_bytes() != image.ljust(CH32_FLASH_SIZE, b"\xff"):
             raise ValueError("CH32 主 Flash 回读不一致")
+    if erase_only:
+        return
     if bridge_device() != port:
         raise RuntimeError("USB 桥设备位置已变化，停止 CH32 复位")
     run(*command, "-c", "wlink_reset_resume",

@@ -1,0 +1,10 @@
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: epass-ime
+Description: ePass slider input engine and LVGL overlay
+Version: 1
+Requires: lvgl
+Libs: -L${libdir} -lepass-ime
+Cflags: -I${includedir}/epass-ime

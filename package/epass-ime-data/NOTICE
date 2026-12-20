@@ -1,0 +1,5 @@
+The general vocabulary in words.bin is derived from Android Pinyin IME via
+https://github.com/rime/rime-pinyin-simp (615f87326eb3a03bc529c1e0c63b2f6bd30fa456).
+See AUTHORS and LICENSE for the Apache-2.0 terms.
+ePass filters by font coverage, orders entries by frequency and compiles
+numeric full-spelling and initial indexes with a supplemental game glossary.
