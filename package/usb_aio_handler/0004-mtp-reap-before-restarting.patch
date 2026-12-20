@@ -1,0 +1,340 @@
+Subject: [PATCH] mtp: retain session ownership until the previous worker has exited
+
+Upstream: Pending
+
+--- a/src/funcs/mtp/fs_handles_db.c
++++ b/src/funcs/mtp/fs_handles_db.c
+@@ -266,5 +266,6 @@
+ 		}
+
+-		entry_close(fsh, fsh->entry_list);
++        for (fs_entry *entry = fsh->entry_list; entry; entry = entry->next)
++            entry_close(fsh, entry);
+
+ 		// Free pool memory
+--- a/src/funcs/mtp/inotify.c
++++ b/src/funcs/mtp/inotify.c
+@@ -33,5 +33,6 @@
+ #include <sys/prctl.h>
+ #include <unistd.h>
+-#include <signal.h>
++#include <poll.h>
++#include <errno.h>
+
+ #include "mtp.h"
+@@ -91,9 +92,4 @@
+
+ 	return 0;
+-}
+-
+-static void *inotify_gotsig(int sig, siginfo_t *info, void *ucontext)
+-{
+-	return NULL;
+ }
+
+@@ -112,5 +108,5 @@
+ 	char inotify_buffer[INOTIFY_RD_BUF_SIZE] __attribute__ ((aligned(__alignof__(struct inotify_event))));
+ 	const struct inotify_event *event;
+-	struct sigaction sa;
++
+
+ 	prctl(PR_SET_NAME, (unsigned long) __func__);
+@@ -118,16 +114,11 @@
+ 	ctx = (mtp_ctx *)arg;
+
+-	sa.sa_handler = NULL;
+-	sa.sa_sigaction =  (void *)inotify_gotsig;
+-	sa.sa_flags = SA_SIGINFO;
+-	sigemptyset(&sa.sa_mask);
+-
+-	if (sigaction(SIGUSR1, &sa, NULL) < 0)
+-	{
+-		return (void *)-1;
+-	}
+-
+-	for (;;)
+-	{
++    /* A stop signal can arrive before read(). Bound idle waits even then. */
++    struct pollfd notify = { .fd = ctx->inotify_fd, .events = POLLIN };
++    while (!ctx->inotify_stopping)
++    {
++        int ready = poll(&notify, 1, 250);
++        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
++        if (ready < 0 || !(notify.revents & POLLIN) || ctx->inotify_stopping) break;
+ 		memset(inotify_buffer,0,sizeof(inotify_buffer));
+
+@@ -340,5 +331,7 @@
+ 	if( ctx )
+ 	{
+-		ctx->inotify_fd = inotify_init1(0x00);
++		atomic_init(&ctx->inotify_stopping, 0);
++        ctx->inotify_fd = inotify_init1(IN_CLOEXEC);
++        if (ctx->inotify_fd < 0) return 0;
+
+ 		PRINT_DEBUG("init_inotify_handler : inotify_fd = %d", ctx->inotify_fd);
+@@ -347,5 +340,9 @@
+ 			/* 小栈：musl 默认 128KB/线程，见内存预算 */
+ 			extern int mtp_module_create_inotify_thread(pthread_t * t, void *(*fn)(void *), void * arg);
+-			mtp_module_create_inotify_thread(&ctx->inotify_thread, inotify_thread, ctx);
++			if (mtp_module_create_inotify_thread(&ctx->inotify_thread, inotify_thread, ctx)) {
++                close(ctx->inotify_fd);
++                ctx->inotify_fd = -1;
++                return 0;
++            }
+ 		}
+
+@@ -364,5 +361,5 @@
+ 		if( ctx->inotify_fd != -1 )
+ 		{
+-			pthread_kill( ctx->inotify_thread, SIGUSR1);
++			ctx->inotify_stopping = 1;
+ 			pthread_join( ctx->inotify_thread, &ret);
+ 			close( ctx->inotify_fd );
+--- a/src/funcs/mtp/mtp.c
++++ b/src/funcs/mtp/mtp.c
+@@ -101,5 +101,4 @@
+ 			goto init_error;
+
+-		inotify_handler_init( ctx );
+ 		/* msgqueue_handler_init 已移除：本机内核无 mqueue 支持 */
+
+@@ -114,4 +113,5 @@
+ 			goto init_error;
+
++		inotify_handler_init( ctx );
+ 		PRINT_DEBUG("init_mtp_responder : Ok !");
+
+@@ -147,4 +147,9 @@
+ 	{
+ 		inotify_handler_deinit( ctx );
++        if (ctx->fs_db) deinit_fs_db(ctx->fs_db);
++        for (int i = 0; i < MAX_STORAGE_NB; i++) {
++            free(ctx->storages[i].root_path);
++            free(ctx->storages[i].description);
++        }
+
+ 		if(ctx->wrbuffer)
+--- a/src/funcs/mtp/mtp.h
++++ b/src/funcs/mtp/mtp.h
+@@ -28,6 +28,7 @@
+
+ #include <signal.h>
++#include <stdatomic.h>
+
+-extern volatile sig_atomic_t shutdown_requested;
++extern atomic_bool shutdown_requested;
+
+ #define MAX_STORAGE_NB 16
+@@ -133,4 +134,5 @@
+
+ 	int inotify_fd;
++	atomic_bool inotify_stopping;
+ 	pthread_t inotify_thread;
+ 	pthread_mutexattr_t inotify_mutex_attr;
+--- a/src/funcs/mtp/mtp_module.c
++++ b/src/funcs/mtp/mtp_module.c
+@@ -1,9 +1,9 @@
+ /* 替代 umtprd.c：main/check_running/msgqueue 全部去掉（内核无 mqueue），
+  * 定义 usb_gadget.c/inotify.c 引用的全局符号，并接入 usb_aio_handler 模块接口。 */
++#include "buildconf.h"
+ #include "mtp_module.h"
+ #include "aio_log.h"
+ #include "aio_util.h"
+
+-#include "buildconf.h"
+ #include "mtp.h"
+ #include "usb_gadget.h"
+@@ -24,10 +24,11 @@
+
+ mtp_ctx * mtp_context;
+-volatile sig_atomic_t shutdown_requested = 0;
++atomic_bool shutdown_requested = 0;
+
+ static struct {
+     pthread_t thread;
+     bool running;
+-    uf_event_sink_t *sink;
++    uf_event_sink_t sink; /* Manager reuses its own sink for the next function. */
++    bool initialized;
+     sem_t ready;      /* 描述符写完后 post，start() 据此才返回，避免过早 bind UDC */
+     bool ready_posted;
+@@ -56,6 +57,6 @@
+         UF_EVT_ENABLE, UF_EVT_DISABLE, UF_EVT_SUSPEND, UF_EVT_RESUME,
+     };
+-    if (evt >= 0 && evt <= 3 && MT.sink)
+-        MT.sink->emit(MT.sink, map[evt]);
++    if (evt >= 0 && evt <= 3 && !shutdown_requested && MT.sink.emit)
++        MT.sink.emit(&MT.sink, map[evt]);
+ }
+
+@@ -84,8 +85,9 @@
+         usb_gadget * usb_ctx = init_usb_mtp_gadget(mtp_context);
+         /* init_usb_mtp_gadget 内部已把描述符写入 ep0，此刻 ffs 就绪，放行 start() */
++        MT.initialized = usb_ctx != NULL;
+         mark_ready();
+         if (usb_ctx) {
+             mtp_set_usb_handle(mtp_context, usb_ctx, mtp_context->usb_cfg.usb_max_packet_size);
+-            handle_ffs_ep0(usb_ctx);
++            if (!shutdown_requested) handle_ffs_ep0(usb_ctx);
+             deinit_usb_mtp_gadget(usb_ctx);
+             failed = 0;
+@@ -94,8 +96,4 @@
+         }
+
+-        if (mtp_context->fs_db) {
+-            deinit_fs_db(mtp_context->fs_db);
+-            mtp_context->fs_db = 0;
+-        }
+         mtp_deinit_responder(mtp_context);
+         mtp_context = NULL;
+@@ -105,8 +103,8 @@
+     mark_ready(); /* 任何早退路径也要放行 start()，别让它干等超时 */
+
+-    if (!shutdown_requested && MT.sink) {
++    if (MT.initialized && !shutdown_requested && MT.sink.emit) {
+         /* 正常结束（host 40s 未枚举 select 超时）或出错：都交给 manager 回 greeter */
+         log_info("mtp: session ended (failed=%d)", failed);
+-        MT.sink->emit(MT.sink, UF_EVT_FATAL);
++        MT.sink.emit(&MT.sink, UF_EVT_FATAL);
+     }
+     sem_post(&MT.done);
+@@ -114,5 +112,30 @@
+ }
+
++/* Only the manager changes running and reaps workers. The legacy responder
++ * uses one global context, so a timed out worker must keep ownership until
++ * it has stopped every callback and signalled done. */
++static int reap_mtp(bool wait) {
++    if (!MT.running) return 0;
++    struct timespec ts;
++    if (wait) {
++        if (clock_gettime(CLOCK_REALTIME, &ts)) return -1;
++        ts.tv_sec += 6;
++    }
++    int rc;
++    do {
++        rc = wait ? sem_timedwait(&MT.done, &ts) : sem_trywait(&MT.done);
++    } while (rc && errno == EINTR);
++    if (rc) return -1;
++    if (pthread_join(MT.thread, NULL)) return -1;
++    sem_destroy(&MT.done);
++    sem_destroy(&MT.ready);
++    MT.running = false;
++    return 0;
++}
++
++static void mtp_stop(void);
++
+ static int mtp_pre_start(void) {
++    if (reap_mtp(false)) return -1;
+     /* 复刻 usbctl mtp_start 的 conf 选择：按 /sd 真实挂载状态选 conf，
+      * 不再看 /tmp/sd_mounted 标志文件 */
+@@ -127,13 +150,21 @@
+
+ static int mtp_start(uf_event_sink_t *sink) {
++    if (reap_mtp(false)) {
++        log_error("mtp: previous session still stopping");
++        return -1;
++    }
+     struct sigaction sa = { 0 };
+     sa.sa_handler = sigusr1_noop;
+-    sigaction(SIGUSR1, &sa, NULL); /* pthread_kill 打断阻塞 I/O 用，不能缺省杀进程 */
+-
+-    MT.sink = sink;
++    if (sigaction(SIGUSR1, &sa, NULL)) return -1; /* pthread_kill 打断阻塞 I/O 用，不能缺省杀进程 */
++
++    MT.sink = *sink;
++    MT.initialized = false;
+     shutdown_requested = 0;
+     MT.ready_posted = false;
+-    sem_init(&MT.ready, 0, 0);
+-    sem_init(&MT.done, 0, 0);
++    if (sem_init(&MT.ready, 0, 0)) return -1;
++    if (sem_init(&MT.done, 0, 0)) {
++        sem_destroy(&MT.ready);
++        return -1;
++    }
+     if (aio_thread_create(&MT.thread, mtp_thread, NULL, 64 * 1024) != 0) {
+         sem_destroy(&MT.ready);
+@@ -144,9 +175,16 @@
+     /* 等描述符写完（最多 3s，umtprd 初始化含 fs_db 扫描比 epass 慢）再返回，manager 才能 bind UDC */
+     struct timespec ts;
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    ts.tv_sec += 3;
+-    if (sem_timedwait(&MT.ready, &ts) != 0)
+-        log_error("mtp: descriptor-ready wait timed out");
+-    sem_destroy(&MT.ready);
++    int rc = clock_gettime(CLOCK_REALTIME, &ts);
++    if (!rc) {
++        ts.tv_sec += 3;
++        do {
++            rc = sem_timedwait(&MT.ready, &ts);
++        } while (rc && errno == EINTR);
++    }
++    if (rc || !MT.initialized) {
++        log_error("mtp: descriptors unavailable");
++        mtp_stop();
++        return -1;
++    }
+     return 0;
+ }
+@@ -155,27 +193,7 @@
+     if (!MT.running) return;
+     shutdown_requested = 1;
+-    /* 戳一下，打断可能阻塞在 ep 读写上的 I/O。但不能只靠这一发：信号若赶在
+-     * ep0 线程进入 select 之前送达，就被 no-op handler 吃掉了 —— 真正保底的是
+-     * handle_ffs_ep0 里 1s 的 select 超时。 */
+     pthread_kill(MT.thread, SIGUSR1);
+-
+-    /* 带超时地回收：stop() 是 manager 主循环同步调用的，在这儿无限期 join
+-     * 等于把整个状态机(切换 + ctl socket)一起赔进去。 */
+-    struct timespec ts;
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    ts.tv_sec += 6;
+-    int rc;
+-    while ((rc = sem_timedwait(&MT.done, &ts)) != 0 && errno == EINTR)
+-        ;
+-    if (rc != 0) {
+-        /* 宁可泄漏一个线程，也不能让 manager 死掉：至少 USB 还能切回 greeter */
+-        log_error("mtp: ep0 线程 6s 未退出，detach 放弃回收");
+-        pthread_detach(MT.thread);
+-    } else {
+-        pthread_join(MT.thread, NULL);
+-        sem_destroy(&MT.done);
+-    }
+-    MT.running = false;
+-    MT.sink = NULL;
++    if (reap_mtp(true))
++        log_error("mtp: shutdown incomplete, deferring the next MTP session");
+ }
+
+--- a/src/funcs/mtp/usb_gadget.c
++++ b/src/funcs/mtp/usb_gadget.c
+@@ -53,4 +53,5 @@
+ #include "mtp.h"
+ #include "mtp_constant.h"
++#include "inotify.h"
+
+ #include "usbstring.h"
+@@ -768,5 +769,5 @@
+ 		 * 返回，mtp_stop 的 pthread_join 跟着永久阻塞，manager 主循环(切换 +
+ 		 * ctl socket)整个死掉，主机侧表现为 USB 设备彻底消失。 */
+-		timeout.tv_sec = enum_window ? enum_window : 1;
++		timeout.tv_sec = 1;
+ 		timeout.tv_usec = 0;
+ 		ret = select(ctx->usb_device+1, &read_set, NULL, NULL, &timeout);
+@@ -785,5 +786,5 @@
+ 		{
+ 			/* 运行期的空转：唯一目的就是回到 while 去看 shutdown_requested */
+-			if( !enum_window )
++			if( !enum_window || --enum_window )
+ 				continue;
+
+@@ -1212,4 +1213,7 @@
+ 		}
+
++        /* The watcher also uses usbctx and the handle database. */
++        inotify_handler_deinit(mtp_context);
++
+ 		if(usbctx->usb_config)
+ 		{

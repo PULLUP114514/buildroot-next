@@ -1,0 +1,307 @@
+Subject: [PATCH] mtp: load the matching volume list directly and bind SD paths to the original mount
+
+Upstream: Pending
+
+--- a/src/funcs/mtp/fs_handles_db.c
++++ b/src/funcs/mtp/fs_handles_db.c
+@@ -562,7 +562,7 @@
+ 	full_path = NULL;
+
+-	if( !entry )
+-	{
+-		PRINT_ERROR("build_full_path : NULL entry !");
++    if (!entry || !root_path)
++    {
++        PRINT_ERROR("build_full_path : missing entry or storage");
+ 		return full_path;
+ 	}
+@@ -697,5 +697,7 @@
+ 		free(full_path);
+
+-		if( strncmp(root_path, retpath, root_path_len ) )
++		if (!retpath) return NULL;
++        if (strncmp(root_path, retpath, root_path_len) ||
++            (root_path_len > 1 && retpath[root_path_len] && retpath[root_path_len] != '/'))
+ 		{
+ 			// Different Storage root path ! System path traversal attempt ?
+@@ -715,5 +717,5 @@
+ #endif
+
+-	return retpath;
++	return mtp_pin_path(db->mtp_ctx, retpath);
+ }
+
+--- a/src/funcs/mtp/mtp.c
++++ b/src/funcs/mtp/mtp.c
+@@ -65,4 +65,5 @@
+ 	{
+ 		memset(ctx,0,sizeof(mtp_ctx));
++        ctx->sd_fd = -1;
+
+ 		ctx->usb_wr_buffer_max_size = CONFIG_MAX_TX_USB_BUFFER_SIZE;
+@@ -148,4 +149,5 @@
+ 		inotify_handler_deinit( ctx );
+         if (ctx->fs_db) deinit_fs_db(ctx->fs_db);
++        if (ctx->sd_fd >= 0) close(ctx->sd_fd);
+         for (int i = 0; i < MAX_STORAGE_NB; i++) {
+             free(ctx->storages[i].root_path);
+@@ -739,5 +741,6 @@
+ 	PRINT_DEBUG("mtp_add_storage : %s", path );
+
+-	if (mtp_get_storage_id_by_name(ctx, description) != 0xFFFFFFFF)
++	if (!mtp_storage_available(ctx, path)) return 0;
++    if (mtp_get_storage_id_by_name(ctx, description) != 0xFFFFFFFF)
+ 		return 0x00000000;
+
+@@ -910,5 +913,6 @@
+ 						storage_id,
+ 						ctx->storages[i].root_path );
+-				return ctx->storages[i].root_path;
++				return mtp_storage_available(ctx, ctx->storages[i].root_path) ?
++                    ctx->storages[i].root_path : NULL;
+ 			}
+ 		}
+@@ -962,5 +966,6 @@
+ 						storage_id,
+ 						ctx->storages[i].flags );
+-				return ctx->storages[i].flags;
++				return mtp_storage_available(ctx, ctx->storages[i].root_path) ?
++                    ctx->storages[i].flags : 0xFFFFFFFF;
+ 			}
+ 		}
+--- a/src/funcs/mtp/mtp.h
++++ b/src/funcs/mtp/mtp.h
+@@ -132,4 +132,6 @@
+
+ 	mtp_storage storages[MAX_STORAGE_NB];
++    int sd_fd;
++    uint64_t sd_mount, sd_inode;
+
+ 	int inotify_fd;
+@@ -165,4 +167,8 @@
+ void mtp_set_usb_handle(mtp_ctx * ctx, void * handle, uint32_t max_packet_size);
+
++int mtp_load_volumes(mtp_ctx *context);
++int mtp_storage_available(mtp_ctx *context, const char *path);
++char *mtp_pin_path(mtp_ctx *context, char *path);
++
+ int mtp_load_config_file(mtp_ctx * context, const char * conffile);
+
+--- a/src/funcs/mtp/mtp_cfg.c
++++ b/src/funcs/mtp/mtp_cfg.c
+@@ -728,15 +728,14 @@
+ 				break;
+
+-			if(feof(f))
+-				break;
+-
+ 			execute_line(context, line);
+ 		}while(1);
+
+-		fclose(f);
++        if (ferror(f)) err = -1;
++        if (fclose(f)) err = -1;
+ 	}
+ 	else
+ 	{
+-		PRINT_ERROR("Can't open %s ! Using default settings...", conffile);
++		PRINT_ERROR("Cannot open %s", conffile);
++        return -1;
+ 	}
+
+--- a/src/funcs/mtp/mtp_module.c
++++ b/src/funcs/mtp/mtp_module.c
+@@ -9,5 +9,4 @@
+ #include "usb_gadget.h"
+ #include "usb_gadget_fct.h"
+-#include "default_cfg.h"
+
+ #include <errno.h>
+@@ -79,5 +78,8 @@
+     mtp_context = mtp_init_responder();
+     if (mtp_context) {
+-        mtp_load_config_file(mtp_context, UMTPR_CONF_FILE);
++        if (mtp_load_volumes(mtp_context) || shutdown_requested) {
++            log_error("mtp: storage configuration unavailable");
++            goto cleanup;
++        }
+         /* 断开后的重连由 manager 状态机负责（回 greeter 重选），这里跑一轮就退 */
+         mtp_context->usb_cfg.loop_on_disconnect = 0;
+@@ -96,4 +98,5 @@
+         }
+
++cleanup:
+         mtp_deinit_responder(mtp_context);
+         mtp_context = NULL;
+@@ -137,14 +140,5 @@
+
+ static int mtp_pre_start(void) {
+-    if (reap_mtp(false)) return -1;
+-    /* 复刻 usbctl mtp_start 的 conf 选择：按 /sd 真实挂载状态选 conf，
+-     * 不再看 /tmp/sd_mounted 标志文件 */
+-    const char *src = aio_sd_mounted()
+-        ? "/etc/umtprd/umtprd_sd.conf" : "/etc/umtprd/umtprd_nosd.conf";
+-    char cmd[128];
+-    snprintf(cmd, sizeof(cmd), "cp %s /etc/umtprd/umtprd.conf", src);
+-    if (system(cmd) != 0)
+-        log_info("mtp: conf copy failed (%s), using existing umtprd.conf", src);
+-    return 0;
++    return reap_mtp(false);
+ }
+
+--- a/src/funcs/mtp/mtp_operations/mtp_op_getobjecthandles.c
++++ b/src/funcs/mtp/mtp_operations/mtp_op_getobjecthandles.c
+@@ -29,4 +29,6 @@
+ #include <pthread.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+
+ #include "mtp.h"
+@@ -93,11 +95,17 @@
+ 		// root folder
+ 		parent_handle = 0x00000000;
+-		full_path = mtp_get_storage_root(ctx,storageid);
++        const char *root = mtp_get_storage_root(ctx, storageid);
++        tmp_str = root ? mtp_pin_path(ctx, strdup(root)) : NULL;
++        full_path = tmp_str;
+ 		entry = get_entry_by_handle_and_storageid(ctx->fs_db, parent_handle, storageid);
+ 	}
+
+-	nb_of_handles = 0;
+-
+-	if( full_path )
++    if (!full_path) {
++        pthread_mutex_unlock(&ctx->inotify_mutex);
++        return MTP_RESPONSE_STORE_NOT_AVAILABLE;
++    }
++    nb_of_handles = 0;
++
++    if( full_path )
+ 	{
+ 		// Count the number of files...
+@@ -116,4 +124,5 @@
+ 			pthread_mutex_unlock( &ctx->inotify_mutex );
+
++            free(tmp_str);
+ 			return MTP_RESPONSE_ACCESS_DENIED;
+ 		}
+--- a/src/funcs/mtp/mtp_operations/mtp_op_getstorageids.c
++++ b/src/funcs/mtp/mtp_operations/mtp_op_getstorageids.c
+@@ -53,5 +53,6 @@
+ 	while( (i < MAX_STORAGE_NB) && ctx->storages[i].root_path)
+ 	{
+-		if( !(ctx->storages[i].flags & UMTP_STORAGE_NOTMOUNTED) &&
++		if( mtp_storage_available(ctx, ctx->storages[i].root_path) &&
++            !(ctx->storages[i].flags & UMTP_STORAGE_NOTMOUNTED) &&
+ 			!(ctx->storages[i].flags & UMTP_STORAGE_LOCKED) )
+ 		{
+--- /dev/null
++++ b/src/funcs/mtp/mtp_volumes.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "buildconf.h"
++#include <fcntl.h>
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include "mtp.h"
++
++#ifndef MTP_SD_ROOT
++#define MTP_SD_ROOT "/sd"
++#endif
++#ifndef MTP_CONF_DIR
++#define MTP_CONF_DIR "/etc/umtprd"
++#endif
++#ifndef MTP_MOUNTINFO
++#define MTP_MOUNTINFO "/proc/self/mountinfo"
++#endif
++#ifndef STATX_MNT_ID_UNIQUE
++#define STATX_MNT_ID_UNIQUE 0x4000U
++#endif
++
++static int card_path(const char *path)
++{
++    size_t n = strlen(MTP_SD_ROOT);
++    return !strncmp(path, MTP_SD_ROOT, n) && (!path[n] || path[n] == '/');
++}
++
++/* Keep the original directory open for the full MTP session. A lazy
++ * unmount must never redirect an in-flight operation into the lower tree. */
++static int same_card(mtp_ctx *ctx)
++{
++    struct statx now;
++    return ctx->sd_fd >= 0 &&
++        !statx(AT_FDCWD, MTP_SD_ROOT, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID_UNIQUE | STATX_INO, &now) &&
++        (now.stx_mask & STATX_MNT_ID_UNIQUE) && now.stx_mnt_id == ctx->sd_mount &&
++        now.stx_ino == ctx->sd_inode;
++}
++
++static void select_card(mtp_ctx *ctx)
++{
++    int fd = open(MTP_SD_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (fd < 0) return;
++    struct statx mount, unique;
++    if (statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &mount) ||
++        !(mount.stx_mask & STATX_MNT_ID) ||
++        statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE | STATX_INO, &unique) ||
++        !(unique.stx_mask & STATX_MNT_ID_UNIQUE)) goto fail;
++    FILE *f = fopen(MTP_MOUNTINFO, "r");
++    if (!f) goto fail;
++    char line[2048], point[256];
++    uint64_t id;
++    int valid = 0;
++    while (fgets(line, sizeof(line), f)) {
++        if (sscanf(line, "%" SCNu64 " %*s %*s %*s %255s", &id, point) == 2 &&
++            id == mount.stx_mnt_id && !strcmp(point, MTP_SD_ROOT) &&
++            (strstr(line, " - vfat /dev/mmcblk0p1 ") ||
++             strstr(line, " - vfat /dev/mmcblk0p4 "))) {
++            valid = 1;
++            break;
++        }
++    }
++    fclose(f);
++    if (valid) {
++        ctx->sd_fd = fd;
++        ctx->sd_mount = unique.stx_mnt_id;
++        ctx->sd_inode = unique.stx_ino;
++        return;
++    }
++fail:
++    close(fd);
++}
++
++int mtp_load_volumes(mtp_ctx *ctx)
++{
++    select_card(ctx);
++    const char *conf = ctx->sd_fd >= 0 ? MTP_CONF_DIR "/umtprd_sd.conf" :
++                                         MTP_CONF_DIR "/umtprd_nosd.conf";
++    if (mtp_load_config_file(ctx, conf) || !ctx->storages[0].root_path) return -1;
++    if (ctx->sd_fd < 0) return 0;
++    if (!same_card(ctx)) return -1;
++    for (int i = 0; i < MAX_STORAGE_NB && ctx->storages[i].root_path; ++i)
++        if (!strcmp(ctx->storages[i].root_path, MTP_SD_ROOT)) return 0;
++    return -1;
++}
++
++int mtp_storage_available(mtp_ctx *ctx, const char *path)
++{
++    return !card_path(path) || same_card(ctx);
++}
++
++/* Called after the responder's canonicalization and name checks. Also
++ * covers /sd when reached through the system storage tree. */
++char *mtp_pin_path(mtp_ctx *ctx, char *path)
++{
++    if (!path || !card_path(path)) return path;
++    char *pinned = NULL;
++    if (same_card(ctx) &&
++        asprintf(&pinned, "/proc/self/fd/%d%s", ctx->sd_fd, path + strlen(MTP_SD_ROOT)) < 0)
++        pinned = NULL;
++    free(path);
++    return pinned;
++}
