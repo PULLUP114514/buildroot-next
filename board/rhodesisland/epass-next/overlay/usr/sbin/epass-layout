@@ -26,17 +26,38 @@ move_once() {
     fi
 }
 
+# Merge personal trees only. Applications remain atomic, and a file
+# conflict stays in legacy/upper for manual recovery. Never follow links.
+merge_personal() {
+    local entry
+    [ ! -L "$1" ] && [ ! -L "$2" ] || return 0
+    if [ -d "$1" ] && [ -d "$2" ]; then
+        for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ -e "$entry" ] || continue
+            merge_personal "$entry" "$2/${entry##*/}"
+        done
+    else
+        move_once "$1" "$2"
+    fi
+}
+
+for d in system/legacy persist/home persist/home/.epass persist/assets persist/dispimg persist/apps; do
+    [ ! -L "$d" ]
+done
+
 if [ -d upper ]; then
     mkdir -p system/legacy
     for d in assets dispimg; do
-        [ ! -d "upper/$d" ] || move_once "upper/$d" "persist/$d"
+        [ ! -d "upper/$d" ] || merge_personal "upper/$d" "persist/$d"
     done
     if [ -d upper/root ] && [ ! -L upper/root ]; then
         for f in app_360 app_720 res; do move_once "upper/root/$f" "system/legacy/$f"; done
-        move_once upper/root persist/home
+        [ ! -L upper/root/.epass ]
+        merge_personal upper/root persist/home
     fi
     mkdir -p persist/home/.epass persist/apps
     if [ -f upper/etc/.quick_start_done ] && [ ! -L upper/etc ]; then
+        [ ! -L persist/home/.epass/.quick_start_done ]
         touch persist/home/.epass/.quick_start_done
     fi
     if [ -d upper/app ] && [ ! -L upper/app ]; then
