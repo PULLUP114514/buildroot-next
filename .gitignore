@@ -12,10 +12,32 @@
 *.orig
 *.rej
 *~
-*.pyc
 /br.log
 
+# Local editor and desktop files
+/.vscode/
+/.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Python tools and test caches
+.venv/
 __pycache__/
+*.py[co]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# Coverage reports and instrumentation
+.coverage
+.coverage.*
+htmlcov/
+/coverage.xml
+*.gcda
+*.gcno
 
 /local.mk
 qc-reports/
