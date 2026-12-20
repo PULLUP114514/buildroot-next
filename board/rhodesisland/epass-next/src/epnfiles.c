@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "epnfiles_upload.h"
+#include "epnfiles_dispimg.h"
 #ifdef EPASS_OPERATOR_CATALOG
 #include <epass_operator_client.h>
 #endif
@@ -155,6 +156,7 @@ struct file_ref {
     int dir;
     int sd_mount;
     const char *name;
+    bool dispimg;
 };
 
 static bool sd_path(const char *path)
@@ -208,6 +210,7 @@ static int resolve_file(const char *path, bool mutate, struct file_ref *ref)
     }
     int error = fd_path(ref->dir, actual);
     if (error) return error;
+    ref->dispimg = dispimg_parent(actual);
     if (!strcmp(actual, "/") && end - leaf == 2 && !strncmp(leaf, "sd", 2)) {
         close(ref->dir);
         ref->dir = open_sd(&ref->sd_mount);
@@ -368,13 +371,11 @@ static int reload_assets(void)
 
 static int storage_space(int fd, char *json, size_t capacity)
 {
-    struct statvfs fs;
-    if (fstatvfs(fd, &fs)) return errno;
-    if (fs.f_flag & ST_RDONLY) return EROFS;
-    uint64_t block = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-    if (!block || fs.f_bavail > INT64_MAX / block) return EOVERFLOW;
+    uint64_t available, block;
+    int error = volume_capacity(fd, &available, &block);
+    if (error) return error;
     int n = snprintf(json, capacity, "{\"availableBytes\":%llu,\"blockBytes\":%llu}",
-                     (unsigned long long)(fs.f_bavail * block), (unsigned long long)block);
+                     (unsigned long long)available, (unsigned long long)block);
     return n < 0 || (size_t)n >= capacity ? EMSGSIZE : 0;
 }
 
@@ -548,18 +549,24 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         close(fd);
         break;
     case FS_WRITE:
-    case FS_TRUNCATE:
+    case FS_TRUNCATE: {
         if (op == FS_WRITE && count > INT64_MAX - offset) { error = EFBIG; break; }
         /* A delayed block must not recreate an expired or cancelled upload. */
         if (staged && !upload) { error = ENOENT; break; }
+        /* Reject an oversized direct write before O_CREAT leaves an empty image. */
+        if (!upload && src.dispimg && fstatat(src.dir, src.name, &status, AT_SYMLINK_NOFOLLOW) &&
+            errno == ENOENT && (error = dispimg_space(src.dir, offset + count))) break;
         fd = upload ? fcntl(upload->file, F_DUPFD_CLOEXEC, 0) :
                       openat(src.dir, src.name, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
-        else if (op == FS_TRUNCATE) {
+        /* Shrinking a file must remain possible on a full volume. */
+        bool check_space = !error && src.dispimg && (op == FS_WRITE || offset > (uint64_t)status.st_size);
+        if (check_space) error = dispimg_growth(fd, status.st_size, offset, offset + count);
+        if (!error && op == FS_TRUNCATE) {
             if (ftruncate(fd, (off_t)offset)) error = errno;
-        } else {
+        } else if (!error) {
             while (result_count < count) {
                 ssize_t n = pwrite(fd, data + result_count, count - result_count,
                                    (off_t)(offset + result_count));
@@ -570,8 +577,11 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
             next += result_count;
         }
         if (!error && fdatasync(fd)) error = errno;
+        if (!error && check_space) error = dispimg_space(fd, 0);
         if (close(fd) && !error) error = errno;
+        if (error && upload && src.dispimg) cancel_upload(upload);
         break;
+    }
     case FS_LIST:
         error = directory(&src, offset, count, out + HEADER, &result_length, &next);
         result_count = result_length;
@@ -582,7 +592,13 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
     case FS_CREATE_EXCL:
         if (offset) { error = EINVAL; break; }
-        if (staged) { error = create_upload(path, src.dir, src.name); break; }
+        if (src.dispimg && (error = dispimg_space(src.dir, 1))) break;
+        if (staged) {
+            error = create_upload(path, src.dir, src.name);
+            if (!error && src.dispimg && (error = dispimg_space(src.dir, 0)))
+                cancel_upload(lookup_upload(path));
+            break;
+        }
         fd = openat(src.dir, src.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) error = errno;
         else close(fd);
@@ -600,6 +616,11 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         dst.sd_mount = src.sd_mount;
         error = resolve_file(target, true, &dst);
         if (error) break;
+        if (dst.dispimg && (error = dispimg_space(dst.dir, 0))) {
+            if (upload && src.dispimg && same_directory(upload->parent, dst.dir))
+                cancel_upload(upload);
+            break;
+        }
         if (upload) error = commit_upload(upload, target, dst.dir);
         else if (lookup_upload(target)) error = EEXIST;
         else if (renameat(src.dir, src.name, dst.dir, dst.name)) error = errno;
