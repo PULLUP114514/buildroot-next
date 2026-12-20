@@ -10,3 +10,6 @@ trap 'rm -rf "$tmp"' EXIT
     "$tests/test-upload.c" "$epass/file_ops.c" "$epass/io_utils.c" "$src/aio_util.c" \
     -Wl,--wrap=fchmod -o "$tmp/upload"
 ${RUNNER:-} "$tmp/upload"
+"${CC:-cc}" ${CFLAGS:-} -D_GNU_SOURCE -Wall -O1 -I"$src" -I"$src/funcs/mtp" \
+    "$tests/test-mtp.c" -pthread -Wl,--wrap=write -o "$tmp/mtp"
+${RUNNER:-} "$tmp/mtp"
