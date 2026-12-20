@@ -1169,6 +1169,9 @@ async def dispatch(args):
         await pair_device(args)
     elif args.action == "flash":
         await flash(args)
+    elif args.action == "erase":
+        import epntool_erase
+        await epntool_erase.erase(args)
     elif args.action == "model":
         await model_set(args)
     elif args.action in ("ota-ble", "ota-wifi"):
@@ -1253,6 +1256,11 @@ def parser():
             item.add_argument("--url", help="已连接的 BMC Wi-Fi 根 URL；省略时通过 APP USB 读取当前会话")
             item.add_argument("--serial", help="用于读取 Wi-Fi 会话的 APP USB 序列号")
             item.add_argument("--timeout", type=float, default=30)
+    erase = commands.add_parser("erase", help="清空三颗芯片并返回 FEL 待刷，不重装系统",
+                                description="不可撤销：擦除 D1s NAND 可用块、CH32 主 Flash、ESP NOR，清空型号和配对。")
+    erase.add_argument("--dry-run", action="store_true", help="仅检查擦除工具并预览范围，不连接设备")
+    erase.add_argument("--usb-port", type=usb_port_path, metavar="PORT", help="指定原 USB 物理端口")
+    erase.add_argument("--timeout", type=float, default=120, help="每次 USB 切换和外设操作的超时秒数")
     for name in ("flash", "ota-ble", "ota-wifi", "monitor", "uop", "info", "scan", "pair",
                  "doctor", "fel", "boot", "reset", "wifi", "verify", "sync-apps"):
         command = commands.add_parser(name, aliases=["rescue"] if name == "flash" else [])
