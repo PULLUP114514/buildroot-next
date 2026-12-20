@@ -62,7 +62,40 @@ int main(void)
         verify(path, inject ? "OLD" : "NEW");
     }
     assert(!stat(path, &st) && (st.st_mode & 0777) == 0650);
+    char part[sizeof(path) + 5], temp[USB_RESPONDER_PATH_MAX_LEN];
+    snprintf(part, sizeof(part), "%s.part", path);
+    write_file(part, "PRIVATE");
+    begin(2, NULL);
+    assert(usb_responder_file_abort_upload(&ops, 2));
+    verify(part, "PRIVATE");
+    assert(!unlink(part));
+
+    begin(3, NULL);
+    chunk(3, "AAAA");
+    assert(!usb_responder_file_begin_upload(&ops, 4, path, "nand", NULL));
+    assert(!usb_responder_file_append_upload_chunk(&ops, 4, (const uint8_t *)"BB", 2));
+    assert(usb_responder_file_finish_upload(&ops, 3));
+    verify(path, "AAAA");
+    for (unsigned i = 0; i < 3; ++i) {
+        begin(5, NULL);
+        chunk(5, "BB");
+        strcpy(temp, ops.sessions[0].temp_path);
+        assert(!unlink(temp));
+        write_file(temp, "UNRELATED");
+        if (!i) assert(!usb_responder_file_finish_upload(&ops, 5));
+        if (i == 1) assert(usb_responder_file_abort_upload(&ops, 5));
+        if (i == 2) usb_responder_file_abort_all_uploads(&ops);
+        verify(temp, "UNRELATED");
+        verify(path, "AAAA");
+        assert(!unlink(temp));
+    }
+    begin(6, NULL);
+    chunk(6, "cancelled");
+    begin(6, NULL);
+    chunk(6, "RETRY");
+    assert(usb_responder_file_finish_upload(&ops, 6));
+    verify(path, "RETRY");
     usb_responder_file_ops_shutdown(&ops);
     assert(!unlink(path) && !rmdir(dir));
-    puts("USB permission failure preserves original and success applies requested mode");
+    puts("USB permissions, private staging, busy target, retry and stale cleanup passed");
 }
