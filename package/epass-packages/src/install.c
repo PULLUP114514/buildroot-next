@@ -217,14 +217,14 @@ static bool job_id(const char *s)
 static int worker(json_t *req, const char *status)
 {
     int lock=open(RUN "/lock",O_RDWR|O_CLOEXEC|O_CREAT,0600);
-    if (lock<0 || flock(lock,LOCK_EX)) return EBUSY;
+    int sdlock=-1, err=lock<0 || flock(lock,LOCK_EX) ? EBUSY : 0;
     json_auto_t *result=json_object();
-    int sdlock=-1, err=0;
-    if (!strcmp(str(req,"storage"),"sd") || json_object_get(req,"localMount")) {
+    if (!err && (!strcmp(str(req,"storage"),"sd") || json_object_get(req,"localMount"))) {
         sdlock=open("/var/run/sdmount.lock",O_RDWR|O_CLOEXEC|O_CREAT,0600);
         if (sdlock<0 || flock(sdlock,LOCK_EX)) err=EBUSY;
     }
-    if (!err) err=change(req,result);
+    if (err) json_object_set_new(result,"dispatchFailed",json_true());
+    else err=change(req,result);
     if (sdlock>=0) close(sdlock);
     json_object_set(result,"request",req);
     put(result,"job",str(req,"job"));
@@ -233,8 +233,73 @@ static int worker(json_t *req, const char *status)
     if (err) put(result,"message",err==EALREADY ? "downgrade confirmation required" : strerror(err));
     char image[PATHBUF];
     snprintf(image,sizeof(image),QUEUE "/%s/image.eppk",str(req,"job"));
-    unlink(image);
-    return atomic_json(status,result,true);
+    if (!yes(result,"dispatchFailed")) unlink(image);
+    int rc=atomic_json(status,result,true);
+    if (lock>=0) close(lock);
+    return rc;
+}
+
+/* An exclusive directory lock survives fork and is released on every exit,
+ * including a worker killed before its terminal status could be written. */
+static int submit(json_t *req, json_t *resp, const char *state, int lease, bool active)
+{
+    const char *job=str(req,"job");
+    bool poll=!strcmp(str(req,"action"),"poll");
+    struct stat st;
+    if (!lstat(state,&st)) {
+        json_auto_t *old=read_json(state);
+        bool valid=json_is_object(old) && !strcmp(str(old,"job"),job) &&
+                   json_is_boolean(json_object_get(old,"pending"));
+        if (!valid || (yes(old,"pending") && !active)) {
+            if (active) return EAGAIN;
+            if (valid) json_object_update(resp,old);
+            put(resp,"job",job);
+            json_object_set_new(resp,"pending",json_false());
+            json_object_set_new(resp,"error",json_integer(valid ? EINTR : EBADMSG));
+            put(resp,"message","interrupted or damaged job; inspect the catalog and use a new job");
+            /* Poll must still report a terminal state if storage is full. */
+            atomic_json(state,resp,true);
+            return 0;
+        }
+        if (!poll && !json_equal(json_object_get(old,"request"),req)) return EEXIST;
+        if (poll || active || !yes(old,"dispatchFailed")) {
+            json_object_update(resp,old);
+            return 0;
+        }
+    } else if (errno!=ENOENT || poll) return errno;
+    if (active) return EAGAIN;
+    json_object_set(resp,"request",req);
+    json_object_set_new(resp,"pending",json_true());
+    put(resp,"job",job);
+    int rc=atomic_json(state,resp,true);
+    pid_t pid=rc ? -1 : fork();
+    if (pid<0) {
+        if (!rc) rc=errno;
+        json_object_set_new(resp,"pending",json_false());
+        json_object_set_new(resp,"dispatchFailed",json_true());
+        json_object_set_new(resp,"error",json_integer(rc));
+        put(resp,"message",strerror(rc));
+        atomic_json(state,resp,true);
+        return rc;
+    }
+    if (pid) return 0;
+    setsid();
+    int log=open(RUN "/jobs.log",O_WRONLY|O_APPEND|O_CREAT,0600);
+    int null=open("/dev/null",O_RDWR);
+    if (log<0) log=null;
+    dup2(null,0); dup2(log,1); dup2(log,2);
+    for (int i=3;i<256;i++) if (i!=lease) close(i);
+    _exit(worker(req,state));
+}
+
+static int job_status(json_t *req, json_t *resp, const char *dir, const char *state)
+{
+    int lease=open(dir,O_DIRECTORY|O_NOFOLLOW|O_RDONLY|O_CLOEXEC);
+    if (lease<0) return errno;
+    bool active=flock(lease,LOCK_EX|LOCK_NB)!=0;
+    int rc=active && errno!=EWOULDBLOCK ? errno : submit(req,resp,state,lease,active);
+    close(lease);
+    return rc;
 }
 
 int manage(json_t *req, json_t *resp)
@@ -266,12 +331,7 @@ int manage(json_t *req, json_t *resp)
     snprintf(state,sizeof(state),"%s/status.json",dir);
     snprintf(stage,sizeof(stage),"%s/image.eppk",dir);
     snprintf(file,sizeof(file),"%s/request.json",dir);
-    if (!strcmp(action,"poll")) {
-        json_auto_t *status=read_json(state);
-        if (!status) return ENOENT;
-        json_object_update(resp,status);
-        return 0;
-    }
+    if (!strcmp(action,"poll")) return job_status(req,resp,dir,state);
     if (strcmp(storage,"sd") && strcmp(storage,"nand")) return EINVAL;
     if (!strcmp(action,"prepare")) {
         json_int_t mount=!strcmp(storage,"sd") ? mount_id() : -1;
@@ -305,29 +365,5 @@ int manage(json_t *req, json_t *resp)
         if (f) fclose(f);
         if (!same) return ESTALE;
     }
-    int fd=open(state,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
-    if (fd<0) {
-        if (errno!=EEXIST) return errno;
-        json_auto_t *old=read_json(state);
-        if (!old || !json_equal(json_object_get(old,"request"),req)) return EEXIST;
-        json_object_update(resp,old);
-        return 0;
-    }
-    json_object_set(resp,"request",req);
-    json_object_set_new(resp,"pending",json_true());
-    put(resp,"job",job);
-    int rc=json_dumpfd(resp,fd,JSON_COMPACT);
-    if (fsync(fd)) rc=-1;
-    close(fd);
-    if (rc) return EIO;
-    pid_t pid=fork();
-    if (pid<0) return errno;
-    if (pid) return 0;
-    setsid();
-    int log=open(RUN "/jobs.log",O_WRONLY|O_APPEND|O_CREAT,0600);
-    int null=open("/dev/null",O_RDWR);
-    if (log<0) log=null;
-    dup2(null,0); dup2(log,1); dup2(log,2);
-    for (int i=3;i<256;i++) close(i);
-    _exit(worker(req,state));
+    return job_status(req,resp,dir,state);
 }

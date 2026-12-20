@@ -10,19 +10,14 @@ static void interrupted(void)
     struct dirent *entry;
     while ((entry=readdir(d))) {
         if (strlen(entry->d_name)!=32) continue;
-        char name[400];
-        snprintf(name,sizeof(name),QUEUE "/%s/status.json",entry->d_name);
-        json_auto_t *status=read_json(name);
-        if (!status || yes(status,"pending")) {
+        json_auto_t *req=json_pack("{s:s,s:s}","action","poll","job",entry->d_name);
+        json_auto_t *status=json_object();
+        int rc=manage(req,status);
+        if (rc==ENOENT || (!rc && !yes(status,"pending") && !yes(status,"dispatchFailed"))) {
             char stage[400];
             snprintf(stage,sizeof(stage),QUEUE "/%s/image.eppk",entry->d_name);
             unlink(stage);
         }
-        if (!yes(status,"pending")) continue;
-        json_object_set_new(status,"pending",json_false());
-        json_object_set_new(status,"error",json_integer(EINTR));
-        put(status,"message","interrupted; inspect the catalog and retry");
-        atomic_json(name,status,true);
     }
     closedir(d);
 }
