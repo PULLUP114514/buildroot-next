@@ -12,8 +12,9 @@ import time
 
 import epntool as tool
 
-HEADER = struct.Struct("<IIIi4I")
-BLOCKS = 1024
+HEADER = struct.Struct("<IIIIi4I")
+PROBE, ERASE = 1, 2
+SUPPORTED_BLOCKS = (1024, 2048, 4096)
 BATCH = 8
 
 
@@ -50,20 +51,31 @@ def erase_nand(usb, port, image, sid):
         fel("write", "0x20060", image)
         if read("0x20060", image.stat().st_size) != image.read_bytes():
             raise RuntimeError("NAND 擦除程序 SRAM 回读失败")
-        skipped = 0
-        for start in range(0, BLOCKS, BATCH):
+
+        def execute(command, start, skipped, blocks):
             request = work / "request"
-            request.write_bytes(HEADER.pack(2, start, skipped, -1, *words))
+            request.write_bytes(HEADER.pack(command, start, skipped, blocks, -1, *words))
             fel("write", "0x20000", request)
             fel("exec", "0x20060")
-            magic, end, bad, rc, *actual = HEADER.unpack(read("0x20000", HEADER.size))
-            if (magic != 0x454e4f44 or tuple(actual) != words or rc or end != start + BATCH
-                    or not skipped <= bad <= skipped + BATCH):
+            magic, end, bad, total, rc, *actual = HEADER.unpack(read("0x20000", HEADER.size))
+            if magic != 0x454e4f44 or tuple(actual) != words:
+                raise RuntimeError("NAND 回执标识或 D1s SID 不匹配")
+            if command == PROBE:
+                if rc or end or bad or total not in SUPPORTED_BLOCKS:
+                    raise RuntimeError(f"NAND 容量探测失败，返回块数 {total}，状态 {rc}")
+            elif total != blocks:
+                raise RuntimeError(f"NAND 容量变化，预计 {blocks} 块，返回 {total} 块")
+            elif rc or end != start + BATCH or not skipped <= bad <= skipped + BATCH:
                 raise RuntimeError(f"NAND 擦除或空白校验失败，起始块 {start}，返回块 {end}，状态 {rc}")
-            skipped = bad
+            return end, bad, total
+
+        _, skipped, blocks = execute(PROBE, 0, 0, 0)
+        print(f"NAND 容量 {blocks // 8} MiB，共 {blocks} 个 128 KiB 擦除块", flush=True)
+        for start in range(0, blocks, BATCH):
+            end, skipped, _ = execute(ERASE, start, skipped, blocks)
             if end % 64 == 0:
-                print(f"NAND 擦除及逐页校验 {end}/{BLOCKS}，保留坏块 {bad}", flush=True)
-        if skipped == BLOCKS:
+                print(f"NAND 擦除及逐页校验 {end}/{blocks}，保留坏块 {skipped}", flush=True)
+        if skipped == blocks:
             raise RuntimeError("NAND 没有可用块")
 
 
@@ -130,7 +142,7 @@ async def erase(args):
     worker = images / "erase-nand.bin"
     bridge = images / "uopbridge/bridge-srgncity.bin"
     args.openocd = images.parent / "host/opt/wch-riscv-toolchain/openocd/bin/openocd"
-    if not worker.is_file() or not 128 <= worker.stat().st_size <= 0x8000 or worker.read_bytes()[4:12] != b"EPNER001":
+    if not worker.is_file() or not 128 <= worker.stat().st_size <= 0x8000 or worker.read_bytes()[4:12] != b"EPNER002":
         raise ValueError("缺少匹配的 erase-nand.bin，请运行 make srgnboot-rebuild")
     if not usb.valid_ram_bridge(bridge.read_bytes()) or not usb.WCH_OPENOCD_CONFIG.is_file():
         raise ValueError("缺少配套的 uopbridge 或 WCH 配置")

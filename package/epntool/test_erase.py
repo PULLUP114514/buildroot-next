@@ -21,7 +21,7 @@ class EraseTests(unittest.TestCase):
         (self.images / "uopbridge").mkdir(parents=True)
         (self.images / "uopbridge/bridge-srgncity.bin").write_bytes(bytes(12) + b"EPBRG001" + bytes(8))
         self.worker = self.images / "erase-nand.bin"
-        self.worker.write_bytes(bytes(4) + b"EPNER001" + bytes(128))
+        self.worker.write_bytes(bytes(4) + b"EPNER002" + bytes(128))
         self.usb = tool.backend("flash")
         self.usb.USB_DEVICES = self.root / "usb"
         self.port = self.usb.USB_DEVICES / "1-1"
@@ -56,27 +56,67 @@ class EraseTests(unittest.TestCase):
                 asyncio.run(erase.erase(self.args))
             wait.assert_not_awaited()
 
-    def test_fel_batches_and_invalid_receipt(self):
+    def test_old_worker_rejected_before_fel(self):
+        self.worker.write_bytes(bytes(4) + b"EPNER001" + bytes(128))
+        with patch.object(self.usb, "usb_id", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "erase-nand.bin"):
+                asyncio.run(erase.erase(self.args))
+
+    def simulate_nand(self, blocks, fault=None):
         memory = {}
+        self.commands = []
+
         def transfer(cmd, **kwargs):
             _, op, address, *params = cmd
             if op == "write":
                 memory[address] = Path(params[0]).read_bytes()
             elif op == "exec":
                 self.assertEqual(address, "0x20060")
-                _, start, skipped, _, *sid = erase.HEADER.unpack(memory["0x20000"])
-                memory["0x20000"] = erase.HEADER.pack(0x454e4f44, start + 8, skipped, status, *sid)
+                command, start, skipped, expected, rc, *sid = erase.HEADER.unpack(memory["0x20000"])
+                self.commands.append(command)
+                self.assertEqual(rc, -1)
+                self.assertEqual(sid, [0x11111111] * 4)
+                if command == 1:
+                    self.assertEqual((start, skipped, expected), (0, 0, 0))
+                    end, bad = 0, 0
+                else:
+                    self.assertEqual(command, 2)
+                    self.assertEqual(expected, blocks)
+                    self.assertEqual(start, (len(self.commands) - 2) * 8)
+                    self.assertEqual(skipped, int(start > 0))
+                    end, bad = start + 8, 1 + int(start + 8 == blocks)
+                reply = [0x454e4f44, end, bad, blocks, 0, *sid]
+                if fault and command == fault[0]:
+                    reply[fault[1]] = fault[2]
+                memory["0x20000"] = erase.HEADER.pack(*reply)
             else:
                 self.assertEqual(op, "read")
                 Path(params[1]).write_bytes(memory[address])
 
-        with patch.object(erase.subprocess, "run", side_effect=transfer), redirect_stdout(io.StringIO()):
-            status = 0
+        with patch.object(erase.subprocess, "run", side_effect=transfer), redirect_stdout(io.StringIO()) as out:
             erase.erase_nand(self.usb, self.port, self.worker, "1" * 32)
-            self.assertEqual(erase.HEADER.unpack(memory["0x20000"])[1], 1024)
-            status = -7
-            with self.assertRaisesRegex(RuntimeError, "空白校验失败"):
-                erase.erase_nand(self.usb, self.port, self.worker, "1" * 32)
+        return out.getvalue()
+
+    def test_fel_batches_match_probed_capacity(self):
+        for blocks in (1024, 2048, 4096):
+            with self.subTest(blocks=blocks):
+                output = self.simulate_nand(blocks)
+                self.assertEqual(self.commands, [1] + [2] * (blocks // 8))
+                self.assertIn(f"{blocks // 8} MiB", output)
+                self.assertIn(f"{blocks}/{blocks}，保留坏块 2", output)
+
+    def test_invalid_probe_never_erases(self):
+        for field, value in ((0, 0), (1, 8), (2, 1), (3, 0), (3, 1025), (3, 8192),
+                             (4, -2), (5, 0)):
+            with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                self.simulate_nand(2048, (1, field, value))
+            self.assertEqual(self.commands, [1])
+
+    def test_bad_receipt_stops_next_batch(self):
+        for field, value in ((0, 0), (1, 7), (2, 9), (3, 1024), (4, -7), (8, 0)):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.simulate_nand(2048, (2, field, value))
+            self.assertEqual(self.commands, [1, 2])
 
     def test_sid_mismatch_before_bridge_and_after_reboot(self):
         with patch.object(tool, "wait_flash_usb", AsyncMock()), patch.object(tool, "wait_flash_cdc", AsyncMock()), \

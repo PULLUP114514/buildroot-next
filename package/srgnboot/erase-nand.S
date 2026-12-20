@@ -5,7 +5,7 @@ _start:
     .option push
     .option norvc
     j 1f
-    .ascii "EPNER001"
+    .ascii "EPNER002"
     .option pop
 1:
     /* BootROM resumes its USB loop after each batch. */

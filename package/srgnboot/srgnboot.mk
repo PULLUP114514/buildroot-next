@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-SRGNBOOT_VERSION = 9234f9ee3d5954baaa2c559afc3015f59edaf796
+SRGNBOOT_VERSION = 80cef84d62c1caa9cee02cf4fc44aaaab864d4e2
 SRGNBOOT_SITE = ssh://git@github.com/rhodesepass/srgnboot.git
 SRGNBOOT_SITE_METHOD = git
 SRGNBOOT_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude='/build/' --exclude='__pycache__/'

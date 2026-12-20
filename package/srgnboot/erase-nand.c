@@ -3,14 +3,18 @@
 #include "nand.h"
 
 #define BLOCK_SIZE (128u << 10)
-#define BLOCKS 1024u
+#define BATCH 8u
 #define CPU_CLOCK 0x02001d00ul
 
+enum { PROBE = 1, ERASE = 2 };
+
 struct request {
-    u32 command, next, skipped;
+    u32 command, next, skipped, blocks;
     int result;
     u32 sid[4];
 };
+
+_Static_assert(sizeof(struct request) == 36, "EPNER002 mailbox");
 
 static volatile struct request *const req = (void *)0x20000;
 
@@ -44,7 +48,11 @@ void erase_batch(void)
     u32 command = req->command;
     req->command = 0;
     req->result = -8;
-    if (command != 2 || req->next >= BLOCKS || req->next % 8 || req->skipped > req->next)
+    if (command != PROBE && command != ERASE)
+        return;
+    if (command == PROBE && (req->next || req->skipped || req->blocks))
+        return;
+    if (req->next % BATCH || req->skipped > req->next)
         return;
     for (unsigned i = 0; i < 4; ++i) {
         if (req->sid[i] != readl(0x03006200ul + 4 * i))
@@ -57,9 +65,18 @@ void erase_batch(void)
         clrsetbits_le32(CPU_CLOCK, (7u << 24) | 31u, (4u << 24) | 1u);
     int rc = falcon_nand_init();
     if (!rc) {
-        rc = nand_unlock();
+        unsigned blocks = nand_capacity() / BLOCK_SIZE;
+        if (!blocks || blocks % BATCH)
+            rc = -8;
+        else if (command == ERASE) {
+            if (req->blocks != blocks || req->next >= blocks)
+                rc = -8;
+            else
+                rc = nand_unlock();
+        }
+        req->blocks = blocks;
         /* Bound each FEL EXEC so the ROM can service the next USB request. */
-        for (unsigned i = 0; !rc && i < 8 && req->next < BLOCKS; ++i) {
+        for (unsigned i = 0; command == ERASE && !rc && i < BATCH; ++i) {
             rc = erase_block(req->next * BLOCK_SIZE);
             if (!rc)
                 ++req->next;

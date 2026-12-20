@@ -21,16 +21,22 @@ done
 
 case "$root" in
     ubi0:rootfs)
-        if ! mount -t ubifs -o rw,noatime,bulk_read ubi1:rootfs_data /overlay; then
-            mount -t sysfs sysfs /sys || die "cannot mount sysfs"
-            mtdnum=$(sed -n 's/^mtd\([0-9]*\):.*"data"$/\1/p' /proc/mtd)
-            [ -n "$mtdnum" ] && [ "$(cat /sys/class/ubi/ubi1/mtd_num)" = "$mtdnum" ] &&
-                [ "$(cat /sys/class/ubi/ubi1/volumes_count)" = 0 ] ||
-                die "data unavailable, preserving existing volumes for rescue"
+        mount -t sysfs sysfs /sys || die "cannot mount sysfs"
+        ubi=/sys/class/ubi/ubi1
+        read -r mtdnum < "$ubi/mtd_num" &&
+            read -r name < "/sys/class/mtd/mtd$mtdnum/name" && [ "$name" = data ] &&
+            read -r count < "$ubi/volumes_count" &&
+            read -r free < "$ubi/avail_eraseblocks" ||
+            die "data unavailable, preserving existing volumes for rescue"
+        if [ "$count" = 0 ]; then
             ubimkvol /dev/ubi1 -N rootfs_data -m || die "create data volume"
-            mount -t ubifs -o rw,noatime,bulk_read ubi1:rootfs_data /overlay || die "mount new data volume"
-            umount /sys || die "cannot unmount sysfs"
+        elif [ "$free" -gt 0 ] || [ "$count" = 2 ]; then
+            /bin/sh /usr/sbin/epass-grow-data ||
+                echo "preinit: data growth deferred" > /dev/kmsg
         fi
+        mount -t ubifs -o rw,noatime,bulk_read ubi1:rootfs_data /overlay ||
+            die "mount data volume, preserving existing volumes for rescue"
+        umount /sys || die "cannot unmount sysfs"
         ;;
     *) die "unsupported root=$root" ;;
 esac

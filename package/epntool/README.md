@@ -126,7 +126,9 @@ epntool erase --dry-run
 epntool erase
 ```
 
-可加 `--usb-port PORT` 限定物理端口。工具按批次擦除并逐页校验 NAND 可用块，回读 CH32 主 Flash，最后清空 ESP NOR 并比对整片空白摘要。全部通过后核对同一 D1s 返回 FEL，接着可用网页端「工具 → 首次刷机」或 `epntool flash --manual-fel --bmc` 安装系统。要一次清空并重装用下文的 `epntool flash --factory`。
+可加 `--usb-port PORT` 限定物理端口。`--dry-run` 只检查本地工具和镜像。实际执行时，工具先由板端探测 NAND，支持 128、256、512 MiB，每块 128 KiB。每批 8 块，解锁前重新核对 SID、容量和范围，跳过坏块并逐页校验已擦除的块。旧版 `erase-nand.bin`、未知型号、容量变化或校验失败都会终止流程。
+
+NAND 通过后，工具擦除并回读 CH32 主 Flash，最后清空 ESP NOR 并比对整片空白摘要。全部通过后核对同一 D1s 返回 FEL，接着可用网页端「工具 → 首次刷机」或 `epntool flash --manual-fel --bmc` 安装系统。要一次清空并重装用下文的 `epntool flash --factory`。
 
 ### 出厂重置与维护入口
 

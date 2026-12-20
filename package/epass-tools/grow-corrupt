@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+/bin/rsync-real "$@"
+if [ "$1" = -aHXXS ]; then
+    for dest do :; done
+    printf altered | dd of="${dest}user" conv=notrunc
+    touch /dev/injected
+fi

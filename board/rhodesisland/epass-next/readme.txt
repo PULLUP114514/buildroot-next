@@ -134,7 +134,7 @@ R0.5 首帧启动路径（2026-12-06）
 动画也由面板刷新推进。原生 UI 优先接管时立即使用应用提供的图层。
 S01app 检测到卡时直接挂载 SD，同时检查应用目录；首次向导及主程序
 仍在 SD 挂载尝试结束、检查完 DSI connector 后启动。播放中按应用的退出码
-请求重新挂载时仍执行完整卸载与挂载。preinit 仅在修复 data 分区时挂载 sysfs。
+请求重新挂载时仍执行完整卸载与挂载。preinit 临时挂载 sysfs，核对 data 分区并检查用户卷是否需要扩容。
 启动脚本与显示驱动应分别打入配套的 rootfs 和 boot 镜像。
 正常启动时 srgnboot 对 MBUS 端口 4 的配置寄存器 0x03102250 读改写，
 将视频引擎的 QoS 字段 [3:2] 设为 3。该设置随包含 srgnboot 的 BMC 固件更新。
@@ -167,17 +167,19 @@ a modeset and the panel stays dark even though every driver probed fine.
 
 Flash layout
 ------------
-128MB SPI NAND, 2K page, 128K erase block; every boundary is a whole number
-of erase blocks.
+Supported SPI NAND parts have 128, 256 or 512 MiB, 2 KiB pages and 128 KiB
+erase blocks. The system partitions use the same offsets on every part.
 
   0x0000000  boot0    256K  reserved legacy SPL copy (BROM now reads BMC)
   0x0040000  opensbi    1M  opensbi.itb
   0x0140000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
   0x0B40000  rootfs    28M  ubi0, one 24M read-only volume
-  0x2740000  data    88.75M  ubi1, rootfs_data
+  0x2740000  data    to end  ubi1, rootfs_data (88.75, 216.75 or 472.75 MiB)
 
-The same table appears in three places and nothing checks that they agree:
-the Linux board dts, srgnboot/flash.c and post-image.sh.
+The Linux board DTS describes the 128 MiB baseline. After validating the FIT,
+srgnboot adjusts the data partition and SPI1 frequency limit in the handoff DTB.
+The HYF2GQ4U (C9 52) uses a maximum of 80 MHz and 128 OOB bytes per page.
+Keep the fixed offsets in sync with srgnboot/flash.c and post-image.sh.
 
 The bus runs quad: SPI1 uses PD10 CS, PD11 CLK, PD12 IO0, PD13 IO1,
 PD15 IO2 and PD14 IO3. Its pinctrl group drives all six pads at 20mA, and the flash node carries spi-rx-bus-width and
@@ -215,6 +217,12 @@ the F1C board minus its SD path:
 On a change of rootfs-id, epass-layout retires the old writable layer.
 User data lives in /overlay/persist and installed software in /overlay/packages.
 An unavailable data volume stops boot without formatting the partition.
+When the data partition grows, preinit grows the existing dynamic volume
+before mounting the writable layer. If the old UBIFS size limit prevents
+direct growth, epass-grow-data copies it into a temporary growable UBIFS.
+This needs free blocks at least equal to the existing volume and a BMC
+that accepts the extended boot timeout. Only a verified copy replaces
+rootfs_data by atomic UBI rename. Other volumes are left alone.
 See docs/ota-and-packages.md in the eprv workspace.
 
 The kernel does not carry an initramfs. It did during bring-up, when the
