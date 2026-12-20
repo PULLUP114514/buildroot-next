@@ -12,6 +12,23 @@ import epntool
 import epntool_packages as packages
 
 
+class RetiredTest(unittest.TestCase):
+    def test_interrupted_layer(self):
+        with patch.object(packages, "UsbSession") as session:
+            for item in ("pending", "pending.xyz", "pending.123456/..", "pending.12345;"):
+                args = epntool.parser().parse_args(["package", "remove-retired", item, "--confirm"])
+                with self.assertRaises(ValueError):
+                    packages.retired(session, args)
+            session.command.assert_not_called()
+            item = "pending.aB012z"
+            args = epntool.parser().parse_args(["package", "remove-retired", item])
+            with self.assertRaisesRegex(ValueError, "--confirm"):
+                packages.retired(session, args)
+            args.confirm = True
+            packages.retired(session, args)
+            session.command.assert_called_with("rm -r /overlay/system/retired/" + item + " && sync")
+
+
 class StandaloneAppTest(unittest.TestCase):
     def test_install_file_and_feed_outside_buildroot(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(epntool, "buildroot", side_effect=AssertionError):

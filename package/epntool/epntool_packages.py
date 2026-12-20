@@ -91,7 +91,7 @@ def retired(session, args):
     if args.operation == "retired":
         print(session.command(f"cd {base} && du -sk ./* 2>/dev/null || true"))
         return
-    if not re.fullmatch(r"legacy|[a-f0-9]{64}\.[A-Za-z0-9]{6}",args.item):
+    if not re.fullmatch(r"legacy|(?:pending|[a-f0-9]{64})\.[A-Za-z0-9]{6}",args.item):
         raise ValueError("请使用 retired 列出的完整目录名")
     name = args.item
     session.command(f"test -d {base}/{name} && test ! -L {base}/{name}")
