@@ -1,4 +1,4 @@
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include <dirent.h>
@@ -103,33 +103,139 @@ static int read_text(const char *path, char *value, size_t capacity)
     return overflow ? EMSGSIZE : 0;
 }
 
-static int sd_mount_device(dev_t *device, bool *mounted)
+/* /sd remains a directory on the writable root after lazy unmount. Check
+ * the mount of the open descriptor, never just the spelling of the path or
+ * the presence of another (possibly hidden) mount at the same location. */
+static int check_sd(int fd, int *verified)
 {
-    FILE *file = fopen("/proc/self/mountinfo", "r");
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    int wanted = mount_id(fd);
+    if (wanted < 0) return EIO;
+    /* Only reuse an ID while the first descriptor is still pinned, within
+     * one request. An ID can be recycled after the last reference closes. */
+    if (verified && *verified == wanted) return 0;
+    FILE *file = fopen("/proc/self/mountinfo", "re");
     if (!file) return errno;
-    char line[2048], mount[256], source[256];
-    *mounted = false;
+    char line[2048], mount[256], source[256], type[32];
+    int error = ENODEV;
     while (fgets(line, sizeof(line), file)) {
+        int id;
         unsigned major_id, minor_id;
         char *sep = strstr(line, " - ");
-        if (sep && sscanf(line, "%*s %*s %u:%u %*s %255s", &major_id, &minor_id, mount) == 3 &&
-            !strcmp(mount, "/sd") && sscanf(sep + 3, "%*s %255s", source) == 1 &&
+        if (sep && sscanf(line, "%d %*s %u:%u %*s %255s", &id, &major_id, &minor_id, mount) == 4 &&
+            id == wanted && st.st_dev == makedev(major_id, minor_id) && !strcmp(mount, "/sd") &&
+            sscanf(sep + 3, "%31s %255s", type, source) == 2 && !strcmp(type, "vfat") &&
             !strncmp(source, "/dev/mmcblk", 11)) {
-            *device = makedev(major_id, minor_id);
-            *mounted = true;
+            if (verified) *verified = wanted;
+            error = 0;
             break;
         }
     }
-    int error = ferror(file) ? EIO : 0;
+    if (ferror(file)) error = EIO;
     fclose(file);
     return error;
 }
 
-static bool sd_mounted(void)
+static int open_sd(int *verified)
 {
-    dev_t device;
-    bool mounted;
-    return !sd_mount_device(&device, &mounted) && mounted;
+    int fd = open("/sd", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) errno = ENODEV;
+        return -1;
+    }
+    int error = check_sd(fd, verified);
+    if (!error) return fd;
+    close(fd);
+    errno = error;
+    return -1;
+}
+
+struct file_ref {
+    int dir;
+    int sd_mount;
+    const char *name;
+};
+
+static bool sd_path(const char *path)
+{
+    /* Treat //sd and /./sd like /sd even if a leftover symlink under the
+     * uncovered mount point resolves to a different system directory. */
+    for (;;) {
+        while (*path == '/') ++path;
+        if (path[0] != '.' || path[1] != '/') break;
+        ++path;
+    }
+    return !strncmp(path, "sd", 2) && (!path[2] || path[2] == '/');
+}
+
+static int fd_path(int fd, char *out)
+{
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, out, PATH_MAX);
+    if (n < 0) return errno;
+    if (n == PATH_MAX) return ENAMETOOLONG;
+    out[n] = 0;
+    return 0;
+}
+
+/* Keep the checked parent alive through the *at operation. This also pins
+ * both sides of a rename and the parent used to allocate upload staging. */
+static int resolve_file(const char *path, bool mutate, struct file_ref *ref)
+{
+    const char *end = path + strlen(path);
+    while (end > path && end[-1] == '/') --end;
+    const char *leaf = end;
+    while (leaf > path && leaf[-1] != '/') --leaf;
+    if (strstr(path, "/../") || !strncmp(path, "../", 3) ||
+        (end - leaf == 2 && !strncmp(leaf, "..", 2))) return EINVAL;
+    ref->name = end == path ? "." : leaf;
+    if (mutate && !strcmp(ref->name, ".")) return EINVAL;
+    char parent[PATH_MAX], actual[PATH_MAX];
+    size_t n = (size_t)(leaf - path);
+    memcpy(parent, path, n);
+    parent[n] = 0;
+    ref->dir = open(end == path ? "/" : n ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (ref->dir < 0) {
+        int error = errno;
+        if (sd_path(path)) {
+            int sd = open_sd(NULL);
+            if (sd < 0) return errno;
+            close(sd);
+        }
+        return error;
+    }
+    int error = fd_path(ref->dir, actual);
+    if (error) return error;
+    if (!strcmp(actual, "/") && end - leaf == 2 && !strncmp(leaf, "sd", 2)) {
+        close(ref->dir);
+        ref->dir = open_sd(&ref->sd_mount);
+        if (ref->dir < 0) return errno;
+        ref->name = ".";
+        return mutate ? EBUSY : 0;
+    }
+    return sd_path(path) || sd_path(actual) ? check_sd(ref->dir, &ref->sd_mount) : 0;
+}
+
+/* A symlink outside /sd may itself name the uncovered directory or a file
+ * below it. Validate the descriptor after following it, before any read. */
+static int open_read(const struct file_ref *ref, int flags)
+{
+    int fd = openat(ref->dir, ref->name, O_RDONLY | O_CLOEXEC | flags);
+    if (fd < 0) return -1;
+    char actual[PATH_MAX];
+    int error;
+    if (ref->sd_mount > 0) {
+        error = mount_id(fd) == ref->sd_mount ? 0 : ESTALE;
+    } else {
+        error = fd_path(fd, actual);
+        if (!error && sd_path(actual)) error = check_sd(fd, NULL);
+    }
+    if (!error) return fd;
+    close(fd);
+    errno = error;
+    return -1;
 }
 
 static int json_string(uint8_t *out, size_t *used, const char *value)
@@ -212,7 +318,7 @@ static int device_info(uint8_t *out, size_t *length)
     char model[128], rootfs[768], app[256], platform[64], numbers[4][32];
     struct utsname system = {0};
     struct statvfs fs;
-    bool sd = sd_mounted();
+    bool sd = false;
     if (read_text("/proc/device-tree/model", model, sizeof(model)) ||
         read_text("/proc/device-tree/srgn,platform", platform, sizeof(platform)) ||
         read_text("/etc/os-release", rootfs, sizeof(rootfs))) return EMSGSIZE;
@@ -228,10 +334,13 @@ static int device_info(uint8_t *out, size_t *length)
         sizes[0] = (uint64_t)fs.f_blocks * fs.f_frsize;
         sizes[1] = (uint64_t)fs.f_bavail * fs.f_frsize;
     }
-    if (sd && !statvfs("/sd", &fs)) {
+    int card = open_sd(NULL);
+    if (card >= 0 && !fstatvfs(card, &fs)) {
+        sd = true;
         sizes[2] = (uint64_t)fs.f_blocks * fs.f_frsize;
         sizes[3] = (uint64_t)fs.f_bavail * fs.f_frsize;
     }
+    if (card >= 0) close(card);
     for (unsigned i = 0; i < 4; ++i) snprintf(numbers[i], sizeof(numbers[i]), "%llu", (unsigned long long)sizes[i]);
     const char *values[] = {model, uname(&system) ? "" : system.release, rootfs, app, platform, system.machine,
         sd ? "1" : "0", numbers[0], numbers[1], numbers[2], numbers[3]};
@@ -257,17 +366,10 @@ static int reload_assets(void)
     return fixed_command(EPASSCTL_PATH, argv, NULL, 0);
 }
 
-static int storage_space(const char *path, const dev_t *device, char *json, size_t capacity)
+static int storage_space(int fd, char *json, size_t capacity)
 {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return errno;
-    struct stat st;
     struct statvfs fs;
-    int error = 0;
-    if (fstat(fd, &st) || fstatvfs(fd, &fs)) error = errno;
-    else if (device && st.st_dev != *device) error = ESTALE;
-    close(fd);
-    if (error) return error;
+    if (fstatvfs(fd, &fs)) return errno;
     if (fs.f_flag & ST_RDONLY) return EROFS;
     uint64_t block = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
     if (!block || fs.f_bavail > INT64_MAX / block) return EOVERFLOW;
@@ -279,23 +381,30 @@ static int storage_space(const char *path, const dev_t *device, char *json, size
 static int material_capacity(uint8_t *out, size_t *length)
 {
     char nand[96], sd[96] = "null";
-    dev_t device;
-    bool mounted;
-    int error = storage_space(EPASS_ASSETS_PATH, NULL, nand, sizeof(nand));
-    if (!error) error = sd_mount_device(&device, &mounted);
-    if (!error && mounted) error = storage_space("/sd", &device, sd, sizeof(sd));
+    int fd = open(EPASS_ASSETS_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int error = storage_space(fd, nand, sizeof(nand));
+    close(fd);
     if (error) return error;
+    fd = open_sd(NULL);
+    if (fd >= 0) {
+        error = storage_space(fd, sd, sizeof(sd));
+        close(fd);
+        if (error) return error;
+    } else if (errno != ENODEV) return errno;
     int n = snprintf((char *)out, INFO_DATA, "{\"nand\":%s,\"sd\":%s}", nand, sd);
     if (n < 0 || (size_t)n >= INFO_DATA) return EMSGSIZE;
     *length = (size_t)n;
     return 0;
 }
 
-static int directory(const char *path, uint64_t offset, uint32_t limit, uint8_t *out,
+static int directory(const struct file_ref *ref, uint64_t offset, uint32_t limit, uint8_t *out,
                      size_t *length, uint64_t *next)
 {
-    DIR *dir = opendir(path);
-    if (!dir) return errno;
+    int fd = open_read(ref, O_DIRECTORY);
+    if (fd < 0) return errno;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { int err = errno; close(fd); return err; }
     uint64_t index = 0;
     int error = 0;
     *length = 0;
@@ -332,6 +441,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     uint32_t path_length = get32(input + 28), count = get32(input + 24);
     uint64_t offset = get64(input + 16), next = offset;
     unsigned op = input[6] | (unsigned)input[7] << 8;
+    struct file_ref src = {.dir = -1}, dst = {.dir = -1};
     int error = EINVAL;
     size_t result_length = 0;
     uint32_t result_count = 0;
@@ -357,7 +467,14 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     bool staged = upload_path(path);
     if (staged) expire_uploads(false);
     struct upload *upload = staged ? lookup_upload(path) : NULL;
+    bool file_op = (op >= FS_STAT && op <= FS_TRUNCATE) || op == FS_CREATE_EXCL;
+    bool reading = op == FS_STAT || op == FS_LIST || op == FS_READ;
+    if (file_op && !(upload && op == FS_REMOVE)) {
+        error = resolve_file(path, !reading, &src);
+        if (error) goto done;
+    }
     if (upload && (op == FS_STAT || op == FS_READ || op == FS_WRITE || op == FS_TRUNCATE)) {
+        if (!same_directory(upload->parent, src.dir)) { error = ESTALE; goto done; }
         error = check_upload(upload);
         if (error) goto done;
         upload->updated = monotonic_ms();
@@ -410,7 +527,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         if (!error) result_count = result_length;
         break;
     case FS_STAT:
-        if (upload ? fstat(upload->file, &status) : lstat(path, &status)) { error = errno; break; }
+        if (upload ? fstat(upload->file, &status) : fstatat(src.dir, src.name, &status, AT_SYMLINK_NOFOLLOW)) { error = errno; break; }
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);
         put32(out + HEADER + 16, status.st_mode);
@@ -418,7 +535,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
     case FS_READ:
         fd = upload ? fcntl(upload->file, F_DUPFD_CLOEXEC, 0) :
-                      open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                      open_read(&src, O_NONBLOCK);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -436,7 +553,7 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         /* A delayed block must not recreate an expired or cancelled upload. */
         if (staged && !upload) { error = ENOENT; break; }
         fd = upload ? fcntl(upload->file, F_DUPFD_CLOEXEC, 0) :
-                      open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
+                      openat(src.dir, src.name, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0666);
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &status)) error = errno;
         else if (!S_ISREG(status.st_mode)) error = EINVAL;
@@ -456,37 +573,43 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         if (close(fd) && !error) error = errno;
         break;
     case FS_LIST:
-        error = directory(path, offset, count, out + HEADER, &result_length, &next);
+        error = directory(&src, offset, count, out + HEADER, &result_length, &next);
         result_count = result_length;
         break;
     case FS_MKDIR:
         if (upload) error = EEXIST;
-        else if (mkdir(path, 0777)) error = errno;
+        else if (mkdirat(src.dir, src.name, 0777)) error = errno;
         break;
     case FS_CREATE_EXCL:
         if (offset) { error = EINVAL; break; }
-        if (staged) { error = create_upload(path); break; }
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (staged) { error = create_upload(path, src.dir, src.name); break; }
+        fd = openat(src.dir, src.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) error = errno;
         else close(fd);
         break;
     case FS_REMOVE:
         if (upload) error = cancel_upload(upload);
-        else if (remove(path)) error = errno;
+        else if (unlinkat(src.dir, src.name, 0) &&
+                 (errno != EISDIR || unlinkat(src.dir, src.name, AT_REMOVEDIR))) error = errno;
         break;
     case FS_RENAME:
         if (!data_length || memchr(data, 0, data_length)) { error = EINVAL; break; }
         if (data_length >= sizeof(target)) { error = ENAMETOOLONG; break; }
         memcpy(target, data, data_length);
         target[data_length] = 0;
-        if (upload) error = commit_upload(upload, target);
+        dst.sd_mount = src.sd_mount;
+        error = resolve_file(target, true, &dst);
+        if (error) break;
+        if (upload) error = commit_upload(upload, target, dst.dir);
         else if (lookup_upload(target)) error = EEXIST;
-        else if (rename(path, target)) error = errno;
+        else if (renameat(src.dir, src.name, dst.dir, dst.name)) error = errno;
         break;
     default:
         error = ENOSYS;
     }
 done:
+    if (src.dir >= 0) close(src.dir);
+    if (dst.dir >= 0) close(dst.dir);
     put32(out + 12, error);
     put64(out + 16, next);
     put32(out + 24, result_count);

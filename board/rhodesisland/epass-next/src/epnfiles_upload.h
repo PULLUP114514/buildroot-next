@@ -247,24 +247,14 @@ static void expire_uploads(bool all)
     }
 }
 
-static int open_parent(const char *path)
-{
-    char parent[PATH_MAX];
-    size_t n = (size_t)(strrchr(path, '/') - path) + 1;
-    if (n >= sizeof(parent)) { errno = ENAMETOOLONG; return -1; }
-    memcpy(parent, path, n);
-    parent[n] = 0;
-    return open(parent, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-}
-
-static int create_upload(const char *path)
+static int create_upload(const char *path, int dir, const char *name)
 {
     struct stat existing;
-    if (lookup_upload(path) || !lstat(path, &existing)) return EEXIST;
+    if (lookup_upload(path) || !fstatat(dir, name, &existing, AT_SYMLINK_NOFOLLOW)) return EEXIST;
     if (errno != ENOENT) return errno;
     struct upload *u = lookup_upload(NULL);
     if (!u) return ENOSPC;
-    int parent = open_parent(path);
+    int parent = fcntl(dir, F_DUPFD_CLOEXEC, 0);
     if (parent < 0) return errno;
     int root = volume_root(parent);
     int stage = root < 0 ? -1 : open_stage(root, true);
@@ -297,17 +287,14 @@ static int create_upload(const char *path)
     return error;
 }
 
-static int commit_upload(struct upload *u, const char *target)
+static int commit_upload(struct upload *u, const char *target, int dir)
 {
     const char *name = strrchr(target, '/');
     size_t prefix = (size_t)(strrchr(u->path, '/') - u->path) + 1;
     if (!name || !name[1] || (size_t)(name - target) + 1 != prefix ||
         memcmp(u->path, target, prefix) || lookup_upload(target)) return EINVAL;
-    int dir = open_parent(target);
-    if (dir < 0) return errno;
     int error = same_directory(u->parent, dir) ? check_upload(u) : ESTALE;
     if (!error && renameat(u->stage, u->part, dir, name + 1)) error = errno;
-    close(dir);
     if (!error) release_upload(u);
     return error;
 }
