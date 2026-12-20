@@ -3,6 +3,8 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+
+from firmware_fixtures import boot_fit, esp_firmware
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("ota_entry", Path(__file__).resolve().parents[1] / "ota.py")
@@ -15,15 +17,11 @@ class OtaEntryTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.images = Path(self.directory.name)
-        for name, data in (("opensbi.itb", b"opensbi"), ("boot.itb", b"boot"),
+        for name, data in (("opensbi.itb", b"opensbi"), ("boot.itb", boot_fit()),
                            ("rootfs.ubi", bytes(128 << 10)), ("ch32-touch.bin", b"WCH!")):
             (self.images / name).write_bytes(data)
         (self.images / "esp").mkdir()
-        header = bytearray(24)
-        header[0:2] = b"\xe9\x01"
-        struct.pack_into("<H", header, 12, 5)
-        firmware = header + struct.pack("<II", 0x3C000000, 256) + bytes(271) + b"\xef"
-        (self.images / "esp/epass_bmc.bin").write_bytes(firmware)
+        (self.images / "esp/epass_bmc.bin").write_bytes(esp_firmware())
 
     def args(self, *extra):
         return ota.parser().parse_args(["--images", str(self.images), *extra])
@@ -96,6 +94,15 @@ class OtaEntryTest(unittest.TestCase):
         (self.images / "rootfs.ubi").write_bytes(b"bad")
         with self.assertRaisesRegex(ValueError, "128 KiB"):
             ota.prepare(self.args("--address", "AA"))
+
+    def test_ota_rejects_incomplete_fit(self):
+        boot = self.images / "boot.itb"
+        image = boot.read_bytes()
+        for data in (image[:40], image[:1 << 20], image[1 << 20:], image[:-1],
+                     boot_fit(platform=b"other"), boot_fit(kernel_address=0)):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                boot.write_bytes(data)
+                ota.prepare(self.args("--address", "AA", "--only", "boot"))
 
     def test_boot_only(self):
         args = ota.prepare(self.args("--address", "AA", "--only", "boot"))

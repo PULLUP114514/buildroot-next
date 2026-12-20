@@ -1,0 +1,39 @@
+Subject: [PATCH] refuse unconfirmed media before modifying the open device
+
+Check BLKGETDISKSEQ on the actual writable file descriptor. The board
+passes an explicit option so an older tool also fails closed.
+
+Upstream: Board specific (ePass maintenance UI)
+
+--- a/src/mkfs.fat.c
++++ b/src/mkfs.fat.c
+@@ -58,0 +59 @@
++#include <sys/ioctl.h>
+@@ -1479,0 +1481 @@
++    const char *required_diskseq = NULL;
+@@ -1481 +1483 @@
+-    enum {OPT_HELP=1000, OPT_INVARIANT, OPT_MBR, OPT_VARIANT, OPT_CODEPAGE, OPT_OFFSET};
++    enum {OPT_HELP=1000, OPT_INVARIANT, OPT_MBR, OPT_VARIANT, OPT_CODEPAGE, OPT_OFFSET, OPT_DISKSEQ};
+@@ -1482,0 +1485 @@
++        {"epass-diskseq", required_argument, NULL, OPT_DISKSEQ},
+@@ -1510,0 +1514,3 @@
++        case OPT_DISKSEQ:
++            required_diskseq = optarg;
++            break;
+@@ -1854,0 +1861,3 @@
++    if (create && required_diskseq)
++        die("Disk identity requires a block device");
++
+@@ -1882,0 +1892,12 @@
++    if (required_diskseq) {
++        unsigned long long actual;
++        char text[32];
++#ifndef BLKGETDISKSEQ
++#define BLKGETDISKSEQ _IOR(0x12,128,unsigned long long)
++#endif
++        if (ioctl(dev, BLKGETDISKSEQ, &actual) != 0 || !actual)
++            die("Cannot determine disk identity");
++        snprintf(text, sizeof(text), "%llu", actual);
++        if (strcmp(text, required_diskseq))
++            die("Disk changed");
++    }

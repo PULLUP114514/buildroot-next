@@ -55,6 +55,61 @@ def project_version(revision):
     return "br-" + revision.removeprefix("origin/")[:12]
 
 
+def tree_digest(root):
+    """Hash the files copied by Buildroot, excluding build and rsync metadata."""
+    files = {}
+    skip = {".git", ".svn", ".hg", ".bzr", "CVS", ".venv", ".pytest_cache", "__pycache__"}
+    for directory, subdirs, names in os.walk(root, onerror=raise_walk_error):
+        folder = Path(directory)
+        subdirs[:] = [name for name in subdirs if name not in skip and not (
+            folder == root and (name == "build" or name.startswith("build-")))]
+        for name in subdirs + names:
+            if name in skip or (folder == root and (
+                    name in {"sdkconfig.old", ".applied_patches_list"} or
+                    name.startswith((".stamp_", ".files-list")))):
+                continue
+            path = folder / name
+            if path.is_symlink():
+                raise ValueError(f"Cannot verify symlink in BMC override: {path.relative_to(root)}")
+            if path.is_file():
+                files[str(path.relative_to(root))] = digest(path)
+            elif not path.is_dir():
+                raise ValueError(f"Unsupported BMC source entry: {path.relative_to(root)}")
+    if not files:
+        raise ValueError("Empty BMC source tree")
+    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def override_identity(root, synced=None):
+    root = root.resolve()
+    tree = tree_digest(root)
+    if synced is not None and tree_digest(synced) != tree:
+        raise ValueError("BMC override differs from the synced source tree; run "
+                         "epass-bmc-firmware-dirclean then rebuild")
+    revision = dirty = None
+    if (root / ".git").exists():
+        def git(*args):
+            return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args]).strip()
+        revision = validate_revision(git("rev-parse", "HEAD").decode())
+        dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
+    # esp_app_desc_t.version[32] includes the terminating NUL.
+    base = revision[:12] if revision else "tree"
+    version = f"local-{base}-{tree[:12]}"
+    return {"source_url": "local-override", "source_revision": revision, "source_dirty": dirty,
+            "source_tree_sha256": tree, "version": version}
+
+
+def source_identity(args):
+    if getattr(args, "override_source", None) is not None:
+        return override_identity(args.override_source, args.source.resolve())
+    revision = validate_revision(args.revision)
+    return {"version": project_version(revision), "source_revision": revision, "source_url": args.source_url}
+
+
 def build_environment(sdk):
     env = os.environ.copy()
     for key in list(env):
@@ -77,11 +132,13 @@ def build_environment(sdk):
 
 def build(args):
     source = args.source.resolve()
-    revision = validate_revision(args.revision)
+    identity = source_identity(args)
     if args.source_lock is not None:
         check_source(source, args.source_lock)
     work = source / "build"
     work.mkdir(exist_ok=True)
+    if "source_tree_sha256" in identity:
+        (work / "bmc-source.json").unlink(missing_ok=True)
     shutil.copyfile(source / "sdkconfig", work / "sdkconfig")
     sdk = args.sdk.resolve()
     env = build_environment(sdk)
@@ -90,11 +147,15 @@ def build(args):
                     f"-DCMAKE_MAKE_PROGRAM={args.ninja}", f"-DPYTHON={python}",
                     "-DIDF_TARGET=esp32c3", f"-DSDKCONFIG={work / 'sdkconfig'}",
                     f"-DSDKCONFIG_DEFAULTS={source / 'sdkconfig.defaults'}",
-                    f"-DPROJECT_VER={project_version(revision)}", "-DPYTHON_DEPS_CHECKED=1",
+                    f"-DPROJECT_VER={identity['version']}", "-DPYTHON_DEPS_CHECKED=1",
                     f"-DEPASS_UOPBRIDGE_IMAGE={args.uopbridge_image.resolve()}",
                     f"-DEPASS_SRGNBOOT_IMAGE={args.srgnboot_image.resolve()}"],
                    env=env, check=True)
     subprocess.run([args.cmake, "--build", str(work), "--parallel", str(args.jobs)], env=env, check=True)
+    if "source_tree_sha256" in identity:
+        if source_identity(args) != identity:
+            raise ValueError("BMC override changed during build")
+        (work / "bmc-source.json").write_text(json.dumps(identity, sort_keys=True))
 
 
 def load_module(name, path):
@@ -104,11 +165,24 @@ def load_module(name, path):
     return module
 
 
+def validate_app(path, version, elf_hash):
+    helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
+    app = helper.validate_firmware(path, role="app")
+    # The first DROM segment starts at 32. Offsets in esp_app_desc_t are 16 and 144.
+    if app[48:80] != version.encode("ascii").ljust(32, b"\0") or app[176:208].hex() != elf_hash:
+        raise ValueError("BMC application descriptor version or ELF digest mismatch")
+    return app
+
+
 def prepare_install(args, output):
     source = args.source.resolve()
-    revision = validate_revision(args.revision)
+    identity = source_identity(args)
     source_hash = check_source(source, args.source_lock) if args.source_lock is not None else None
     build_dir = source / "build"
+    if "source_tree_sha256" in identity:
+        record = build_dir / "bmc-source.json"
+        if not record.is_file() or json.loads(record.read_text()) != identity:
+            raise ValueError("BMC override changed since build or build record missing")
     images = args.images.resolve()
     files = {"epass_bmc.bin": "epass_bmc.bin", "bootloader.bin": "bootloader/bootloader.bin",
              "partition-table.bin": "partition_table/partition-table.bin",
@@ -119,7 +193,8 @@ def prepare_install(args, output):
             raise ValueError(f"Missing BMC build product: {path}")
         shutil.copyfile(path, output / name)
     helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
-    app = helper.validate_firmware(output / "epass_bmc.bin")
+    elf_hash = digest(build_dir / "epass_bmc.elf")
+    app = validate_app(output / "epass_bmc.bin", identity["version"], elf_hash)
     srgnboot = (images / "srgnboot.bin").read_bytes()
     if (len(srgnboot) < 0x400 or len(srgnboot) > 0x20000 or len(srgnboot) % 0x400 or
             srgnboot[4:12] != b"eGON.BT0" or struct.unpack_from("<I", srgnboot, 16)[0] != len(srgnboot)
@@ -153,8 +228,7 @@ def prepare_install(args, output):
         path = output / name
         artifacts[name] = {"bytes": path.stat().st_size, "sha256": digest(path)}
     manifest = {"schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
-                "version": project_version(revision), "source_lock_sha256": source_hash,
-                "source_revision": revision, "source_url": args.source_url,
+                **identity, "source_lock_sha256": source_hash, "app_elf_sha256": elf_hash,
                 "sdk_lock_sha256": digest(args.sdk_lock),
                 "sdkconfig_sha256": digest(build_dir / "sdkconfig"),
                 "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
@@ -197,9 +271,13 @@ def main():
     output.add_argument("--sdk-lock", type=Path, required=True)
     for command in (compile, output):
         command.add_argument("--source-lock", type=Path)
-        command.add_argument("--revision", type=validate_revision, required=True)
-        command.add_argument("--source-url", required=True)
+        source = command.add_mutually_exclusive_group(required=True)
+        source.add_argument("--revision", type=validate_revision)
+        source.add_argument("--override-source", type=Path)
+        command.add_argument("--source-url")
     args = parser.parse_args()
+    if bool(args.revision) != bool(args.source_url):
+        parser.error("--source-url is only required with --revision")
     (build if args.command == "build" else install)(args)
 
 

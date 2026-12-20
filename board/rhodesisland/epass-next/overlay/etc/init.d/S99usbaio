@@ -10,6 +10,7 @@ SUPERVISOR_PIDFILE=/var/run/usb_aio_supervisor.pid
 LOCKFILE=/var/run/usb_aio_service.lock
 DAEMON=/usr/sbin/usb_aio_handler
 SCRIPT=/etc/init.d/S99usbaio
+MTP_RESCUE=/run/epass-mtp-rescue
 POST_APP_DELAY=3
 RESTART_DELAY=2
 
@@ -41,11 +42,11 @@ supervise() {
     stopping=0
     trap request_stop TERM INT
     log "waiting for app_720 / quick_start"
-    while [ "$stopping" = 0 ] && ! pidof app_720 > /dev/null 2>&1 \
+    while [ "$stopping" = 0 ] && [ ! -f "$MTP_RESCUE" ] && ! pidof app_720 > /dev/null 2>&1 \
         && ! pidof quick_start > /dev/null 2>&1; do
         pause 1
     done
-    [ "$stopping" = 1 ] || pause "$POST_APP_DELAY"
+    [ "$stopping" = 1 ] || [ -f "$MTP_RESCUE" ] || pause "$POST_APP_DELAY"
     while [ "$stopping" = 0 ]; do
         "$DAEMON" &
         child=$!

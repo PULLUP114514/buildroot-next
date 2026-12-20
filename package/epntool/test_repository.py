@@ -95,7 +95,14 @@ class RepositoryTest(unittest.TestCase):
             header = {"board":"epass-next","platform":"srgncity", "packages":{"sha256":hashlib.sha256(catalog).hexdigest(),
                        "abi":1,"rootfs":"x","rootfs_id":"a"*64},"artifacts":{"esp/epass_bmc.bin":{
                        "ota_target":"bmc","bytes":3,"sha256":hashlib.sha256(b"bmc").hexdigest()}}}
+            header["default_ota_targets"] = ["boot", "rootfs"]
             with zipfile.ZipFile(archive,"w") as z:
+                for name, target in (("boot.itb", "boot"), ("rootfs.ubi", "rootfs")):
+                    content = name.encode()
+                    header["artifacts"][name] = dict(
+                        ota_target=target, bytes=len(content), rootfs_id="a" * 64,
+                        sha256=hashlib.sha256(content).hexdigest())
+                    z.writestr(name, content)
                 z.writestr("release-manifest.json",json.dumps(header))
                 z.writestr("packages/packages.json",catalog)
                 z.writestr("esp/epass_bmc.bin",b"bad" if bad else b"bmc")
@@ -111,4 +118,4 @@ class RepositoryTest(unittest.TestCase):
             emit("2", extra=True)
         history=json.loads((self.output/"manifest.json").read_bytes())["firmware"]
         self.assertEqual([r["version"] for r in history],["1.10","1.9"])
-        self.assertTrue(all(list(r["targets"])==["bmc"] for r in history))
+        self.assertTrue(all(set(r["targets"])=={"boot","rootfs","bmc"} for r in history))

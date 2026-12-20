@@ -16,6 +16,7 @@ EPASS_TOOLS_OPERATOR_CFLAGS = -DEPASS_OPERATOR_CATALOG
 endif
 
 define EPASS_TOOLS_INSTALL_STAGING_CMDS
+	$(INSTALL) -D -m 0644 $(@D)/epass_pass_inbox.h $(STAGING_DIR)/usr/include/epass_pass_inbox.h
 	$(INSTALL) -D -m 0644 \
 		$(SRGNBOOT_DIR)/boot-common/epass_chip.h \
 		$(STAGING_DIR)/usr/include/epass_chip.h

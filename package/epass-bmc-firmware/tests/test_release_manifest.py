@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,6 +20,19 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def application(version, elf_hash):
+    data = bytearray(304)
+    data[:2] = b"\xe9\x01"
+    struct.pack_into("<H", data, 12, 5)
+    struct.pack_into("<III", data, 24, 0x3c000020, 256, 0xABCD5432)
+    struct.pack_into("<32s32s", data, 48, version.encode(), b"epass_bmc")
+    data[176:208] = bytes.fromhex(elf_hash)
+    data[-1] = 0xef
+    for value in data[32:288]:
+        data[-1] ^= value
+    return data
+
+
 class ReleaseManifestTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -26,6 +40,8 @@ class ReleaseManifestTests(unittest.TestCase):
         self.images = Path(self.temporary.name)
         self.esp = self.images / "esp"
         self.esp.mkdir()
+        source = release.bmc_source(PACKAGE)
+        elf_hash = digest(b"test ELF")
         for name in ("srgnboot.bin", "opensbi.itb", "boot.itb", "rootfs.ubi",
                      "boot-logo.c8.gz"):
             (self.images / name).write_bytes(name.encode())
@@ -33,6 +49,8 @@ class ReleaseManifestTests(unittest.TestCase):
         for name in ("epass_bmc.bin", "bootloader.bin", "partition-table.bin", "ota_data_initial.bin",
                      "flash_args.json"):
             data = ("fixture " + name).encode()
+            if name == "epass_bmc.bin":
+                data = application(source["version"], elf_hash)
             (self.esp / name).write_bytes(data)
             artifacts[name] = {"bytes": len(data), "sha256": digest(data)}
         self.manifest = {
@@ -42,7 +60,8 @@ class ReleaseManifestTests(unittest.TestCase):
             "sdk_lock_sha256": digest((PACKAGE.parent / "esp-idf/esp-idf.hash").read_bytes()),
             "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
             "requires_explicit_selection": True, "artifacts": artifacts,
-            **release.bmc_source(PACKAGE),
+            "app_elf_sha256": elf_hash,
+            **source,
         }
         self.write_manifest()
 
@@ -145,6 +164,35 @@ class ReleaseManifestTests(unittest.TestCase):
                 finally:
                     self.manifest[key] = original
                     self.write_manifest()
+
+    def test_manifest_cannot_relabel_app_even_with_updated_artifact_hash(self):
+        for version, elf in (("br-wrong", self.manifest["app_elf_sha256"]),
+                             (self.manifest["version"], digest(b"other ELF"))):
+            data = application(version, elf)
+            (self.esp / "epass_bmc.bin").write_bytes(data)
+            self.manifest["artifacts"]["epass_bmc.bin"]["sha256"] = digest(data)
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "descriptor"):
+                release.generate(self.images, ENABLED)
+
+    def test_release_requires_matching_override_content(self):
+        local = self.images / "local"
+        local.mkdir()
+        (local / "sdkconfig").write_text("v1")
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            release.generate(self.images, ENABLED, local)
+        self.manifest.update(release.bmc_source(PACKAGE, local))
+        data = application(self.manifest["version"], self.manifest["app_elf_sha256"])
+        (self.esp / "epass_bmc.bin").write_bytes(data)
+        self.manifest["artifacts"]["epass_bmc.bin"]["sha256"] = digest(data)
+        self.write_manifest()
+        result = release.generate(self.images, ENABLED, local)
+        self.assertEqual(result["esp_firmware"]["source_url"], "local-override")
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            release.generate(self.images, ENABLED)
+        (local / "sdkconfig").write_text("v2")
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            release.generate(self.images, ENABLED, local)
 
     def test_escaping_artifact_path_rejected(self):
         self.manifest["artifacts"]["../outside.bin"] = {"bytes": 1, "sha256": "0" * 64}

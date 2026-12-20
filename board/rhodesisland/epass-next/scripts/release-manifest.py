@@ -4,8 +4,13 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import image_identity
 
 
 def digest(path):
@@ -16,7 +21,9 @@ def digest(path):
     return result.hexdigest()
 
 
-def bmc_source(package):
+def bmc_source(package, override=None):
+    if override:
+        return bmc_builder(package).override_identity(Path(override))
     makefile = (package / 'epass-bmc-firmware.mk').read_text()
     revision = re.search(r'^EPASS_BMC_FIRMWARE_VERSION = (origin/master|[0-9a-f]{40})$', makefile, re.MULTILINE)
     site = re.search(r'^EPASS_BMC_FIRMWARE_SITE = (\S+)$', makefile, re.MULTILINE)
@@ -26,16 +33,28 @@ def bmc_source(package):
     return {'source_revision': revision[1], 'source_url': site[1], 'version': version}
 
 
-def generate(images, config):
+def bmc_builder(package):
+    spec = importlib.util.spec_from_file_location('bmc_build', package / 'build.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def generate(images, config, bmc_override=None):
     enabled = 'BR2_PACKAGE_CH32_TOUCH_FIRMWARE=y' in config.splitlines()
     result = {'schema_version': 1, 'board': 'epass-next', 'artifacts': {},
               'default_ota_targets': ['boot', 'rootfs'], 'optional_ota_targets': ['opensbi']}
     for name, target in (('srgnboot.bin', None), ('opensbi.itb', 'opensbi'),
                          ('boot.itb', 'boot'), ('rootfs.ubi', 'rootfs')):
         path = images / name
-        if path.is_file():
-            result['artifacts'][name] = {'bytes': path.stat().st_size,
-                                          'sha256': digest(path), 'ota_target': target}
+        if name in image_identity.IMAGES:
+            sha256 = image_identity.fingerprint(path)
+        elif path.is_file():
+            sha256 = digest(path)
+        else:
+            continue
+        result['artifacts'][name] = {'bytes': path.stat().st_size,
+                                      'sha256': sha256, 'ota_target': target}
     logo = images / 'boot-logo.c8.gz'
     result['artifacts'][logo.name] = {'bytes': logo.stat().st_size, 'sha256': digest(logo),
                                       'usb_target': 'boot_logo', 'ota_target': None}
@@ -61,7 +80,8 @@ def generate(images, config):
     if 'BR2_PACKAGE_EPASS_BMC_FIRMWARE=y' in config.splitlines():
         package = Path(__file__).resolve().parents[4] / 'package/epass-bmc-firmware'
         esp = json.loads((images / 'esp/manifest.json').read_text())
-        if any(esp.get(key) != value for key, value in bmc_source(package).items()):
+        expected = bmc_source(package, bmc_override)
+        if any(key not in esp or esp[key] != value for key, value in expected.items()):
             raise ValueError('stale or incompatible ESP Git provenance; rebuild epass-bmc-firmware')
         if enabled and esp.get('touch_sha256') != touch['sha256']:
             raise ValueError('BMC contains stale touch firmware')
@@ -81,6 +101,7 @@ def generate(images, config):
                 raise ValueError(f'stale ESP artifact: {name}')
             result['artifacts'][f'esp/{name}'] = dict(artifact, requires_explicit_selection=True,
                                                     ota_target='bmc' if name == esp['ota_file'] else None)
+        bmc_builder(package).validate_app(images / 'esp/epass_bmc.bin', esp['version'], esp.get('app_elf_sha256'))
         result['esp_firmware'] = esp
         result['optional_ota_targets'].append('bmc')
     for name, key in (('linux_version', 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE'),):
@@ -89,6 +110,9 @@ def generate(images, config):
             result[name] = match[1]
     packages = images / 'packages'
     if "BR2_PACKAGE_EPASS_PACKAGES=y" in config.splitlines():
+        identity = image_identity.verify(images, result['artifacts'])
+        for name in image_identity.IMAGES:
+            result['artifacts'][name]['rootfs_id'] = identity
         catalog = json.loads((packages / 'packages.json').read_text())
         if catalog.get('schema') != 3 or catalog.get('platform') != 'srgncity' or catalog.get('arch') != 'riscv64':
             raise ValueError('wrong package catalog for srgncity')
@@ -98,8 +122,7 @@ def generate(images, config):
                     digest(packages / item['file']) != item['sha256']):
                 raise ValueError('stale EPPK payload')
         result['packages'] = {'catalog': 'packages/packages.json', 'sha256': digest(packages / 'packages.json'),
-                              'abi': catalog['abi'],
-                              'rootfs_id': (packages / 'rootfs-id').read_text().strip()}
+                              'abi': catalog['abi'], 'rootfs_id': identity}
     return result
 
 
@@ -108,5 +131,5 @@ if __name__ == '__main__':
     parser.add_argument('--images', type=Path, required=True)
     parser.add_argument('--config', type=Path, required=True)
     args = parser.parse_args()
-    manifest = generate(args.images, args.config.read_text())
+    manifest = generate(args.images, args.config.read_text(), os.environ.get('EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR'))
     (args.images / 'release-manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')

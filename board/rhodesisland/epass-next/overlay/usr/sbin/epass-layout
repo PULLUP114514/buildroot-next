@@ -6,7 +6,7 @@ builtin=$3
 case "$id" in ''|*[!a-f0-9]*) exit 1;; esac
 [ "${#id}" = 64 ]
 cd "$data"
-for d in system persist packages upper work; do [ ! -L "$d" ]; done
+for d in system system/current system/current/upper system/current/work system/current/rootfs-id persist packages upper work; do [ ! -L "$d" ]; done
 if [ -f system/current/upper/.factory_reset ] || [ -f upper/.factory_reset ]; then
     touch .resetting
     sync
@@ -26,17 +26,38 @@ move_once() {
     fi
 }
 
+# Merge personal trees only. Applications remain atomic, and a file
+# conflict stays in legacy/upper for manual recovery. Never follow links.
+merge_personal() {
+    local entry
+    [ ! -L "$1" ] && [ ! -L "$2" ] || return 0
+    if [ -d "$1" ] && [ -d "$2" ]; then
+        for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ -e "$entry" ] || continue
+            merge_personal "$entry" "$2/${entry##*/}"
+        done
+    else
+        move_once "$1" "$2"
+    fi
+}
+
+for d in system/legacy persist/home persist/home/.epass persist/assets persist/dispimg persist/apps; do
+    [ ! -L "$d" ]
+done
+
 if [ -d upper ]; then
     mkdir -p system/legacy
     for d in assets dispimg; do
-        [ ! -d "upper/$d" ] || move_once "upper/$d" "persist/$d"
+        [ ! -d "upper/$d" ] || merge_personal "upper/$d" "persist/$d"
     done
     if [ -d upper/root ] && [ ! -L upper/root ]; then
         for f in app_360 app_720 res; do move_once "upper/root/$f" "system/legacy/$f"; done
-        move_once upper/root persist/home
+        [ ! -L upper/root/.epass ]
+        merge_personal upper/root persist/home
     fi
     mkdir -p persist/home/.epass persist/apps
     if [ -f upper/etc/.quick_start_done ] && [ ! -L upper/etc ]; then
+        [ ! -L persist/home/.epass/.quick_start_done ]
         touch persist/home/.epass/.quick_start_done
     fi
     if [ -d upper/app ] && [ ! -L upper/app ]; then
@@ -69,9 +90,15 @@ if [ -d current ]; then
     fi
 fi
 
-# pending contains only an empty overlay. Its durable identity and current's
-# presence distinguish the two sides of a power loss between the renames.
-mkdir -p pending/upper pending/work
+# Even a matching pending ID does not establish that its layer is empty.
+# Preserve any interrupted candidate (including whiteouts and xattrs)
+# without following its entries, then create fresh directories.
+if [ -e pending ]; then
+    retired=$(mktemp -d "retired/pending.XXXXXX")
+    mv pending "$retired/layer"
+    sync
+fi
+mkdir pending pending/upper pending/work
 echo "$id" > pending/rootfs-id
 sync
 if [ -d current ]; then

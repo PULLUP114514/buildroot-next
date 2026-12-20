@@ -30,8 +30,8 @@ ROOTFS_OFF=$((0xb40000))
 DATA_OFF=$((0x2740000))
 
 need() {
-	if [ ! -f "$1" ]; then
-		echo "post-image: missing $1" >&2
+	if [ ! -f "$1" ] || [ ! -s "$1" ]; then
+		echo "post-image: missing or empty $1" >&2
 		exit 1
 	fi
 }
@@ -98,10 +98,10 @@ fits "$BOOTIMG"                      boot  $((ROOTFS_OFF - BOOT_OFF))
 
 rm -f "${BINARIES_DIR}/env.txt"
 
-if [ -f "${BINARIES_DIR}/rootfs.ubi" ]; then
-	fits "${BINARIES_DIR}/rootfs.ubi" rootfs $((DATA_OFF - ROOTFS_OFF))
-else
-	echo "post-image: no rootfs.ubi built" >&2
+need "${BINARIES_DIR}/rootfs.ubi"
+fits "${BINARIES_DIR}/rootfs.ubi" rootfs $((DATA_OFF - ROOTFS_OFF))
+if grep -qx BR2_PACKAGE_EPASS_PACKAGES=y "$BR2_CONFIG"; then
+	python3 "${BOARD_DIR}/scripts/image_identity.py" boot "$BINARIES_DIR"
 fi
 
 rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINARIES_DIR}/u-boot.dtb" "${BINARIES_DIR}/sunxi-spl.bin"
@@ -110,7 +110,7 @@ rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINAR
 # SPI1. Use the board's FEL-to-srgnboot/DFU path for both normal and full erase.
 FLASHER_DIR="${BOARD_DIR}/../../../flasher"
 mkdir -p "${BINARIES_DIR}/flasher"
-for file in flash.py flash_esp.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do
+for file in flash.py flash_esp.py boot_fit.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do
 	need "${FLASHER_DIR}/${file}"
 	cp "${FLASHER_DIR}/${file}" "${BINARIES_DIR}/flasher/${file}"
 done

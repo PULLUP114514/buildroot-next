@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "epass_pass_inbox.h"
+
 #ifndef BMC_SYSFS
 #define BMC_SYSFS "/sys/class/power_supply/epass-bmc/"
 #endif
@@ -251,17 +253,6 @@ static int ble_request(const char *command)
     return (n == 0 || !write_all(STDOUT_FILENO, buffer, (size_t)n)) ? 0 : 1;
 }
 
-static uint16_t pass_crc16(const uint8_t *data, size_t len)
-{
-    uint16_t crc = 0xffffu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint16_t)data[i] << 8;
-        for (unsigned b = 0; b < 8; ++b)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-    }
-    return crc;
-}
-
 static size_t sanitize_utf8(const char *in, size_t max_bytes, char *out)
 {
     size_t pos = 0, out_len = 0;
@@ -462,7 +453,9 @@ static size_t b64_decode_str(const char *s, size_t slen, uint8_t *out, size_t ca
         int a = b64_dec_val(s[i]), b = b64_dec_val(s[i + 1]);
         int c = s[i + 2] == '=' ? -2 : b64_dec_val(s[i + 2]);
         int d = s[i + 3] == '=' ? -2 : b64_dec_val(s[i + 3]);
-        if (a < 0 || b < 0 || c == -1 || d == -1) return 0;
+        if (a < 0 || b < 0 || c == -1 || d == -1 ||
+            (c == -2 && d != -2) || ((c == -2 || d == -2) && i + 4u != slen))
+            return 0;
         uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
                      ((uint32_t)(c > 0 ? c : 0) << 6) | (uint32_t)(d > 0 ? d : 0);
         if (o >= cap) return 0;
@@ -483,55 +476,47 @@ static void json_escape(FILE *f, const char *s)
     fputc('"', f);
 }
 
-static int unpack_and_append_inbox(uint32_t seq, uint32_t ts, unsigned count, unsigned span_m,
-                                   int rssi, unsigned awake, const uint8_t *frame, size_t flen)
+/* A reply can be lost after the rename but before the BMC sees the ACK.
+ * Both the UI snapshot and CLI deltas use these numeric fields. */
+static bool inbox_already_saved(FILE *out, const char *pid, uint32_t seq, uint32_t ts, unsigned count)
 {
-    if (flen < 14 || flen > 480 || frame[0] != 0x02) return -1;
-    uint16_t crc = pass_crc16(frame, flen - 2);
-    uint16_t got = (uint16_t)frame[flen - 2] | ((uint16_t)frame[flen - 1] << 8);
-    if (crc != got) return -1;
-
-    uint8_t body[468];
-    size_t body_len = 0;
-    if (frame[1] & 0x02) {
-        z_stream zs;
-        memset(&zs, 0, sizeof(zs));
-        if (inflateInit2(&zs, -15) != Z_OK) return -1;
-        zs.next_in = (Bytef *)(frame + 10);
-        zs.avail_in = (uInt)(flen - 12);
-        zs.next_out = body;
-        zs.avail_out = sizeof(body);
-        int zr = inflate(&zs, Z_FINISH);
-        body_len = zs.total_out;
-        inflateEnd(&zs);
-        if (zr != Z_STREAM_END) return -1;
-    } else {
-        body_len = flen - 12;
-        if (body_len > sizeof(body)) return -1;
-        memcpy(body, frame + 10, body_len);
+    char key[48], line[2048];
+    snprintf(key, sizeof(key), "\"peer_id\":\"%s\"", pid);
+    while (fgets(line, sizeof(line), out)) {
+        if (!strstr(line, key)) continue;
+        const char *s = strstr(line, "\"last_seq\":");
+        const char *t = strstr(line, "\"ts\":");
+        const char *n = strstr(line, "\"last_count\":");
+        if (!n) n = strstr(line, "\"count\":");
+        if (s && t && n && strtoul(strchr(s, ':') + 1, NULL, 10) == seq &&
+            (!ts || strtoul(strchr(t, ':') + 1, NULL, 10) == ts) &&
+            strtoul(strchr(n, ':') + 1, NULL, 10) >= count)
+            return true;
     }
+    return false;
+}
 
-    if (body_len < 5) return -1;
-    uint8_t icon_kind = body[0];
-    uint8_t nlen = body[1];
-    uint8_t blen = body[2];
-    size_t icon_bytes = (icon_kind == 1) ? 264u : ((icon_kind == 0) ? 2u : 0u);
-    if (!icon_bytes || nlen == 0 || nlen > 48 || 3u + nlen + blen + icon_bytes != body_len)
-        return -1;
+static enum pass_result append_inbox(FILE *out, uint32_t seq, uint32_t ts,
+                                     unsigned count, unsigned span_m, int rssi, unsigned awake,
+                                     const uint8_t *frame, size_t flen)
+{
+    uint8_t body[468];
+    enum pass_result result = pass_decode_body(frame, flen, body);
+    if (result != PASS_OK) return result;
+    uint8_t icon_kind = body[0], nlen = body[1], blen = body[2];
 
     char raw_name[49], raw_bio[241], name[49], bio[241];
     memcpy(raw_name, body + 3, nlen); raw_name[nlen] = '\0';
     memcpy(raw_bio, body + 3 + nlen, blen); raw_bio[blen] = '\0';
     sanitize_utf8(raw_name, 48, name);
     sanitize_utf8(raw_bio, 240, bio);
-    if (!name[0]) return -1;
-
-    ensure_pass_dir();
-    FILE *out = fopen(EPASS_PASS_DIR "/inbox.jsonl", "a");
-    if (!out) return -2;
+    if (!name[0]) return PASS_INVALID_BODY;
 
     char pid[17];
     for (int i = 0; i < 8; ++i) snprintf(pid + i * 2, 3, "%02x", frame[2 + i]);
+    if (fseek(out, 0, SEEK_SET)) return PASS_RETRY;
+    if (inbox_already_saved(out, pid, seq, ts, count)) return PASS_OK;
+    if (ferror(out) || fseek(out, 0, SEEK_END)) return PASS_RETRY;
     const uint8_t *icon = body + 3 + nlen + blen;
     if (!ts) ts = (uint32_t)time(NULL);
 
@@ -554,49 +539,87 @@ static int unpack_and_append_inbox(uint32_t seq, uint32_t ts, unsigned count, un
         fprintf(out, ",\"preset_id\":%u", (unsigned)(icon[0] | (icon[1] << 8)));
     }
     fprintf(out, "}\n");
-    int saved = !ferror(out) && !fflush(out) && !fsync(fileno(out));
-    return !fclose(out) && saved ? 0 : -2;
+    return ferror(out) ? PASS_RETRY : PASS_OK;
+}
+
+/* Stage a whole pop reply. No prefix is visible if any later item needs
+ * retry, and no ACK can refer to a partially written delta. */
+static int save_pass_batch(const char *p, int dir, uint32_t *ack)
+{
+    const char *tmp = EPASS_PASS_DIR "/inbox.jsonl.tmp";
+    const char *path = EPASS_PASS_DIR "/inbox.jsonl";
+    FILE *out = fopen(tmp, "w+");
+    if (!out) return -1;
+    FILE *in = fopen(path, "r");
+    bool ok = in || errno == ENOENT;
+    if (in) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in))) {
+            if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+        }
+        if (ferror(in)) ok = false;
+        if (fclose(in)) ok = false;
+    }
+
+    int saved = 0;
+    uint32_t next = *ack;
+    while (ok) {
+        unsigned long seq, ts;
+        unsigned count, span_m, awake;
+        int rssi, offset = 0;
+        // Match this item from its first byte. Searching forward for b64
+        // could accidentally pair this sequence with the following frame.
+        if (sscanf(p, "{\"seq\":%lu,\"ts\":%lu,\"count\":%u,\"span_m\":%u,\"rssi\":%d,\"awake\":%u,\"b64\":\"%n",
+                   &seq, &ts, &count, &span_m, &rssi, &awake, &offset) != 6 ||
+            !offset || seq <= next || seq > UINT32_MAX || ts > UINT32_MAX) {
+            ok = false;
+            break;
+        }
+        p += offset;
+        const char *end = strchr(p, '"');
+        if (!end || end[1] != '}') { ok = false; break; }
+        uint8_t frame[480];
+        size_t len = b64_decode_str(p, (size_t)(end - p), frame, sizeof(frame));
+        enum pass_result result = append_inbox(out, seq, ts, count, span_m, rssi, awake, frame, len);
+        if (result == PASS_OK) ++saved;
+        else if (result != PASS_INVALID_BODY || !pass_quarantine(dir, seq, ts, frame, len)) {
+            ok = false;
+            break;
+        }
+        next = (uint32_t)seq;
+        p = end + 2;
+        if (!strncmp(p, "]}", 2)) break;
+        if (*p++ != ',') { ok = false; break; }
+    }
+    if (!pass_publish(out, ok, "inbox.jsonl.tmp", "inbox.jsonl", dir)) return -1;
+    *ack = next;
+    return saved;
 }
 
 static int pass_sync(void)
 {
+    ensure_pass_dir();
+    int dir = pass_lock_store(EPASS_PASS_DIR);
+    if (dir < 0) return 1;
     uint32_t ack = 0;
     unsigned synced = 0;
     char cmd[64], reply[2048];
+    int rc = 1;
     for (unsigned round = 0; round < 512; ++round) {
         snprintf(cmd, sizeof(cmd), "ble-pass-pop %u", ack);
-        if (ble_exchange_locked(cmd, reply, sizeof(reply)) <= 0) return 1;
+        if (ble_exchange_locked(cmd, reply, sizeof(reply)) <= 0) break;
         const char *p = strstr(reply, "\"items\":[");
         if (!p) break;
         p += 9;
-        unsigned batch = 0;
-        while ((p = strstr(p, "{\"seq\":")) != NULL) {
-            unsigned long seq = 0, ts = 0, count = 1, span_m = 0, awake = 0;
-            int rssi = -70;
-            if (sscanf(p, "{\"seq\":%lu,\"ts\":%lu,\"count\":%lu,\"span_m\":%lu,\"rssi\":%d,\"awake\":%lu",
-                       &seq, &ts, &count, &span_m, &rssi, &awake) < 2)
-                break;
-            const char *b64 = strstr(p, "\"b64\":\"");
-            if (!b64) break;
-            b64 += 7;
-            const char *endq = strchr(b64, '"');
-            if (!endq) break;
-            uint8_t frame[480];
-            size_t flen = b64_decode_str(b64, (size_t)(endq - b64), frame, sizeof(frame));
-            if (flen >= 14) {
-                int result = unpack_and_append_inbox((uint32_t)seq, (uint32_t)ts, (unsigned)count,
-                                                     (unsigned)span_m, rssi, (unsigned)awake, frame, flen);
-                if (result == -2) return 1;
-                if (result == 0) ++synced;
-            }
-            ack = (uint32_t)seq;
-            ++batch;
-            p = endq + 1;
-        }
-        if (batch == 0) break;
+        if (!strncmp(p, "]}", 2)) { rc = 0; break; }
+        int saved = save_pass_batch(p, dir, &ack);
+        if (saved < 0) break;
+        synced += (unsigned)saved;
     }
-    printf("{\"synced\":%u}\n", synced);
-    return 0;
+    close(dir);
+    if (!rc) printf("{\"synced\":%u}\n", synced);
+    return rc;
 }
 
 int main(int argc, char **argv)

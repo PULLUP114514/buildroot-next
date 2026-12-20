@@ -24,6 +24,8 @@ python3 flasher/flash.py --no-system --esp \
 
 FEL 运行 `srgnboot.bin` 初始化 DDR，主机写入 Mostima 信箱后调用同一首级的 DFU 入口，默认写入 opensbi/boot/rootfs。
 srgncity 的维护界面按当前镜像显示目标名、起始地址、最后处理的字节地址和进度。
+USB 和无线脚本会在连接前检查 boot.itb 的两段 FIT、srgncity 平台、CRC 和 Linux 内核。
+独立 OpenSBI 请选择 opensbi 目标，不能将任一单段 FIT 当作 boot。
 USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧读取长度。
 进度条随接收字节数推进，另列已写字节数。没有长度时显示 `--%`。
 切换目标时进度归零，100% 表示当前目标收尾完成。
@@ -33,11 +35,13 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 使用 `--esp` 选择 BMC（包含 srgnboot、CH32），`--no-system` 跳过 NAND。ESP 需要 `--esp-port`，默认应用为 Buildroot
 产物 `images/esp/epass_bmc.bin`，可通过 `--esp-image PATH` 覆盖；
 可加 `--esp-bootloader PATH` 同时更新 bootloader。
+进入下载模式前，应用必须包含 epass_bmc 项目描述，引导程序必须包含 ESP32-C3 引导描述。
+即使不更新 Logo，两种镜像也不能互换。
 
 ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
-刷写 BMC 或组合刷写系统与 Logo 后，工具先核对镜像、分区表和 OTA 选槽数据，
+完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，
 再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，
-不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 Logo 不清除此标志。
+不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 BMC、Logo 或部分 NAND 时保留此标志。
 分区表扇区全为 FF 时，同时选择 ESP 应用和 bootloader 即可首刷。工具使用发布包的
 `partition-table.bin` 和 `ota_data_initial.bin`，完成镜像回读后写入分区表。
 空片及出厂全擦可加 `--initial-model "ArkEPassNext R0.6"`。工具从发布分区表获取 NVS 范围，使用 ESP-IDF 的 `esp_idf_nvs_partition_gen` 生成 `bootinfo/model` 并回读。已有设备沿用原 NVS。如需对已有设备单独设置型号，使用 `epntool model set "ArkEPassNext R0.6"`，或在升级命令中加 `epntool flash` 的 `--model` 参数。
@@ -107,7 +111,13 @@ overlay 或 data；不支持 wipe/scrub、修改设备身份。
 `staged` 且确认写入另一槽后提交。中途断开时先查询状态，禁止自动重发。
 齿轮救援已有未完成事务时使用 BLE 分帧更新。
 
-混合更新先用 stage 3 写入 ESP 备用槽，
+仅系统更新时，工具先查询暂存状态，清除并复查上轮未提交的 BMC。
+无法确认状态时停止，不会提交。已经选定新 BMC 启动槽时请先核对版本并重启。
+
+混合更新先用 stage 3 写入 ESP 备用槽。设备回执包含 `combine=1` 时，使用
+`ota-combine` 绑定本轮 BMC 会话号、镜像 SHA256 和所选 NAND 分区。
+旧固件沿用原有组合命令，新固件会拒绝旧工具隐式合并暂存的操作。
+请先更新客户端，再进行组合升级。
 再经 stage 2 更新所选系统；全部 END 校验成功后才执行 ota-finish
 提交，最后 ota-reboot。任一步失败都停止，不自动提交剩余目标。
 D1s NAND 原地更新。跨芯片中断后需重新核对各自状态。

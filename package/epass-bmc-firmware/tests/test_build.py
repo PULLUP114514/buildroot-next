@@ -74,7 +74,7 @@ class BuildTests(unittest.TestCase):
         self.work = self.source / "build"
         (self.work / "bootloader").mkdir(parents=True)
         (self.work / "partition_table").mkdir()
-        (self.work / "epass_bmc.bin").write_bytes(firmware())
+        (self.work / "epass_bmc.elf").write_bytes(b"fixture ELF")
         (self.work / "bootloader/bootloader.bin").write_bytes(firmware())
         table = b"".join([
             partition(1, 2, 0x9000, 0x6000, "nvs"),
@@ -103,7 +103,7 @@ class BuildTests(unittest.TestCase):
         checksum = sum(struct.unpack("<256I", spl)) & 0xFFFFFFFF
         struct.pack_into("<I", spl, 12, checksum)
         (self.images / "srgnboot.bin").write_bytes(spl)
-        (self.work / "epass_bmc.bin").write_bytes(firmware(spl + touch))
+        self.write_app(builder.project_version(self.revision))
         self.args = SimpleNamespace(source=self.source, images=self.images, sdk=self.sdk,
                                     sdk_lock=self.sdk_lock, cmake="/private/bin/cmake",
                                     ninja="/private/bin/ninja", jobs=3,
@@ -111,6 +111,16 @@ class BuildTests(unittest.TestCase):
                                     source_url=self.source_url,
                                     uopbridge_image=self.images / "uopbridge/d1s-recovery-spl.bin",
                                     srgnboot_image=self.images / "srgnboot.bin")
+
+    def write_app(self, version, embed=True):
+        desc = bytearray(256)
+        struct.pack_into("<I", desc, 0, 0xABCD5432)
+        struct.pack_into("<32s32s", desc, 16, version.encode(), b"epass_bmc")
+        desc[144:176] = hashlib.sha256((self.work / "epass_bmc.elf").read_bytes()).digest()
+        if embed:
+            desc += (self.images / "srgnboot.bin").read_bytes()
+            desc += (self.images / "ch32-touch.bin").read_bytes()
+        (self.work / "epass_bmc.bin").write_bytes(firmware(desc))
 
     def lock_source(self):
         entries = []
@@ -194,6 +204,7 @@ class BuildTests(unittest.TestCase):
         with patch.object(builder.subprocess, "run") as run:
             builder.build(self.args)
         self.assertIn("-DPROJECT_VER=br-master", run.call_args_list[0].args[0])
+        self.write_app("br-master")
         builder.install(self.args)
         manifest = json.loads((self.images / "esp/manifest.json").read_text())
         self.assertEqual(manifest["source_revision"], "origin/master")
@@ -209,6 +220,77 @@ class BuildTests(unittest.TestCase):
                         builder.check_source(self.source, self.source_lock)
                 finally:
                     path.unlink()
+
+    def test_override_tracks_git_worktree_and_synced_copy(self):
+        local = self.root / "checkout"
+        shutil.copytree(self.source, local, ignore=shutil.ignore_patterns("build"))
+        def git(*args):
+            return subprocess.check_output(["git", "-C", local, *args], text=True).strip()
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=fixture", "-c", "user.email=test@example.org",
+            "commit", "-q", "-m", "fixture")
+        self.args.override_source = local
+        self.args.source_lock = None
+        identity = builder.source_identity(self.args)
+        self.assertEqual(identity["source_revision"], git("rev-parse", "HEAD"))
+        self.assertFalse(identity["source_dirty"])
+        self.assertTrue(identity["version"].startswith("local-" + identity["source_revision"][:12]))
+        self.assertLess(len(identity["version"]), 32)
+        (local / "build-idf").mkdir()
+        (local / "build-idf/log").write_text("ignored")
+        (self.source / ".stamp_rsynced").touch()
+        (local / "sdkconfig").write_text("updated")
+        with self.assertRaisesRegex(ValueError, "synced source"):
+            builder.build(self.args)
+        shutil.copyfile(local / "sdkconfig", self.source / "sdkconfig")
+        dirty = builder.source_identity(self.args)
+        self.assertTrue(dirty["source_dirty"])
+        self.assertNotEqual(identity["version"], dirty["version"])
+        # Exercise real argument handling and post-build checks without invoking IDF.
+        cmake = self.root / "mock-cmake"
+        cmake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "' + str(self.root / "args") + '"\n')
+        cmake.chmod(0o755)
+        self.args.cmake = str(cmake)
+        builder.build(self.args)
+        self.assertIn("-DPROJECT_VER=" + dirty["version"], (self.root / "args").read_text().splitlines())
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            builder.install(self.args)
+        self.write_app(dirty["version"])
+        builder.install(self.args)
+        manifest = json.loads((self.images / "esp/manifest.json").read_text())
+        self.assertEqual({key: manifest[key] for key in dirty}, dirty)
+        self.assertNotIn(str(local), json.dumps(manifest))
+        (self.work / "epass_bmc.elf").write_bytes(b"different ELF")
+        with self.assertRaisesRegex(ValueError, "ELF digest"):
+            builder.install(self.args)
+        (self.source / "stale.c").touch()
+        with self.assertRaisesRegex(ValueError, "synced source"):
+            builder.install(self.args)
+        (local / "stale.c").touch()
+        with self.assertRaisesRegex(ValueError, "changed since build"):
+            builder.install(self.args)
+
+    def test_recipe_selects_one_source_for_build_install_and_release(self):
+        recipe = PACKAGE / "epass-bmc-firmware.mk"
+        makefile = self.root / "Makefile"
+        makefile.write_text("EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR = $(LOCAL_CHECKOUT)\n" +
+                            f"include {recipe}\n" + """
+EPASS_BMC_FIRMWARE_DL_VERSION = $(EPASS_BMC_FIRMWARE_VERSION)
+$(info $(EPASS_BMC_FIRMWARE_BUILD_CMDS))
+$(info $(EPASS_BMC_FIRMWARE_INSTALL_IMAGES_CMDS))
+show:
+	@echo "post-image=$$EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR"
+""")
+        for local in ("", str(self.source)):
+            result = subprocess.check_output(["make", "-s", "-j2", "-f", makefile, "show",
+                                              f"LOCAL_CHECKOUT={local}"], text=True)
+            self.assertEqual(result.count("--override-source"), 2 if local else 0)
+            self.assertEqual(result.count("--revision"), 0 if local else 2)
+            self.assertEqual(result.count("--source-url"), 0 if local else 2)
+            self.assertIn(f"post-image={local}\n", result)
+            if local:
+                self.assertEqual(result.count(f'--override-source "{local}"'), 2)
 
     def test_invalid_lock_paths_and_duplicates_rejected(self):
         lock = self.source_lock
@@ -351,7 +433,7 @@ class BuildTests(unittest.TestCase):
             builder.install(self.args)
 
     def test_app_missing_srgnboot_rejected(self):
-        (self.work / "epass_bmc.bin").write_bytes(firmware())
+        self.write_app(builder.project_version(self.revision), embed=False)
         with self.assertRaisesRegex(ValueError, "srgnboot"):
             builder.install(self.args)
 

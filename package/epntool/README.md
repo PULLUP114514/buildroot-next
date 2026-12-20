@@ -50,7 +50,18 @@ epntool pair --forget <id|all>          # 删除本机保存的绑定记录
 
 本机绑定凭据保存在 `$XDG_CONFIG_HOME/epass/ble-bonds.json`（默认 `~/.config/epass/ble-bonds.json`，权限 `0600`）。完成配对后，`info`、`monitor`、`ota-ble`、`ota-wifi`、`flash`、`wifi --via ble`、`sync-time`、`boot`、`reset`、`fel` 等 BLE 命令会自动查本地凭证完成前向保密 `RESUME` 与全通道 AEAD 加解密；设备未配对或被板端清除绑定时，会提示重新运行 `epntool pair`。
 
+## 输入镜像
+
+USB 刷写会在主机临时目录保存本轮所选镜像的独立副本，完成或报错后清理。
+请预留足够的临时空间。无线升级将同一批字节保存在内存中。
+清单校验、生成传输摘要和刷写均使用已固定的内容。进入 FEL、配网或等待连接期间
+重新构建镜像不会改变本轮传输，使用新版镜像需要重新执行命令。
+
 ## USB 全量烧录
+
+`flash --via usb` 会在请求进入 FEL 前锁定 APP 的物理端口。指定
+`--serial` 时请从 APP 模式开始，先断开其他 FEL 或救援桥设备，
+不要同时使用 `--manual-fel`。切换后只接受原端口上唯一的 D1s FEL。
 
 烧录类命令必须在已配置的 Buildroot 根目录运行，只读取当前
 `output/images`，不接受任意外部镜像目录。`--dry-run` 校验镜像并打印范围，
@@ -146,9 +157,9 @@ USB 控制请求切至 FEL。FEL 注入和齿轮救援首级启动的是同一�
 
 配套的 uopbridge 在第一次 FEL 时预装，srgnboot 校验长度、入口标识和 SHA-256 后在 DFU 结束时进入桥接。主机在原物理端口核对桥和 CDC。没有维护入口的旧桥在组合刷写时仍通过 FEL 加载。
 
-USB 刷写固件后，工具自动处理上次 OTA 留下的 `ota_pending`。更新 BMC 或同时刷写 NAND 和开机图时，工具在回读校验成功后、复位前检查 BMC 的 `app_ota/pending`。只刷 NAND 时先尝试正常启动，连续两次结束维护后设备仍在配套 USB 桥上才连接 ESP 检查。缺少配套桥时，单刷 NAND 沿用直接启动流程，无法自动清理挂起标志。
+USB 仅在完整刷写 opensbi、boot 和 rootfs 后处理上次 OTA 留下的 `ota_pending`。若还选择了 BMC 或开机图，工具在回读校验成功后、复位前检查 BMC 的 `app_ota/pending`。只刷 NAND 时先尝试正常启动，连续两次结束维护后设备仍在配套 USB 桥上才连接 ESP 检查。缺少配套桥时，单刷 NAND 沿用直接启动流程，无法自动清理挂起标志。
 
-只有标志置位时才删除该键，随后回读整个 NVS 核对其他内容。仅刷开机图、普通 USB 启动和 `--dry-run` 均不会触发清理。若此前 OTA 中断，请在本次刷写中选齐受影响的系统分区。
+只有标志置位时才删除该键，随后回读整个 NVS 核对其他内容。仅刷 BMC、开机图或部分 NAND、普通 USB 启动和 `--dry-run` 均不会触发清理。若仍处于救援状态，请完整刷写三个系统分区，或通过无线升级修复 `ota-status` 报告的全部目标。
 桥接 CDC 串口可用 `--port` 指定。同一 USB 端口重新枚举出 MTP、APP、FIDO、
 Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。需要回读 NAND 镜像时，
 进入 APP USB 模式后运行 `epntool verify`。从桥切换到 FEL 依赖 BMC 预置 FEL。
@@ -331,6 +342,10 @@ epntool package retired
 ```
 
 `bundle` 只导出固件制品、`release-manifest.json` 和内置版本清单 `packages/packages.json`。主机用 `package check --feed "$RELEASE_ZIP"` 读取清单比对版本。预检、安装、升级和修复使用独立 .eppk 或软件包目录。
+
+整机打包和仓库导入均要求非空的 `boot.itb` 和 `rootfs.ubi`。两个默认更新目标必须与组件清单引用同一份根文件系统标识。Buildroot 在生成 UBIFS、封装 UBI 和组装启动镜像时依次写入 `output/images/epass-image-identity.json`，此文件只用于生成发布清单。若记录缺失、镜像被替换或标识不符，请按标准流程重新生成根文件系统和启动镜像，再执行 `bundle`。请勿手工补写标识或混用不同构建目录的产物。
+
+缺少上述标识的历史 ZIP 仍可供 `package check` 比对组件版本，重新收录到仓库前须从对应版本重新构建。单独选择目标的刷写命令不受整机打包规则影响。
 
 `repository` 将固件 ZIP、系统组件和用户应用分别放入静态仓库，由同一个 `manifest.json` 索引并保留版本历史。`--scope app` 或 `--scope system` 可分别导入软件包目录。`--feed` 指定历史系统 ZIP 时只导入固件，拒绝夹带 .eppk 的 ZIP。`package plan` 会标记降级，确认后使用 `package install "$FILE" --allow-downgrade`。
 

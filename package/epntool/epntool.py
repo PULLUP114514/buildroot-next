@@ -662,16 +662,28 @@ async def flash(args):
     images = buildroot()
     usb = backend("flash")
     options, stages = flash_options(args, images, usb)
+    with tempfile.TemporaryDirectory(prefix="epntool-flash-") as directory:
+        usb.snapshot(options, stages, directory)
+        await flash_snapshot(args, images, usb, options, stages)
+
+
+async def flash_snapshot(args, source, usb, options, stages):
     from epntool_packages import verify_release
-    files = [images / filename for _,filename in stages]
-    if stages:
-        files += [images/"srgnboot.bin"]
-    if options.factory or options.initial_model is not None:
-        files.extend([options.esp_bootloader.with_name("partition-table.bin"),
-                      options.esp_bootloader.with_name("ota_data_initial.bin")])
+    images = options.images
+    files = [images / filename for _, filename in stages]
+    if stages or options.boot_logo:
+        files.append(images / "srgnboot.bin")
+    if options.esp_bootloader:
+        for name in ("partition-table.bin", "ota_data_initial.bin"):
+            file = options.esp_bootloader.with_name(name)
+            if file.exists() or options.factory or options.initial_model is not None:
+                files.append(file)
     if options.factory:
         files.append(options.touch_image)
-    verify_release(images, files + [f for f in (options.esp_image,options.esp_bootloader,options.boot_logo) if f])
+    files.extend(f for f in (options.esp_image, options.esp_bootloader, options.boot_logo) if f)
+    contents = {source / file.relative_to(images): file.read_bytes() for file in files}
+    verify_release(source, contents.keys(), contents=contents)
+    del contents
     bootloader = "及 bootloader" if options.esp_bootloader else ""
     if stages:
         print(f"USB DFU 写入 {' / '.join(name for name, _ in stages)}（{options.dfu_speed.upper()}）")
@@ -687,12 +699,14 @@ async def flash(args):
         print(f"平台 srgncity，BMC 型号：{args.model}。已有配置通过 APP USB 单键更新，变更后重启核对。")
     if not options.factory:
         print(f"用户数据：{'清除' if options.wipe or options.scrub else '保留'}；全片强擦={options.scrub}")
-        if options.esp or (stages and options.boot_logo):
+        if not options.full_nand:
+            print("未完整刷写 NAND，保留 BMC 的 ota_pending")
+        elif options.esp or options.boot_logo:
             print("固件回读通过后检查并清除 BMC 的 ota_pending")
         elif stages and options.ram_bridge:
             print("DFU 成功后若仍停留在救援桥，检查并清除 BMC 的 ota_pending")
     if args.dry_run:
-        print(f"镜像校验通过：{images}")
+        print(f"镜像校验通过：{source}")
         print("入口探测：原生 FEL → uopbridge USB 桥 → 请求 FEL")
         if stages:
             print("由 srgnboot 直接运行 DFU")
@@ -705,11 +719,21 @@ async def flash(args):
         raise RuntimeError("当前 Python 缺少 esptool>=5,<6")
     target = flash_target(usb)
     requested_fel = target is None
+    if args.serial and (target or args.manual_fel or args.via != "usb"):
+        raise RuntimeError("指定 --serial 时需通过 --via usb 从 APP 模式请求 FEL，请断开其他维护设备")
     if requested_fel:
-        await ensure_fel(args)
-        target = flash_target(usb)
-        if target is None or target[1]:
-            raise RuntimeError("未能定位请求进入 FEL 的 USB 端口")
+        if args.via == "usb" and not args.manual_fel:
+            port = fel_app_port(usb, args.serial)
+            if port is None:
+                raise RuntimeError("未发现目标 APP USB 设备")
+            request = argparse.Namespace(usb_port=port, serial=args.serial, timeout=args.timeout)
+            await asyncio.to_thread(request_usb_fel, request)
+            target = (port, False)
+        else:
+            await ensure_fel(args)
+            target = flash_target(usb)
+            if target is None or target[1]:
+                raise RuntimeError("未能定位请求进入 FEL 的 USB 端口")
     port, bridge_running = target
     options.usb_location = port.name
     options.esp_baud = 500000
@@ -737,8 +761,11 @@ async def flash(args):
             except TimeoutError:
                 if not requested_fel or usb.usb_id(port) == usb.FEL_USB_ID:
                     raise
-                await ensure_fel(args)
-                await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)", args.timeout)
+                if args.via != "usb" or args.manual_fel:
+                    await ensure_fel(args)
+                await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)", args.timeout,
+                                     app_fel=args.via == "usb" and not args.manual_fel,
+                                     serial=args.serial)
             if flash_target(usb) != (port, False):
                 raise RuntimeError("FEL 设备位置已变化，停止烧录")
         if not direct and (stages or not bridge_running):
@@ -749,7 +776,7 @@ async def flash(args):
             raise RuntimeError("USB 桥设备位置已变化，停止外设烧录")
         await asyncio.to_thread(usb.flash_peripherals, options)
     await asyncio.to_thread(usb.finish_fel, port, images, args.timeout, options.bridge_bin,
-                            nand_recovery=direct and not (options.esp or options.boot_logo))
+                            nand_recovery=options.full_nand and direct and not (options.esp or options.boot_logo))
     if args.model is not None:
         if getattr(options, "model_initialized", False):
             # Quick Start 没有 APP 的管理接口，首刷时已回读整个初始 NVS。
@@ -895,7 +922,8 @@ async def ota(args):
     options = ota_options(args, images, module)
     from epntool_packages import verify_release
     files = [Path(item.split("=",1)[1]) for item in options.extra_images]
-    verify_release(images,files)
+    contents = {file: data for file, (data, _) in zip(files, options.loaded_images, strict=True)}
+    verify_release(images, files, contents=contents)
     print("OTA 更新：" + ", ".join(item.split("=", 1)[0] for item in options.extra_images))
     print("系统更新由 BMC 内的 srgnboot 直接执行。")
     if args.dry_run:

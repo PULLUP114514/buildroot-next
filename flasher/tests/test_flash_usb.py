@@ -6,6 +6,8 @@ import json
 import struct
 import tempfile
 import unittest
+
+from firmware_fixtures import boot_fit, esp_firmware
 from pathlib import Path
 from unittest.mock import patch
 
@@ -163,6 +165,7 @@ class UsbTest(unittest.TestCase):
         self.images = Path(self.tmp.name)
         for name in flash.required_images(flash.DFU_STAGES):
             (self.images / name).write_bytes(b"data")
+        (self.images / "boot.itb").write_bytes(boot_fit())
         (self.images / "rootfs.ubi").write_bytes(bytes(128 << 10))
         srgnboot = bytearray(2048)
         struct.pack_into("<I8sII", srgnboot, 0, 0x0600006f, b"eGON.BT0", 0x5f0a6c39, len(srgnboot))
@@ -266,6 +269,15 @@ class UsbTest(unittest.TestCase):
                 flash.check_dfu(port, generation)
             run.assert_not_called()
 
+    def test_reject_wrong_boot_fit_before_usb(self):
+        data = boot_fit()
+        for image in ((self.images / "opensbi.itb").read_bytes(), data[:40], data[:1 << 20],
+                      data[1 << 20:], data[:-1], boot_fit(platform=b"other"), boot_fit(kernel_address=0),
+                      data.replace(b"riscv", b"other"), data.replace(b"crc32", b"other")):
+            with self.subTest(size=len(image)), self.assertRaises(ValueError):
+                (self.images / "boot.itb").write_bytes(image)
+                flash.prepare(self.args("--only", "boot"))
+
     def test_usb_defaults_keep_peripherals(self):
         args = self.args()
         self.assertEqual(flash.prepare(args), flash.DFU_STAGES)
@@ -275,10 +287,8 @@ class UsbTest(unittest.TestCase):
         receipt = {"gzip_len": self.logo.stat().st_size, "egon_len": 4096, "egon_checksum": 0xfe123456}
         (self.images / "esp").mkdir()
         firmware = self.images / "esp/epass_bmc.bin"
-        header = bytearray(24)
-        header[:2] = b"\xe9\x01"
-        struct.pack_into("<H", header, 12, 5)
-        firmware.write_bytes(header + struct.pack("<II", 0x3c000000, 256) + bytes(271) + b"\xef")
+        firmware.write_bytes(esp_firmware())
+
         for with_bmc in (False, True):
             with self.subTest(with_bmc=with_bmc):
                 args = self.args("--no-system", "--boot-logo", str(self.logo), "--esp-port", "/dev/mock",
@@ -337,9 +347,9 @@ class UsbTest(unittest.TestCase):
         with patch.object(flash.importlib.util, "module_from_spec") as helper:
             with patch.object(flash.importlib.util, "spec_from_file_location"):
                 self.assertEqual(flash.prepare(args), [])
-            helper.return_value.validate_firmware.assert_called_once_with(firmware)
+            helper.return_value.validate_firmware.assert_called_once_with(firmware, role="app")
         self.assertEqual(args.esp_image, firmware)
-        self.assertIn("--clear-ota-pending", flash.esp_command(args))
+        self.assertNotIn("--clear-ota-pending", flash.esp_command(args))
         with self.assertRaisesRegex(ValueError, "esp-port"):
             flash.prepare(self.args("--no-system", "--esp"))
 
@@ -366,6 +376,27 @@ class UsbTest(unittest.TestCase):
                 patch.object(flash, "flash_usb") as usb, self.assertRaises(SystemExit):
             flash.main()
         usb.assert_not_called()
+
+    def test_snapshot_preserves_generator_but_copies_initial_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            esp = root / "source/images/esp"
+            esp.mkdir(parents=True)
+            bootloader = esp / "bootloader.bin"
+            for name in ("partition-table.bin", "ota_data_initial.bin", "bootloader.bin"):
+                (esp / name).write_bytes(b"before")
+            generator = root / "source/host/opt/esp-idf/venv/bin/python"
+            generator.parent.mkdir(parents=True)
+            generator.touch()
+            args = self.args("--no-system", "--esp", "--esp-port", "/dev/mock",
+                             "--esp-bootloader", str(bootloader), "--initial-model", "Test")
+            args.bridge_bin = self.images / "bridge.bin"
+            with patch.object(flash, "prepare"):
+                flash.snapshot(args, [], root / "snapshot")
+            self.assertTrue((args.images.parent / "host/opt/esp-idf/venv/bin/python").samefile(generator))
+            for file in esp.iterdir():
+                file.write_bytes(b"after")
+                self.assertEqual((args.images / "esp" / file.name).read_bytes(), b"before")
 
     def test_dry_run_never_connects_or_creates_workdir(self):
         with patch.object(flash.sys, "argv", ["flash.py", "--images", str(self.images), "--dry-run"]), \

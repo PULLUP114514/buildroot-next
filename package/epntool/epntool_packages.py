@@ -38,6 +38,8 @@ def request(session, **obj):
     reply = json.loads(session.client.package_command(json.dumps(obj).encode()))
     if reply.get("error") and reply.get("downgrade") and reply.get("error")==114:
         raise RuntimeError(f"降级 {reply['currentVersion']} → {reply['version']} 需要 --allow-downgrade")
+    if reply.get("error") == 28 and (reply.get("request") or obj).get("storage") == "sd":
+        raise RuntimeError("SD 卡空间不足，请为安装包、展开文件和剩余空间预留足够容量 (errno=28)")
     if reply.get("error") == 93:
         raise RuntimeError("软件包与本机的平台、架构或 ABI 不匹配 (errno=93)")
     if reply.get("error"):
@@ -70,7 +72,7 @@ def result(args, job):
     raise TimeoutError(f"设备未确认，重连后运行 epntool package poll {job}")
 
 
-def verify_release(images, selected):
+def verify_release(images, selected, *, contents=None):
     path = images / "release-manifest.json"
     if not path.exists() and not (images / "packages/packages.json").exists():
         return
@@ -82,7 +84,8 @@ def verify_release(images, selected):
         record = manifest["artifacts"].get(name)
         if name == "ch32-touch.bin" and manifest.get("touch_firmware", {}).get("file") == name:
             record = manifest["touch_firmware"]
-        if not record or hashlib.sha256(Path(file).read_bytes()).hexdigest() != record["sha256"]:
+        data = Path(file).read_bytes() if contents is None else contents[file]
+        if not record or hashlib.sha256(data).hexdigest() != record["sha256"]:
             raise ValueError(f"发布清单与 {name} 不一致，请重新生成镜像")
 
 
@@ -91,7 +94,7 @@ def retired(session, args):
     if args.operation == "retired":
         print(session.command(f"cd {base} && du -sk ./* 2>/dev/null || true"))
         return
-    if not re.fullmatch(r"legacy|[a-f0-9]{64}\.[A-Za-z0-9]{6}",args.item):
+    if not re.fullmatch(r"legacy|(?:pending|[a-f0-9]{64})\.[A-Za-z0-9]{6}",args.item):
         raise ValueError("请使用 retired 列出的完整目录名")
     name = args.item
     session.command(f"test -d {base}/{name} && test ! -L {base}/{name}")
@@ -155,10 +158,32 @@ def release_catalog(archive):
     return manifest, items
 
 
+def verify_system_images(manifest):
+    """Only complete builds can become a system ZIP or repository release."""
+    required = {"boot": ("boot.itb", 10 << 20), "rootfs": ("rootfs.ubi", 28 << 20)}
+    defaults = manifest.get("default_ota_targets")
+    if (not isinstance(defaults, list) or len(defaults) != len(required) or
+            any(target not in defaults for target in required)):
+        raise ValueError("整机包的默认目标必须为 boot 和 rootfs")
+    identity = manifest.get("packages", {}).get("rootfs_id")
+    if not isinstance(identity, str) or not re.fullmatch("[a-f0-9]{64}", identity):
+        raise ValueError("整机包缺少有效的 rootfs_id")
+    artifacts = manifest.get("artifacts", {})
+    if not isinstance(artifacts, dict) or any(not isinstance(item, dict) for item in artifacts.values()):
+        raise ValueError("整机包的制品清单无效")
+    for target, (name, limit) in required.items():
+        row = artifacts.get(name, {})
+        if (row.get("ota_target") != target or type(row.get("bytes")) is not int or
+                not 0 < row["bytes"] <= limit or row.get("rootfs_id") != identity or
+                sum(item.get("ota_target") == target for item in artifacts.values()) != 1):
+            raise ValueError(f"整机包缺少有效的 {name} 或构建标识不一致，请重新构建")
+
+
 def bundle(images, output):
     if not output or output.exists():
         raise ValueError("使用 --output 指定尚不存在的 zip 文件")
     manifest = json.loads((images / "release-manifest.json").read_bytes())
+    verify_system_images(manifest)
     files = []
     for name in manifest["artifacts"]:
         path = Path(name)
@@ -176,9 +201,14 @@ def bundle(images, output):
                     raise ValueError(f"无效的发布路径：{f}")
                 archive.write(f,f.relative_to(images).as_posix())
         with zipfile.ZipFile(path) as archive:
-            _, items = release_catalog(archive)
-            if archive.testzip() is not None:
-                raise RuntimeError("压缩包写入校验失败")
+            packed, items = release_catalog(archive)
+            if packed != manifest:
+                raise ValueError("打包期间发布清单发生变化")
+            for name, row in packed["artifacts"].items():
+                with archive.open(name) as payload:
+                    if (archive.getinfo(name).file_size != row["bytes"] or
+                            hashlib.file_digest(payload, "sha256").hexdigest() != row["sha256"]):
+                        raise ValueError(f"压缩包内容与发布清单不一致：{name}")
         path.rename(output)
     print(f"{output}  内置组件版本清单 {len(items)} 项，SHA256={hashlib.sha256(output.read_bytes()).hexdigest()}")
 
@@ -292,9 +322,32 @@ def use_feed(args, images, feed, versions=None):
             opts["scope"] = args.scope
         if args.allow_downgrade:
             opts["allowDowngrade"] = True
-        prepared = request(session,action="prepare",**opts)
+        prepare = dict(opts)
+        if args.storage == "sd":
+            mount = data.get("sdMount")
+            if type(mount) is not int or mount <= 0:
+                raise RuntimeError("无法确认 SD 卡，请检查挂载并重试")
+            prepare["mount"] = mount
+            if data.get("sdBoot"):
+                prepare["boot"] = data["sdBoot"]
         if local:
-            session.client.file_put(local,prepared["stage"])
+            prepare["bytes"] = local.stat().st_size
+        prepared = request(session, action="prepare", **prepare)
+        if local:
+            root = "/sd/.epass/packages/.jobs" if args.storage == "sd" else "/overlay/persist/packages/jobs"
+            stage = f"{root}/{job}/image.eppk"
+            try:
+                if prepared.get("stage") != stage:
+                    raise RuntimeError("设备返回了错误的安装暂存路径，请更新设备固件并重试")
+                session.client.file_put(local, stage, desire_storage=args.storage)
+            except (Exception, KeyboardInterrupt):
+                # No install has been submitted. If disconnected, the device
+                # also reclaims abandoned uploads on boot or lease expiry.
+                try:
+                    request(session, action="discard", **opts)
+                except Exception:
+                    pass
+                raise
         else:
             opts["id"] = item
         print(f"job={job}",file=sys.stderr,flush=True)

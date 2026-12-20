@@ -4,7 +4,7 @@
 #
 # app exit code protocol:
 #   0 - clean exit, stop supervising
-#   1 - remount SD card, restart app
+#   1 - restart app after delay (also returned on initialization errors)
 #   2 - run staged /tmp/appstart (self update), restart app
 #   3 - power off
 #   5 - run srgn_config, restart app
@@ -17,6 +17,7 @@ LIVE=/run/epass-packages/live
 QUICK_START=$LIVE/quick_start/quick_start
 QUICK_START_DONE=/root/.epass/.quick_start_done
 QUICK_START_ACTIVE=/run/epass-quick-start
+MTP_RESCUE=/run/epass-mtp-rescue
 
 log() {
     echo "epass_app: $*" > /dev/kmsg
@@ -27,13 +28,26 @@ boot_mark() {
     echo "<7>epass_app_timing: $*" > /dev/kmsg
 }
 
-# 挂载逻辑收进 /usr/sbin/sdmount(与 mdev 热插拔共用, flock 串行化);
-# app 自己按 /proc/mounts 判断 /sd 是否可用，不再传参
-remount_sd() {
-    /usr/sbin/sdmount remount > /dev/null 2>&1
+mtp_rescue() {
+    log "$1; requesting MTP rescue"
+    # Wake S99usbaio even if neither UI has started. The controller may
+    # already be running, or its socket may take a few seconds to appear.
+    touch "$MTP_RESCUE" || { log "cannot request USB startup"; exit 1; }
+    n=0
+    while [ "$n" -lt 15 ]; do
+        if usbaioctl select mtp >/dev/null 2>&1; then
+            log "MTP rescue ready"
+            exit 1
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+    log "MTP rescue unavailable"
+    exit 1
 }
 
 supervise() {
+    rm -f "$MTP_RESCUE"
     cd "$APP_DIR" || exit 1
     sd_pid=
     if [ -b /dev/mmcblk0 ]; then
@@ -72,11 +86,7 @@ supervise() {
     fi
     log "using $APP"
 
-    if [ ! -f "$APP" ]; then
-        log "$APP missing, switching to MTP"
-        usbaioctl select mtp
-        exit 1
-    fi
+    [ -f "$APP" ] && [ -x "$APP" ] || mtp_rescue "$APP unavailable"
 
     # simpledrm 仍占用 card0 时，原生驱动可能注册为 card1。
     n=0
@@ -92,7 +102,7 @@ supervise() {
     boot_mark "DSI ready=$ready polls_slept=$n"
     [ "$ready" -eq 1 ] || log "DSI connector not ready after 3s"
     boot_mark "SD and display joined"
-    /usr/bin/epass-operators init || { log "operator catalog initialization failed"; exit 1; }
+    /usr/bin/epass-operators init || mtp_rescue "operator catalog initialization failed"
 
     if [ ! -f "$QUICK_START_DONE" ] && [ -x "$QUICK_START" ]; then
         log "first boot: starting $QUICK_START"
@@ -114,7 +124,8 @@ supervise() {
                 break
                 ;;
             1)
-                remount_sd
+                log "app exited during startup or requested restart, retrying"
+                sleep 2
                 ;;
             2)
                 log "running /tmp/appstart"

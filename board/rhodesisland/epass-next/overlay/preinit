@@ -49,6 +49,11 @@ mount -t overlay overlayfs:root \
     /newroot || die "overlay mount failed"
 
 cd /newroot || die "cannot cd /newroot"
+# The same-version upper can replace ROM mount points with symlinks.
+# Check the merged root before pivoting or moving even the first mount.
+for d in rom dev proc overlay root assets dispimg app; do
+    [ -d "$d" ] && [ ! -L "$d" ] || die "invalid mount point /$d"
+done
 pivot_root . rom || die "pivot_root failed"
 
 # Keep procfs available to mount -a when it checks /proc/self/mounts.
@@ -58,6 +63,10 @@ mount -o move /rom/overlay /overlay || die "move /overlay failed"
 
 for pair in home:root assets:assets dispimg:dispimg apps:app; do
     mount -o bind "/overlay/persist/${pair%:*}" "/${pair#*:}" || die "bind $pair"
+done
+# Verify all four after the last bind, in case a later mount hid another.
+for pair in home:root assets:assets dispimg:dispimg apps:app; do
+    [ "/overlay/persist/${pair%:*}" -ef "/${pair#*:}" ] || die "wrong bind $pair"
 done
 exec /sbin/init
 die "cannot exec /sbin/init"

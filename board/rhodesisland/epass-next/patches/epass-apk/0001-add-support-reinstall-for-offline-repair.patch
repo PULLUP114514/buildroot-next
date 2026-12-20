@@ -1,0 +1,15 @@
+Subject: [PATCH] add: expose solver reinstall for local package repair
+
+Allow local files to be reinstalled in one transaction. The fix applet
+only takes names from configured repositories, unavailable offline.
+
+Upstream: Board specific (local ePass package repair)
+
+--- a/src/app_add.c
++++ b/src/app_add.c
+@@ -25,0 +26 @@
++	OPT(OPT_ADD_reinstall,	"reinstall") \
+@@ -45,0 +47,3 @@
++		break;
++	case OPT_ADD_reinstall:
++		actx->solver_flags |= APK_SOLVERF_REINSTALL;

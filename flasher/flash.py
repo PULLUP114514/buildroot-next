@@ -24,6 +24,10 @@ import time
 import tempfile
 from pathlib import Path
 
+FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
+boot_fit = importlib.util.module_from_spec(FIT_SPEC)
+FIT_SPEC.loader.exec_module(boot_fit)
+
 HERE = Path(__file__).resolve().parent
 IMAGES = HERE.parent if (HERE.parent / "srgnboot.bin").is_file() else HERE.parent / "output" / "images"
 USB_DEVICES = Path("/sys/bus/usb/devices")
@@ -228,6 +232,7 @@ def prepare(args):
         args.esp_image = args.esp_image or args.images / "esp/epass_bmc.bin"
     selected = args.only
     stages = select_stages(selected, args.scrub) if args.system else []
+    args.full_nand = stages == DFU_STAGES
     files = [args.images / name for _, name in stages]
     if args.system:
         files += [args.images / name for name in required_images(stages)]
@@ -261,6 +266,8 @@ def prepare(args):
         size = (args.images / name).stat().st_size
         if size > limits[target] or (target == "rootfs" and size % (128 << 10)):
             raise ValueError(f"{name} 大小越界或未按 128 KiB 对齐")
+        if target == "boot":
+            boot_fit.validate_boot((args.images / name).read_bytes())
         if target == "opensbi":
             with (args.images / name).open("rb") as image:
                 head = image.read(512)
@@ -275,9 +282,9 @@ def prepare(args):
         if args.boot_logo:
             logo = helper.validate_logo(args.boot_logo, args.images / "srgnboot.bin")
         if args.esp:
-            app = helper.validate_firmware(args.esp_image)
+            app = helper.validate_firmware(args.esp_image, role="app")
         if args.esp_bootloader:
-            bootloader = helper.validate_firmware(args.esp_bootloader)
+            bootloader = helper.validate_firmware(args.esp_bootloader, role="bootloader")
         if args.initial_model is not None:
             table, _, _ = helper.initial_layout(args.esp_bootloader)
             helper.initial_model_image(table, args.initial_model, args.esp_bootloader)
@@ -291,16 +298,61 @@ def prepare(args):
     return stages
 
 
+def snapshot(args, stages, directory):
+    """Pin every DFU and peripheral input before entering maintenance mode."""
+    source, images = args.images, Path(directory) / "images"
+
+    def copy(path, name):
+        target = images / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        return target
+
+    for _, name in stages:
+        copy(source / name, name)
+    if stages or args.boot_logo:
+        copy(source / "srgnboot.bin", "srgnboot.bin")
+    if args.boot_logo:
+        args.boot_logo = copy(args.boot_logo, "boot-logo.c8.gz")
+    if args.esp_image:
+        args.esp_image = copy(args.esp_image, "esp/epass_bmc.bin")
+    if args.esp_bootloader:
+        if args.initial_model is not None:
+            # ESP's NVS generator locates its virtual environment relative to the
+            # bootloader. Preserve only that tool path outside the image snapshot.
+            venv = Path("host/opt/esp-idf/venv")
+            original = args.esp_bootloader.resolve().parent.parent.parent / venv
+            if original.is_dir():
+                link = images.parent / venv
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(original, target_is_directory=True)
+        for name in ("partition-table.bin", "ota_data_initial.bin"):
+            sibling = args.esp_bootloader.with_name(name)
+            if sibling.is_file():
+                copy(sibling, "esp/" + name)
+        args.esp_bootloader = copy(args.esp_bootloader, "esp/bootloader.bin")
+    if args.factory:
+        copy(args.touch_image, "ch32-touch.bin")
+        openocd = args.openocd
+    bridge = "uopbridge/bridge-srgncity.bin"
+    args.bridge_bin = copy(args.bridge_bin, bridge) if args.bridge_bin.is_file() else images / bridge
+    args.images = images
+    # Check the bytes in the private copy, even when no release manifest exists.
+    prepare(args)
+    if args.factory:
+        args.openocd = openocd
+
+
 def esp_command(args, *, logo_result=None, model_result=None):
     cmd = [sys.executable, str(HERE / "flash_esp.py"), "--port", args.esp_port]
     if args.factory:
         cmd += ["--factory-port", args.usb_location, "--after", "no-reset"]
     else:
         cmd += ["--usb-bridge", "--connect-mode", "no-reset", "--after", "no-reset"]
-        if args.esp or args.system:
+        if args.full_nand:
             cmd.append("--clear-ota-pending")
-            if getattr(args, "usb_location", None):
-                cmd += ["--usb-location", args.usb_location]
+        if getattr(args, "usb_location", None):
+            cmd += ["--usb-location", args.usb_location]
     if args.esp:
         cmd += ["--app", str(args.esp_image)]
     if args.boot_logo:
@@ -578,8 +630,15 @@ def flash_peripherals(args):
 def main():
     ap = parser()
     args = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="epass-images-") as directory:
+        run_flash(ap, args, directory)
+
+
+def run_flash(ap, args, directory):
     try:
         stages = prepare(args)
+        if not args.dry_run:
+            snapshot(args, stages, directory)
     except (ValueError, OSError) as error:
         ap.error(str(error))
     print(f"通道=USB，系统={[name for name, _ in stages]}，ESP={args.esp}")
@@ -613,7 +672,7 @@ def main():
         port = flash_usb(args, stages)
         if args.ram_bridge:
             direct = wait_ram_bridge(port, args.timeout)
-            nand_recovery = direct and not (args.esp or args.boot_logo)
+            nand_recovery = args.full_nand and direct and not (args.esp or args.boot_logo)
     else:
         port = bridge_device()
         if port is None:

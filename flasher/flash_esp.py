@@ -26,8 +26,9 @@ LOGO_MAX = 65536
 U32 = 0xFFFFFFFF
 
 
-def validate_firmware(path):
-    data = Path(path).read_bytes()
+def validate_firmware(path, *, role=None, data=None):
+    if data is None:
+        data = Path(path).read_bytes()
     if len(data) < 24 or data[0] != 0xE9:
         raise ValueError(f"{path}: missing or truncated ESP image header")
     if struct.unpack_from("<H", data, 12)[0] != 5:
@@ -58,6 +59,17 @@ def validate_firmware(path):
             raise ValueError(f"{path}: truncated ESP image SHA256")
         if hashlib.sha256(data[:hash_start]).digest() != data[hash_start:hash_start + 32]:
             raise ValueError(f"{path}: ESP image SHA256 mismatch")
+    ram, length = struct.unpack_from("<II", data, 24)
+    if role == "app":
+        if (not 0x3C000000 <= ram < 0x3C800000 or not 256 <= length <= 0x3C800000 - ram or
+                struct.unpack_from("<I", data, 32)[0] != 0xABCD5432 or
+                data[80:112] != b"epass_bmc".ljust(32, b"\0")):
+            raise ValueError(f"{path}: 需要 epass_bmc 应用描述，不能写入其他项目或引导程序")
+    elif role == "bootloader":
+        if not 0x3FC80000 <= ram < 0x3FD00000 or length < 1 or data[32] != 0x50:
+            raise ValueError(f"{path}: 需要 ESP32-C3 bootloader 描述")
+    elif role is not None:
+        raise ValueError(f"未知 ESP 镜像类型 {role}")
     return data
 
 
@@ -167,12 +179,12 @@ def active_slot(metadata):
 
 def prepare_images(slots, slot, app, bootloader=None, validated=None):
     address, capacity = slots[slot]
-    data = validated[0] if validated is not None else validate_firmware(app)
+    data = validated[0] if validated is not None else validate_firmware(app, role="app")
     if not 0 < len(data) <= capacity:
         raise ValueError("ESP application is empty or exceeds active partition capacity")
     images = [(address, Path(app), data)]
     if bootloader is not None:
-        data = validated[1] if validated is not None else validate_firmware(bootloader)
+        data = validated[1] if validated is not None else validate_firmware(bootloader, role="bootloader")
         if not 0 < len(data) <= TABLE_ADDRESS:
             raise ValueError("ESP bootloader is empty or would overwrite the partition table")
         images.insert(0, (0, Path(bootloader), data))
@@ -367,8 +379,8 @@ def pending_word(data):
     if not matches:
         return None
     item, offset, shift = matches[0]
-    if len(matches) != 1 or item[1:3] != b"\x01\x01" or item[24] not in (0, 1):
-        raise ValueError("app_ota/pending 不是唯一的布尔 U8 条目")
+    if len(matches) != 1 or item[1:3] != b"\x01\x01" or (item[24] not in (0, 1) and not 0x80 <= item[24] <= 0x87):
+        raise ValueError("app_ota/pending 不是唯一且受支持的 U8 条目")
     if not item[24]:
         return None
     # IDF Page::alterEntryState: WRITTEN (10) -> ERASED (00). app_ota_init
@@ -446,8 +458,8 @@ def flash(args):
     if not logo_path and (getattr(args, "srgnboot", None) or getattr(args, "logo_result", None)):
         raise ValueError("--srgnboot and --logo-result require --boot-logo")
     logo = validate_logo(logo_path, args.srgnboot) if logo_path else None
-    validated = (validate_firmware(args.app) if args.app else None,
-                 validate_firmware(args.bootloader) if args.bootloader is not None else None)
+    validated = (validate_firmware(args.app, role="app") if args.app else None,
+                 validate_firmware(args.bootloader, role="bootloader") if args.bootloader is not None else None)
     if validated[1] is not None and len(validated[1]) > TABLE_ADDRESS:
         raise ValueError("ESP bootloader would overwrite the partition table")
     if factory_port:

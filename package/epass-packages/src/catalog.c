@@ -202,10 +202,11 @@ static bool changed(const char *audit, const char *sub, const char *id)
     return false;
 }
 
-static void packages(json_t *items, const char *root, bool sd, json_t *rom)
+static int packages(json_t *items, const char *root, bool sd, json_t *rom, const char *pending)
 {
     json_auto_t *db=installed(root,rom);
-    if (!json_array_size(db)) return;
+    if (!db) return pending ? EIO : 0;
+    if (!json_array_size(db)) return 0;
     char *audit=NULL;
     int failed=run(&audit,APK,"--root",root,"--no-network","--repositories-file","/dev/null","audit","--full","-q");
     size_t i;
@@ -216,11 +217,13 @@ static void packages(json_t *items, const char *root, bool sd, json_t *rom)
         char path[PATHBUF], marker[PATHBUF];
         snprintf(path,sizeof(path),"%s/%s/%s",root,sub,id);
         snprintf(marker,sizeof(marker),"%s/.pending-%s",root,id);
-        if (failed || access(marker,F_OK)==0 || changed(audit,sub,id) || access(path,F_OK)) reason="repair";
+        if (failed || ((!pending || strcmp(pending,marker)) && access(marker,F_OK)==0) ||
+            changed(audit,sub,id) || access(path,F_OK)) reason="repair";
         else if (sd && !yes(record,"sd")) reason="incompatible";
         append(items,record,sd?"sd":"nand",path,reason);
     }
     free(audit);
+    return 0;
 }
 
 static void manual(json_t *items, const char *base, const char *source)
@@ -262,6 +265,13 @@ static int publish_target(const char *id, const char *path)
 
 int refresh(void)
 {
+    return refresh_candidate(NULL);
+}
+
+/* Only the worker holding RUN/lock may preview its own pending copy.
+ * All other scans, including restart recovery, still see the marker. */
+int refresh_candidate(const char *pending)
+{
     int err = mkdirs(LIVE);
     if (err) return err;
     json_auto_t *rom = read_json(BUILTINS);
@@ -276,8 +286,9 @@ int refresh(void)
         append(items,row,"rom",path,compatible(json_object_get(row,"compatibility")) ? "" : "incompatible");
     }
     json_int_t sd = mount_id();
-    packages(items,NAND,false,json_object_get(rom,"items"));
-    if (sd) packages(items,SD,true,json_object_get(rom,"items"));
+    err=packages(items,NAND,false,json_object_get(rom,"items"),pending);
+    if (!err && sd) err=packages(items,SD,true,json_object_get(rom,"items"),pending);
+    if (err) return err;
     manual(items,"/app","manual-nand");
     if (sd) manual(items,"/sd/app","manual-sd");
     manual(items,DEBUG "/app","debug");
@@ -302,5 +313,7 @@ int refresh(void)
     if (sd != mount_id()) return ESTALE;
     json_auto_t *cat = json_pack("{s:i,s:i,s:I,s:o,s:O}", "schema",3,"abi",ABI,"sdMount",sd,
                                 "firmware",firmware(),"items",items);
+    char boot[38];
+    if (sd && boot_id(boot)) put(cat,"sdBoot",boot);
     return atomic_json(CATALOG,cat,false);
 }

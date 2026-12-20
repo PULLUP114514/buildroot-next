@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """BLE provisioning and persistent HTTP/BLE OTA uploader."""
 import argparse
+import importlib.util
 import asyncio
 import hashlib
 import http.client
@@ -12,6 +13,10 @@ import struct
 import time
 import zlib
 from pathlib import Path
+
+FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
+boot_fit = importlib.util.module_from_spec(FIT_SPEC)
+FIT_SPEC.loader.exec_module(boot_fit)
 
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
@@ -92,11 +97,18 @@ class Uploader:
         while time.monotonic() < deadline:
             reply = bytes(await self.client.read_gatt_char(CONTROL)).decode(errors='replace')
             if reply.startswith('OK '):
-                return
+                return reply[3:].strip()
             if reply.startswith(('ERR', 'ERROR')):
                 raise RuntimeError(reply)
             await asyncio.sleep(.1)
         raise TimeoutError('控制命令回复超时')
+
+    async def bmc_staged(self):
+        fields = (await self.control('ota-status')).split()
+        flags = [flag for flag in fields if flag.startswith('bmc_staged=')]
+        if 'bmc_committed=0' not in fields or flags not in (['bmc_staged=0'], ['bmc_staged=1']):
+            raise RuntimeError('BMC 已提交或暂存状态未知，请先核对设备状态')
+        return flags == ['bmc_staged=1']
 
     async def send(self, packet):
         _, op, session, seq, offset, length, _, _ = struct.unpack_from('<8I', packet)
@@ -140,6 +152,7 @@ class Uploader:
         if target != 5 and final['durable'] != len(data):
             raise RuntimeError('END 持久化字节数不符')
         self.progress('END 已确认，SHA256 校验通过' + ('；verify 目标未持久化' if target == 5 else ''))
+        return session
 
 
 
@@ -256,6 +269,13 @@ class HttpUploader(Uploader):
         reply = (await self.request('POST', '/v1/control', command.encode())).decode()
         if not reply.startswith('OK '):
             raise RuntimeError('控制命令未确认：' + reply)
+        return reply[3:].strip()
+
+    async def bmc_staged(self):
+        info = json.loads(await self.request('GET', '/v1/bmc/firmware'))
+        if not isinstance(info, dict) or type(info.get('staged')) is not bool or info.get('committed') is not False:
+            raise RuntimeError('BMC 已提交或暂存状态未知，请先核对设备状态')
+        return info['staged']
 
     async def stage_bmc(self, data):
         import importlib.util
@@ -393,24 +413,37 @@ class HttpUploader(Uploader):
         if target != 5 and final['durable'] != len(data):
             raise RuntimeError('END 持久化字节数不符')
         self.progress('END 已确认，SHA256 校验通过' + ('；verify 目标未持久化' if target == 5 else ''))
+        return session
 
 
 async def update_transaction(uploader, args, images):
     bmc = [(data, target) for data, target in images if target == 7]
     other = [(data, target) for data, target in images if target != 7]
+    nand_command = 'ota'
+    nand_only = not bmc and images[0][1] != 5
+    if nand_only and await uploader.bmc_staged():
+        print('本轮仅更新系统，清除上轮未提交的 BMC 暂存。')
+        await uploader.control('ota-abort')
+        if await uploader.bmc_staged():
+            raise RuntimeError('上轮 BMC 暂存未清除，停止更新')
     for data, target in bmc:
         if not other and isinstance(uploader, HttpUploader):
             await uploader.stage_bmc(data)
             continue
-        await uploader.control('ota-bmc')
+        reply = await uploader.control('ota-bmc')
         await uploader.wait_stage(3)
-        await uploader.upload(data, target)
+        session = await uploader.upload(data, target)
+        if other and 'combine=1' in (reply or '').split():
+            mask = sum(1 << (dest - 1) for _, dest in other)
+            nand_command = f'ota-combine {session:08x} {mask} {hashlib.sha256(data).hexdigest()}'
     if other:
-        await uploader.control('ota')
+        await uploader.control(nand_command)
         await uploader.wait_stage(2)
         for data, target in other:
             await uploader.upload(data, target)
     if images[0][1] != 5:
+        if nand_only and await uploader.bmc_staged():
+            raise RuntimeError('设备出现本轮未选择的 BMC 暂存，停止提交')
         await uploader.control('ota-finish')
         if args.boot:
             if bmc:
@@ -450,6 +483,8 @@ def load_images(args):
             raise ValueError(f'{name} 镜像大小超出目标限制')
         data = path.read_bytes()
         validate_image(data, target)
+        if target == 1:
+            boot_fit.validate_boot(data)
         digest = hashlib.sha256(data).hexdigest()
         if args.sha256 and digest.lower() != args.sha256.lower():
             raise ValueError('文件 SHA256 与预期不符')
@@ -477,7 +512,7 @@ def open_ble(args):
 
 
 async def run(args):
-    images = load_images(args)
+    images = getattr(args, "loaded_images", None) or load_images(args)
     url, token = getattr(args, 'url', None), getattr(args, 'token', None)
     wants_wifi = getattr(args, 'wifi_sta', None) is not None or getattr(args, 'wifi_ap', False)
     if wants_wifi:
