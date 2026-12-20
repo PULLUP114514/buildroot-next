@@ -83,6 +83,23 @@ exec /bin/sleep 0.02
         self.assertGreater(len(requests), 1)
         self.assertEqual(set(requests), {'select mtp'})
 
+    def test_restart(self):
+        for codes, delays in [('0', 0), ('1 1 1 0', 3), ('255 0', 1)]:
+            with self.subTest(codes=codes):
+                sleeps = self.base / 'sleeps'
+                sleeps.write_text('')
+                (self.base / 'codes').write_text('\n'.join(codes.split()) + '\n')
+                self.command('live/drm_app/app_720', """
+code=$(head -n 1 "$BASE/codes")
+sed -i 1d "$BASE/codes"
+exit "$code"
+""")
+                app = self.supervisor('S01app')
+                self.assertEqual(app.wait(timeout=4), 0)
+                self.assertEqual(sleeps.read_text().splitlines(), ['2'] * delays)
+                self.assertFalse((self.base / 'mounts').exists())
+                self.assertEqual((self.base / 'codes').read_text(), '')
+
     def test_missing(self):
         self.rescue()
 

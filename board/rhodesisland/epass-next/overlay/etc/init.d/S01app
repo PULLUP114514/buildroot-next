@@ -4,7 +4,7 @@
 #
 # app exit code protocol:
 #   0 - clean exit, stop supervising
-#   1 - remount SD card, restart app
+#   1 - restart app after delay (also returned on initialization errors)
 #   2 - run staged /tmp/appstart (self update), restart app
 #   3 - power off
 #   5 - run srgn_config, restart app
@@ -26,12 +26,6 @@ log() {
 boot_mark() {
     # Debug priority keeps timing markers off the synchronous serial console.
     echo "<7>epass_app_timing: $*" > /dev/kmsg
-}
-
-# 挂载逻辑收进 /usr/sbin/sdmount(与 mdev 热插拔共用, flock 串行化);
-# app 自己按 /proc/mounts 判断 /sd 是否可用，不再传参
-remount_sd() {
-    /usr/sbin/sdmount remount > /dev/null 2>&1
 }
 
 mtp_rescue() {
@@ -130,7 +124,8 @@ supervise() {
                 break
                 ;;
             1)
-                remount_sd
+                log "app exited during startup or requested restart, retrying"
+                sleep 2
                 ;;
             2)
                 log "running /tmp/appstart"

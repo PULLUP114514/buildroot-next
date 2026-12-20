@@ -20,6 +20,10 @@
 
 主程序缺失、不可执行或干员目录初始化失败时，系统会直接启动 USB 服务并请求 MTP，最多尝试 15 次。日志中的 `MTP rescue ready` 表示服务已接受请求，实际能否传输还需确认电脑已识别设备。`MTP rescue unavailable` 表示请求未成功。正常启动仍等待向导或主界面出现，再延迟 3 秒启动 USB 服务。BMC 的独立救援入口保持不变。
 
+## 主界面异常重启
+
+主界面返回 1 时，监护程序等待 2 秒再尝试启动，不会卸载和重挂 SD 卡。开机挂载与插拔检测仍由原有流程处理。
+
 ## 回归测试
 
 将 `DRM_SRC` 设为已应用 Buildroot 补丁的主界面源码根目录，从 Buildroot 根目录运行 `python3 board/rhodesisland/epass-next/tests/test_layout.py -v`。主机需安装 C 编译器和 BusyBox。测试只在临时目录执行，跳过全局同步。
