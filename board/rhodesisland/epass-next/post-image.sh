@@ -111,7 +111,7 @@ rm -f "${BINARIES_DIR}/falcon-spl.bin" "${BINARIES_DIR}/u-boot-fel.bin" "${BINAR
 # SPI1. Use the board's FEL-to-srgnboot/DFU path for both normal and full erase.
 FLASHER_DIR="${BOARD_DIR}/../../../flasher"
 mkdir -p "${BINARIES_DIR}/flasher"
-for file in flash.py flash_esp.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do
+for file in flash.py flash_esp.py boot_fit.py ota.py bmc_ota.py ble_session.py esp_ota.py README.md; do
 	need "${FLASHER_DIR}/${file}"
 	cp "${FLASHER_DIR}/${file}" "${BINARIES_DIR}/flasher/${file}"
 done

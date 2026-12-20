@@ -3,6 +3,8 @@ import subprocess
 import tempfile
 import unittest
 
+from firmware_fixtures import boot_fit
+
 
 class DistributionTest(unittest.TestCase):
     def test_post_image_packages_only_local_sources(self):
@@ -17,14 +19,14 @@ class DistributionTest(unittest.TestCase):
             for obsolete in ("flash_esp.py", "bmc_ota.py"):
                 (images / obsolete).write_text("stale")
             subprocess.run(["sh", "-c", script, "package-test", str(board), directory], check=True)
-            for name in ("flash.py", "flash_esp.py", "ota.py", "bmc_ota.py", "esp_ota.py", "README.md"):
+            for name in ("flash.py", "flash_esp.py", "boot_fit.py", "ota.py", "bmc_ota.py", "esp_ota.py", "README.md"):
                 self.assertEqual((images / "flasher" / name).read_bytes(), (flasher / name).read_bytes())
             self.assertFalse((images / "bmc_ota.py").exists())
             self.assertFalse((images / "flash_esp.py").exists())
             for launcher in ("flash.sh", "flash-all.sh", "ota.sh"):
                 result = subprocess.run([str(images / launcher), "--help"], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-            for name, data in (("boot.itb", b"boot"),
+            for name, data in (("boot.itb", boot_fit()),
                                ("rootfs.ubi", bytes(128 << 10))):
                 (images / name).write_bytes(data)
             result = subprocess.run([str(images / "ota.sh"), "--transport", "wifi", "--url",

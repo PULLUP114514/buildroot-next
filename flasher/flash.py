@@ -24,6 +24,10 @@ import time
 import tempfile
 from pathlib import Path
 
+FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
+boot_fit = importlib.util.module_from_spec(FIT_SPEC)
+FIT_SPEC.loader.exec_module(boot_fit)
+
 HERE = Path(__file__).resolve().parent
 IMAGES = HERE.parent if (HERE.parent / "srgnboot.bin").is_file() else HERE.parent / "output" / "images"
 USB_DEVICES = Path("/sys/bus/usb/devices")
@@ -262,6 +266,8 @@ def prepare(args):
         size = (args.images / name).stat().st_size
         if size > limits[target] or (target == "rootfs" and size % (128 << 10)):
             raise ValueError(f"{name} 大小越界或未按 128 KiB 对齐")
+        if target == "boot":
+            boot_fit.validate_boot((args.images / name).read_bytes())
         if target == "opensbi":
             with (args.images / name).open("rb") as image:
                 head = image.read(512)

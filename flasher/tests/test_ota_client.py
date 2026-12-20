@@ -1,6 +1,8 @@
 import importlib.util
 import struct
 import unittest
+
+from firmware_fixtures import boot_fit
 import tempfile
 import shutil
 import subprocess
@@ -395,7 +397,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             boot = Path(directory) / 'boot'
             rootfs = Path(directory) / 'rootfs'
-            boot.write_bytes(b'boot')
+            boot.write_bytes(boot_fit())
             rootfs.write_bytes(bytes(128 << 10))
             args = types.SimpleNamespace(target=None, image=None, extra_images=[f'boot={boot}', f'rootfs={rootfs}'], sha256=None, boot=True, address='fake', timeout=1, att_payload=20)
             passthrough = types.SimpleNamespace(EncryptedBleClient=lambda raw, **_kw: raw)

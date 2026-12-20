@@ -7,7 +7,7 @@ import struct
 import tempfile
 import unittest
 
-from firmware_fixtures import esp_firmware
+from firmware_fixtures import boot_fit, esp_firmware
 from pathlib import Path
 from unittest.mock import patch
 
@@ -165,6 +165,7 @@ class UsbTest(unittest.TestCase):
         self.images = Path(self.tmp.name)
         for name in flash.required_images(flash.DFU_STAGES):
             (self.images / name).write_bytes(b"data")
+        (self.images / "boot.itb").write_bytes(boot_fit())
         (self.images / "rootfs.ubi").write_bytes(bytes(128 << 10))
         srgnboot = bytearray(2048)
         struct.pack_into("<I8sII", srgnboot, 0, 0x0600006f, b"eGON.BT0", 0x5f0a6c39, len(srgnboot))
@@ -267,6 +268,15 @@ class UsbTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 flash.check_dfu(port, generation)
             run.assert_not_called()
+
+    def test_reject_wrong_boot_fit_before_usb(self):
+        data = boot_fit()
+        for image in ((self.images / "opensbi.itb").read_bytes(), data[:40], data[:1 << 20],
+                      data[1 << 20:], data[:-1], boot_fit(platform=b"other"), boot_fit(kernel_address=0),
+                      data.replace(b"riscv", b"other"), data.replace(b"crc32", b"other")):
+            with self.subTest(size=len(image)), self.assertRaises(ValueError):
+                (self.images / "boot.itb").write_bytes(image)
+                flash.prepare(self.args("--only", "boot"))
 
     def test_usb_defaults_keep_peripherals(self):
         args = self.args()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """BLE provisioning and persistent HTTP/BLE OTA uploader."""
 import argparse
+import importlib.util
 import asyncio
 import hashlib
 import http.client
@@ -12,6 +13,10 @@ import struct
 import time
 import zlib
 from pathlib import Path
+
+FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
+boot_fit = importlib.util.module_from_spec(FIT_SPEC)
+FIT_SPEC.loader.exec_module(boot_fit)
 
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
@@ -450,6 +455,8 @@ def load_images(args):
             raise ValueError(f'{name} 镜像大小超出目标限制')
         data = path.read_bytes()
         validate_image(data, target)
+        if target == 1:
+            boot_fit.validate_boot(data)
         digest = hashlib.sha256(data).hexdigest()
         if args.sha256 and digest.lower() != args.sha256.lower():
             raise ValueError('文件 SHA256 与预期不符')

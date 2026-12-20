@@ -24,6 +24,8 @@ python3 flasher/flash.py --no-system --esp \
 
 FEL 运行 `srgnboot.bin` 初始化 DDR，主机写入 Mostima 信箱后调用同一首级的 DFU 入口，默认写入 opensbi/boot/rootfs。
 srgncity 的维护界面按当前镜像显示目标名、起始地址、最后处理的字节地址和进度。
+USB 和无线脚本会在连接前检查 boot.itb 的两段 FIT、srgncity 平台、CRC 和 Linux 内核。
+独立 OpenSBI 请选择 opensbi 目标，不能将任一单段 FIT 当作 boot。
 USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧读取长度。
 进度条随接收字节数推进，另列已写字节数。没有长度时显示 `--%`。
 切换目标时进度归零，100% 表示当前目标收尾完成。

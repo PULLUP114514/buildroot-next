@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import epntool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "flasher/tests"))
-from firmware_fixtures import esp_firmware
+from firmware_fixtures import boot_fit, esp_firmware
 
 
 class CommandTest(unittest.TestCase):
@@ -34,7 +34,7 @@ class CommandTest(unittest.TestCase):
         struct.pack_into("<4sIII", srgnboot, 0x30, b"SC8L", len(srgnboot), 0x1e000, 0)
         struct.pack_into("<I", srgnboot, 12, sum(struct.unpack("<512I", srgnboot)) & 0xffffffff)
         logo = gzip.compress(struct.pack("<I", 0xff000000) * 256 + bytes(480 * 480), mtime=0)
-        files = {"boot.itb": b"boot", "rootfs.ubi": bytes(128 << 10),
+        files = {"boot.itb": boot_fit(), "rootfs.ubi": bytes(128 << 10),
                  "srgnboot.bin": srgnboot, "boot-logo.c8.gz": logo,
                  "opensbi.itb": struct.pack(">II", 0xd00dfeed, 40) + b"ePass Next OpenSBI\0".ljust(32, b"\0"),
                  "ch32-touch.bin": b"WCH!"}
@@ -96,7 +96,7 @@ class CommandTest(unittest.TestCase):
                 usb.make_mailbox(usb.BOOT_TYPE_NAND, usb.mailbox_flags(options), mailbox,
                                  self.images, stages)
                 self.assertEqual(mailbox.read_bytes(), b"Mostima_\x01" + bytes([flags]) +
-                                 b"UI" + struct.pack("<3I", 40, 4, 128 << 10))
+                                 b"UI" + struct.pack("<3I", 40, len(boot_fit()), 128 << 10))
 
     def test_no_standalone_touch(self):
         for cmd in ("flash","ota-ble"):
