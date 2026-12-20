@@ -97,6 +97,8 @@ static int erase_at(int base, const char *name)
     return err;
 }
 
+static int validate_payload(int stage, int data, const char *uuid);
+
 /* The backup is always inside its own staging directory and on the same mount. */
 static int clean_stage(int root, const char *stage)
 {
@@ -108,10 +110,20 @@ static int clean_stage(int root, const char *stage)
         json_t *target = NULL;
         err = json_at(dir, ".target", &target);
         const char *name = field(target, "name");
-        if (!err && (!component(name) || *name == '.')) err = EBADMSG;
+        if (!err && (!S_ISDIR(st.st_mode) || !component(name) || *name == '.')) err = EBADMSG;
         if (!err && fstatat(root, name, &st, AT_SYMLINK_NOFOLLOW)) {
             if (errno != ENOENT || renameat(dir, ".original", root, name)) err = errno;
+        } else if (!err) {
+            /* An interrupted rename or another writer may leave a different
+             * directory here. Only a complete replacement retires the backup. */
+            int data = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (data < 0) err = errno;
+            else {
+                err = validate_payload(dir, data, field(target, "uuid"));
+                close(data);
+            }
         }
+        if (!err && fsync(root) && errno != EINVAL) err = errno;
         json_decref(target);
     } else if (errno != ENOENT) err = errno;
     close(dir);
@@ -270,7 +282,7 @@ static int prepare(json_t *batch, json_t *req, json_t **reply)
 {
     const char *store = field(req, "storage"), *uuid = field(req, "uuid");
     if (!asset_uuid(uuid)) return EINVAL;
-    bool sd, exists;
+    bool sd, exists = false;
     int err = storage(store, &sd);
     if (err) return err;
     char target[NAME_MAX+1], stage[64], path[PATH_MAX], manifest[PATH_MAX];
@@ -367,22 +379,11 @@ static int validate_manifest(int dir, json_t *manifest)
     return err;
 }
 
-static int commit(json_t *batch)
+static int validate_payload(int stage, int data, const char *uuid)
 {
-    json_t *item;
-    bool sd;
-    int root;
-    int err=current_root(batch,&item,&root,&sd);
-    if (err) return err;
-    char stage[64], target_file[PATH_MAX];
-    stage_name(batch,stage);
-    const char *name=field(item,"dirName"), *uuid=field(item,"uuid");
-    int dir=openat(root,stage,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if (dir<0) { err=errno; close(root); return err; }
-    int data=openat(dir,"data",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (!asset_uuid(uuid)) return EBADMSG;
     json_t *manifest=NULL, *cfg=NULL;
-    if (data<0) err=errno;
-    if (!err) err=json_at(dir,"manifest.json",&manifest);
+    int err=json_at(stage,"manifest.json",&manifest);
     if (!err) err=validate_manifest(data,manifest);
     if (!err && !(cfg=config(data))) err=errno;
     if (!err && strcmp(field(cfg,"uuid"),uuid)) err=EBADMSG;
@@ -396,9 +397,27 @@ static int commit(json_t *batch)
             close(loop);
         }
     }
+    json_decref(cfg); json_decref(manifest);
+    return err;
+}
+
+static int commit(json_t *batch)
+{
+    json_t *item;
+    bool sd;
+    int root;
+    int err=current_root(batch,&item,&root,&sd);
+    if (err) return err;
+    char stage[64], target_file[PATH_MAX];
+    stage_name(batch,stage);
+    const char *name=field(item,"dirName"), *uuid=field(item,"uuid");
+    int dir=openat(root,stage,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir<0) { err=errno; close(root); return err; }
+    int data=openat(dir,"data",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    err=data<0 ? errno : validate_payload(dir,data,uuid);
     if (!err) {
         snprintf(target_file,sizeof(target_file),"%s/%s/.target",asset_root(sd),stage);
-        json_t *target=json_pack("{s:s}","name",name);
+        json_t *target=json_pack("{s:s,s:s}","name",name,"uuid",uuid);
         err=target ? write_json(target_file,target) : ENOMEM;
         json_decref(target);
     }
@@ -422,7 +441,6 @@ static int commit(json_t *batch)
         if (!err) err=persist(batch);
     }
     if (data>=0) close(data);
-    json_decref(cfg); json_decref(manifest);
     close(dir); close(root);
     return err;
 }

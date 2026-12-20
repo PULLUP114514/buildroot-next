@@ -15,7 +15,9 @@ from PIL import Image
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
-SHA = PACKAGE.parents[2] / "srgnboot"
+SHA = PACKAGE.parents[2] / "packages/srgnboot"
+if not SHA.is_dir():
+    SHA = PACKAGE.parents[2] / "srgnboot"
 
 
 class CatalogTest(unittest.TestCase):
@@ -68,6 +70,59 @@ class CatalogTest(unittest.TestCase):
                 return result["result"]
             time.sleep(.03)
         self.fail("operator job timed out")
+
+    def test_recover_overwrite(self):
+        batch = 'cd' * 16
+        name = str(uuid.uuid4())
+        dest = self.nand / name
+        stage = self.nand / ('.epass-operators-' + batch)
+        backup = stage / '.original'
+        backup.mkdir(parents=True)
+        (backup / 'old').write_bytes(b'only copy')
+        target = stage / '.target'
+        target.write_text(json.dumps(dict(name=name, uuid=name)))
+        dest.mkdir()
+
+        def refused():
+            for _ in range(2):
+                result = subprocess.run([self.exe, 'init'], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((backup / 'old').read_bytes(), b'only copy')
+
+        refused()
+        dest.rmdir()
+        dest.symlink_to(backup)
+        refused()
+        dest.unlink()
+        dest.mkdir()
+        contents = {'epconfig.json': json.dumps(dict(version=3, uuid=name, loop=dict(file='video'))).encode(),
+                    'video': b'new video'}
+        (stage / 'manifest.json').write_text(json.dumps(dict(files=[
+            dict(path=k, size=len(v), sha256=hashlib.sha256(v).hexdigest())
+            for k, v in contents.items()])))
+        refused()
+        (dest / 'epconfig.json').write_bytes(contents['epconfig.json'])
+        (dest / 'video').write_bytes(b'bad video')
+        refused()
+        (dest / 'video').write_bytes(contents['video'])
+        for metadata in ('broken', json.dumps(dict(name=name)),
+                         json.dumps(dict(name=name, uuid=str(uuid.uuid4())))):
+            target.write_text(metadata)
+            refused()
+        target.write_text(json.dumps(dict(name=name, uuid=name)))
+        subprocess.run([self.exe, 'init'], check=True)
+        self.assertFalse(stage.exists())
+        self.assertEqual((dest / 'video').read_bytes(), contents['video'])
+
+    def test_restore_missing(self):
+        stage = self.nand / ('.epass-operators-' + 'ca' * 16)
+        backup = stage / '.original'
+        backup.mkdir(parents=True)
+        (backup / 'old').write_bytes(b'only copy')
+        (stage / '.target').write_text(json.dumps(dict(name='saved')))
+        subprocess.run([self.exe, 'init'], check=True)
+        self.assertFalse(stage.exists())
+        self.assertEqual((self.nand / 'saved/old').read_bytes(), b'only copy')
 
     def test_whole_packages_and_single_index_publication(self):
         subprocess.run([self.exe, "init"], check=True)
