@@ -633,21 +633,25 @@ def flash_options(args, images, usb):
             options.append(f"--{name}")
     if args.no_logo and args.only and "logo" in args.only:
         raise ValueError("--only logo 与 --no-logo 冲突")
+    bmc_selected = "bmc" in (args.only or ())
+    if bmc_selected and args.bmc is False:
+        raise ValueError("--only bmc 与 --no-bmc 冲突")
+    write_bmc = args.bmc or bmc_selected
     write_logo = not args.no_logo and (args.only is None or "logo" in args.only)
     if args.only:
-        nand = [name for name in args.only if name != "logo"]
+        nand = [name for name in args.only if name not in ("logo", "bmc")]
         options += ["--only", *nand] if nand else ["--no-system"]
     if write_logo:
         options += ["--boot-logo", str(images / "boot-logo.c8.gz")]
-    if args.bmc:
+    if write_bmc:
         options.append("--esp")
         if args.bmc_bootloader:
             options += ["--esp-bootloader", str(images / "esp/bootloader.bin")]
     if args.model is not None:
         backend("flash_esp").validate_model(args.model)
-        if args.factory or (args.bmc and args.bmc_bootloader):
+        if args.factory or (write_bmc and args.bmc_bootloader):
             options.append(f"--initial-model={args.model}")
-    if args.bmc or write_logo:
+    if write_bmc or write_logo:
         options += ["--esp-port", args.port or "/dev/ttyACM-epntool-pending"]
     result = usb.parser().parse_args(options)
     stages = usb.prepare(result)
@@ -683,6 +687,10 @@ async def flash(args):
         print(f"平台 srgncity，BMC 型号：{args.model}。已有配置通过 APP USB 单键更新，变更后重启核对。")
     if not options.factory:
         print(f"用户数据：{'清除' if options.wipe or options.scrub else '保留'}；全片强擦={options.scrub}")
+        if options.esp or (stages and options.boot_logo):
+            print("固件回读通过后检查并清除 BMC 的 ota_pending")
+        elif stages and options.ram_bridge:
+            print("DFU 成功后若仍停留在救援桥，检查并清除 BMC 的 ota_pending")
     if args.dry_run:
         print(f"镜像校验通过：{images}")
         print("入口探测：原生 FEL → uopbridge USB 桥 → 请求 FEL")
@@ -717,9 +725,9 @@ async def flash(args):
             raise RuntimeError("FEL 设备位置已变化，停止烧录")
     if stages:
         await asyncio.to_thread(usb.flash_usb, options, stages)
+    direct = bool(stages and options.ram_bridge) and await asyncio.to_thread(
+        usb.wait_ram_bridge, port, args.timeout)
     if options.esp or options.boot_logo:
-        direct = bool(stages and options.ram_bridge) and await asyncio.to_thread(
-            usb.wait_ram_bridge, port, args.timeout)
         if stages and not direct:
             try:
                 await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL (DFU 后)",
@@ -740,7 +748,8 @@ async def flash(args):
         if usb.bridge_device() != port:
             raise RuntimeError("USB 桥设备位置已变化，停止外设烧录")
         await asyncio.to_thread(usb.flash_peripherals, options)
-    await asyncio.to_thread(usb.finish_fel, port, images, args.timeout, options.bridge_bin)
+    await asyncio.to_thread(usb.finish_fel, port, images, args.timeout, options.bridge_bin,
+                            nand_recovery=direct and not (options.esp or options.boot_logo))
     if args.model is not None:
         if getattr(options, "model_initialized", False):
             # Quick Start 没有 APP 的管理接口，首刷时已回读整个初始 NVS。
@@ -1274,8 +1283,8 @@ def parser():
         if name == "verify":
             command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs"))
         if name == "flash":
-            command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs", "logo"),
-                                 help="仅写指定分区，默认写全部四项")
+            command.add_argument("--only", nargs="+", choices=("opensbi", "boot", "rootfs", "logo", "bmc"),
+                                 help="仅写指定目标，默认写 opensbi、boot、rootfs 和 logo。bmc 含 bootloader，可用 --no-bmc-bl 保留")
             command.add_argument("--no-logo", action="store_true", help="保留设备目前的启动 Logo")
         if name == "sync-apps":
             command.add_argument("--only", nargs="+",

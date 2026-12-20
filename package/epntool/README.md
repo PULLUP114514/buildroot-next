@@ -68,6 +68,8 @@ epntool flash --manual-fel
 epntool flash --via usb
 epntool flash --via usb --dfu-speed fs --bmc
 epntool flash --only logo --via usb
+epntool flash --via usb --only bmc --no-bmc-bl --dry-run
+epntool flash --via usb --only bmc --no-bmc-bl
 epntool flash --no-logo
 epntool flash --only boot rootfs
 epntool flash --bmc
@@ -90,6 +92,14 @@ wipe，不擦除 BMC 的 NVS/storage。`--no-bmc-bl` 保留 BMC bootloader，照
 `epntool flash --bmc` 可直接首刷空白 ESP。检测到分区表扇区全为 FF 时，
 工具用发布包的分区表和初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。
 首刷需要 bootloader，已有分区表的设备沿用其布局和活动槽。
+
+在已装好系统的设备上，只通过 USB 更新 BMC 应用时，使用
+`epntool flash --via usb --only bmc --no-bmc-bl`。先追加 `--dry-run` 核对目标。
+该操作写入并回读当前活动的 ESP 应用槽，保留 bootloader、分区表、OTA 槽选择、
+D1s NAND 和开机 Logo。请保留可用的旧镜像，保持 USB 供电至重启完成。
+`--only bmc` 和 `--bmc` 一样默认包含 BMC bootloader，不能与 `--no-bmc` 同用。
+`--only` 可以同时选择多个目标，例如 `--only boot bmc`。
+仅加 `--bmc` 会在原有默认目标上增加 BMC。
 
 ### 烧录时设置型号
 
@@ -117,7 +127,11 @@ USB 控制请求切至 FEL。FEL 注入和齿轮救援首级启动的是同一�
 请求进入 FEL，`--via usb` 改为由运行中的 APP 请求 BMC。`rescue` 是 `flash`
 的别名，使用同一套参数和默认值。
 
-只刷 NAND 时，DFU 完成后由 srgnboot 经 UART3 通知 BMC 正常启动，无需再次进入 FEL 或加载桥。需要同时写 Logo 或 BMC 时，主机在第一次 FEL 时预装桥镜像。srgnboot 校验长度、入口标识和 SHA-256 后直接进入桥，主机在原物理端口核对桥和 CDC 后写入并回读。自选桥镜像未提供 维护入口时，主机会改用 FEL 加载。独立刷 Logo 或 BMC 仍可从现有桥直接开始。配套 BMC 收到交接帧后恢复下次正常启动。首次更新旧 BMC 时，外设回读完成后可能仍需从 FEL 结束维护。
+配套的 uopbridge 在第一次 FEL 时预装，srgnboot 校验长度、入口标识和 SHA-256 后在 DFU 结束时进入桥接。主机在原物理端口核对桥和 CDC。没有维护入口的旧桥在组合刷写时仍通过 FEL 加载。
+
+USB 刷写固件后，工具自动处理上次 OTA 留下的 `ota_pending`。更新 BMC 或同时刷写 NAND 和开机图时，工具在回读校验成功后、复位前检查 BMC 的 `app_ota/pending`。只刷 NAND 时先尝试正常启动，连续两次结束维护后设备仍在配套 USB 桥上才连接 ESP 检查。缺少配套桥时，单刷 NAND 沿用直接启动流程，无法自动清理挂起标志。
+
+只有标志置位时才删除该键，随后回读整个 NVS 核对其他内容。仅刷开机图、普通 USB 启动和 `--dry-run` 均不会触发清理。若此前 OTA 中断，请在本次刷写中选齐受影响的系统分区。
 桥接 CDC 串口可用 `--port` 指定。同一 USB 端口重新枚举出 MTP、APP、FIDO、
 Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。需要回读 NAND 镜像时，
 进入 APP USB 模式后运行 `epntool verify`。从桥切换到 FEL 依赖 BMC 预置 FEL。

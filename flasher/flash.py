@@ -93,10 +93,10 @@ def valid_ram_bridge(data):
 
 
 def dfu_exit_plan(args):
-    if not (args.esp or args.boot_logo):
-        return "DFU 完成后由 srgnboot 通知 BMC 正常启动"
     if args.ram_bridge:
         return "DFU 完成后直接进入 RAM 中的 uopbridge"
+    if not (args.esp or args.boot_logo):
+        return "DFU 完成后由 srgnboot 通知 BMC 正常启动"
     return "外设桥没有维护入口，DFU 后通过 FEL 加载 uopbridge"
 
 
@@ -248,7 +248,9 @@ def prepare(args):
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"镜像或工具不存在/为空：{path}")
     args.ram_bridge = None
-    if args.system and esp_access:
+    # A pending BMC ignores DFU-DONE. Keep the USB bridge available for
+    # recovery after NAND-only DFU too, without requiring it on older kits.
+    if args.system and args.bridge_bin.is_file():
         bridge = args.bridge_bin.read_bytes()
         if valid_ram_bridge(bridge):
             args.ram_bridge = bridge
@@ -295,6 +297,10 @@ def esp_command(args, *, logo_result=None, model_result=None):
         cmd += ["--factory-port", args.usb_location, "--after", "no-reset"]
     else:
         cmd += ["--usb-bridge", "--connect-mode", "no-reset", "--after", "no-reset"]
+        if args.esp or args.system:
+            cmd.append("--clear-ota-pending")
+            if getattr(args, "usb_location", None):
+                cmd += ["--usb-location", args.usb_location]
     if args.esp:
         cmd += ["--app", str(args.esp_image)]
     if args.boot_logo:
@@ -383,7 +389,17 @@ def is_bridge_port(port):
     return bridge_serial_device(port) is not None
 
 
-def finish_fel(port, images, timeout, bridge_bin=None):
+def recover_pending(port):
+    """Only called after successful NAND DFU when the bridge failed to exit."""
+    ports = [p for p in Path("/dev").glob("ttyACM*") if bridge_serial_device(p) == port.resolve()]
+    if bridge_device() != port or len(ports) != 1:
+        raise RuntimeError("无法确认原 USB 桥串口，停止清除 ota_pending")
+    print(f"{port.name}：刷写后仍停留在救援桥，检查 BMC 的 ota_pending。", flush=True)
+    run(sys.executable, str(HERE / "flash_esp.py"), "--port", str(ports[0]),
+        "--usb-bridge", "--clear-ota-pending", "--usb-location", port.name, "--baud", "500000")
+
+
+def finish_fel(port, images, timeout, bridge_bin=None, *, nand_recovery=False):
     """Resume the embedded srgnboot through the same physical USB connector."""
     bridge = bridge_bin or images / "uopbridge/bridge-srgncity.bin"
     deadline = time.monotonic() + timeout
@@ -420,7 +436,10 @@ def finish_fel(port, images, timeout, bridge_bin=None):
                     signals_sent = 0
                 if time.monotonic() >= next_action:
                     if signals_sent >= 2 and not reset_sent:
-                        bridge_control(port, 0x53, 0x4550, 2)
+                        if nand_recovery:
+                            recover_pending(port)  # includes the normal BMC reset
+                        else:
+                            bridge_control(port, 0x53, 0x4550, 2)
                         reset_sent = True
                         signals_sent = 0
                         print(f"{port.name}：已请求 USB 桥复位 BMC，等待 BMC 启动后重发。", flush=True)
@@ -556,10 +575,12 @@ def main():
             ap.error(f"找不到工具：{command}")
     if (args.esp or args.boot_logo) and importlib.util.find_spec("esptool") is None:
         ap.error("当前 Python 缺少 esptool，请先安装再运行")
+    nand_recovery = False
     if args.system:
         port = flash_usb(args, stages)
         if args.ram_bridge:
-            wait_ram_bridge(port, args.timeout)
+            direct = wait_ram_bridge(port, args.timeout)
+            nand_recovery = direct and not (args.esp or args.boot_logo)
     else:
         port = bridge_device()
         if port is None:
@@ -571,7 +592,7 @@ def main():
         if port is not None:
             args.usb_location = port.name
         flash_peripherals(args)
-    finish_fel(port, args.images, args.timeout, args.bridge_bin)
+    finish_fel(port, args.images, args.timeout, args.bridge_bin, nand_recovery=nand_recovery)
 
 
 def unique_fel_port():

@@ -99,7 +99,7 @@ def parse_layout(table, *, check_logo=False, capacity=0x100000000, with_nvs=Fals
         label = label.partition(b"\x00")[0]
         if with_nvs and label == b"nvs":
             if nvs is not None or (kind, subtype, flags) != (1, 2, 0) or not 3 * SECTOR_SIZE <= size <= 4 << 20:
-                raise ValueError("型号需要唯一、可写且未加密的默认 NVS 分区")
+                raise ValueError("需要唯一、可写且未加密的默认 NVS 分区")
             nvs = (address, size)
         if check_logo:
             intersects = address < LOGO_BASE + LOGO_SPAN and LOGO_BASE < address + size
@@ -301,19 +301,100 @@ def newest_logo(records):
     return active, generation
 
 
-def commit_logo_magic(esp, address):
-    # write_flash erases the containing sector. The final word must only clear NOR bits.
-    if address not in (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2):
-        raise ValueError("Invalid ESP Logo bank address")
+def program_word(esp, address, value, label):
+    # write_flash erases the containing sector. Only program 1 -> 0 transitions.
     esp.run_spiflash_command(0x06)  # Write Enable
     if not (esp.read_status(1) & 2):
-        raise ValueError("ESP NOR refused write enable for Logo commit")
-    esp.run_spiflash_command(0x02, struct.pack("<I", LOGO_MAGIC), addr=address, addr_len=24)
+        raise ValueError(f"ESP NOR refused write enable for {label}")
+    esp.run_spiflash_command(0x02, struct.pack("<I", value), addr=address, addr_len=24)
     deadline = time.monotonic() + 2
     while esp.read_status(1) & 1:
         if time.monotonic() >= deadline:
-            raise TimeoutError("ESP NOR Logo commit timed out")
+            raise TimeoutError(f"ESP NOR {label} timed out")
         time.sleep(0.005)
+
+
+def commit_logo_magic(esp, address):
+    if address not in (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2):
+        raise ValueError("Invalid ESP Logo bank address")
+    program_word(esp, address, LOGO_MAGIC, "Logo commit")
+
+
+def nvs_entries(data):
+    """Yield live IDF NVS item headers and their two-bit state positions."""
+    for base in range(0, len(data), SECTOR_SIZE):
+        page = data[base:base + SECTOR_SIZE]
+        if page == b"\xff" * SECTOR_SIZE:
+            continue
+        state, = struct.unpack_from("<I", page)
+        crc, = struct.unpack_from("<I", page, 28)
+        if (state not in (0xfffffffe, 0xfffffffc) or page[8] not in (0xff, 0xfe)
+                or crc != zlib.crc32(page[4:28], U32)):
+            raise ValueError("NVS 页状态、版本或校验无效，停止清除 ota_pending")
+        bitmap = int.from_bytes(page[32:64], "little")
+        index = 0
+        while index < 126:
+            state = (bitmap >> (2 * index)) & 3
+            if state in (0, 3):  # erased or unused
+                index += 1
+                continue
+            item = page[64 + index * 32:96 + index * 32]
+            span = item[2]
+            crc, = struct.unpack_from("<I", item, 4)
+            if (state != 2 or not 1 <= span <= 126 - index
+                    or crc != zlib.crc32(item[:4] + item[8:], U32)
+                    or any((bitmap >> (2 * i)) & 3 != 2 for i in range(index + 1, index + span))):
+                raise ValueError("NVS 条目或校验无效，停止清除 ota_pending")
+            yield item, base + 32 + index // 16 * 4, 2 * (index % 16)
+            index += span  # skip string/blob payload, even if it looks like an item
+
+
+def pending_word(data):
+    namespaces = {}
+    candidates = []
+    for item, offset, shift in nvs_entries(data):
+        key = item[8:24].partition(b"\0")[0]
+        if item[0] == 0:
+            if (item[1:3] != b"\x01\x01" or item[24] in (0, 255)
+                    or item[24] in namespaces or key in namespaces.values()):
+                raise ValueError("NVS 命名空间不明确，停止清除 ota_pending")
+            namespaces[item[24]] = key
+        elif key == b"pending":
+            candidates.append((item, offset, shift))
+    if any(item[0] not in namespaces for item, _, _ in candidates):
+        raise ValueError("NVS pending 缺少命名空间，停止清除 ota_pending")
+    matches = [entry for entry in candidates if namespaces[entry[0][0]] == b"app_ota"]
+    if not matches:
+        return None
+    item, offset, shift = matches[0]
+    if len(matches) != 1 or item[1:3] != b"\x01\x01" or item[24] not in (0, 1):
+        raise ValueError("app_ota/pending 不是唯一的布尔 U8 条目")
+    if not item[24]:
+        return None
+    # IDF Page::alterEntryState: WRITTEN (10) -> ERASED (00). app_ota_init
+    # treats a missing pending key as false. No NVS sector needs erasing.
+    word, = struct.unpack_from("<I", data, offset)
+    return offset, word & ~(2 << shift)
+
+
+def clear_ota_pending(esp, read_flash, table):
+    if esp.get_flash_encryption_enabled():
+        raise ValueError("ESP Flash 已加密，停止清除 ota_pending")
+    _, _, (address, size) = parse_layout(table, with_nvs=True, capacity=4 << 20)
+    data = read_flash(esp, address, size, no_progress=True)
+    if len(data) != size:
+        raise ValueError("NVS 回读不完整")
+    change = pending_word(data)
+    if change is None:
+        print("ota_pending 未置位，保留 NVS", flush=True)
+        return
+    offset, word = change
+    expected = bytearray(data)
+    struct.pack_into("<I", expected, offset, word)
+    program_word(esp, address + offset, word, "ota_pending")
+    if read_flash(esp, address, size, no_progress=True) != expected:
+        raise ValueError("清除 ota_pending 后 NVS 回读不一致")
+    print("已清除 ota_pending，NVS 回读校验通过", flush=True)
 
 
 def write_logo(esp, read_flash, write_flash, data, firmware, base):
@@ -344,6 +425,12 @@ def write_logo(esp, read_flash, write_flash, data, firmware, base):
 def flash(args):
     factory_port = getattr(args, "factory_port", None)
     usb_bridge = getattr(args, "usb_bridge", False)
+    clear_pending = getattr(args, "clear_ota_pending", False)
+    location = getattr(args, "usb_location", None)
+    if clear_pending and not usb_bridge:
+        raise ValueError("清除 ota_pending 仅适用于普通 USB 桥刷写")
+    if clear_pending and not args.app and not getattr(args, "boot_logo", None) and not location:
+        raise ValueError("NAND 刷写恢复需要指定原 USB 端口")
     model = getattr(args, "initial_model", None)
     if model is not None:
         validate_model(model)
@@ -352,7 +439,7 @@ def flash(args):
     if usb_bridge and (factory_port or args.connect_mode != "no-reset" or args.after != "no-reset"):
         raise ValueError("普通 USB 桥更新禁止串口复位和出厂擦写")
     logo_path = getattr(args, "boot_logo", None)
-    if not args.app and not logo_path:
+    if not args.app and not logo_path and not clear_pending:
         raise ValueError("Select --app and/or --boot-logo")
     if args.bootloader and not args.app:
         raise ValueError("--bootloader requires --app")
@@ -383,7 +470,8 @@ def flash(args):
             from flash import bridge_control, bridge_device, bridge_serial_device
 
             port = bridge_device()
-            if port is None or (factory_port and port.name != factory_port) or bridge_serial_device(args.port) != port.resolve():
+            if (port is None or (factory_port and port.name != factory_port)
+                    or (location and port.name != location) or bridge_serial_device(args.port) != port.resolve()):
                 raise ValueError("ESP 烧录串口与选定的 USB 桥不匹配")
             bridge_control(port, 0x53, 0x4550, 3)
             time.sleep(0.2)
@@ -462,6 +550,8 @@ def flash(args):
         if usb_bridge:
             if bridge_device() != port or bridge_serial_device(args.port) != port.resolve():
                 raise ValueError("USB 桥设备位置已变化，停止 ESP 复位")
+            if clear_pending and not initialize:
+                clear_ota_pending(esp, read_flash, table)
             bridge_control(port, 0x53, 0x4550, 2)
         elif args.after == "hard-reset":
             esp.hard_reset()
@@ -488,6 +578,8 @@ def main():
     parser.add_argument("--model-result", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--factory-port", help="选定 USB 桥的物理端口，启用 ESP NOR 整片擦写")
     parser.add_argument("--usb-bridge", action="store_true", help="通过 USB 控制请求切换 ESP 下载与正常启动")
+    parser.add_argument("--clear-ota-pending", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--usb-location", help=argparse.SUPPRESS)
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--connect-mode", choices=("default-reset", "no-reset"), default="no-reset")
     parser.add_argument("--after", choices=("hard-reset", "no-reset"), default="no-reset")
