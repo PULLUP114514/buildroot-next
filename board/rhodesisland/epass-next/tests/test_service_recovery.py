@@ -115,6 +115,15 @@ exit "$CODE"''')
         self.assertEqual((self.base / 'guides').read_text().splitlines(), ['1', '143', '0', 'confirmed'])
         self.assertEqual((self.base / 'pkg').read_text().splitlines(), ['boot', 'boot'])
 
+    def test_preserve_published_generation(self):
+        svc = self.script('S01app')
+        (self.base / 'live/catalog.json').write_text('{}')
+        link = self.base / 'live/drm_app'
+        link.symlink_to('published')
+        self.assertEqual(self.call(svc, 'supervise'), 1)
+        self.assertEqual(os.readlink(link), 'published')
+        self.assertFalse((self.base / 'initialized').exists())
+
     def test_late_daemons(self):
         for script, command in [('S98epnfiles', 'epnfiles'), ('S99usbaio', 'usb_aio_handler')]:
             (self.base / 'run/epass-mtp-rescue').touch()
