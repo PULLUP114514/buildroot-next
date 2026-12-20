@@ -42,13 +42,53 @@ class StandaloneAppTest(unittest.TestCase):
             for argv in ([str(package)], ["demo", "--feed", tmp]):
                 with self.subTest(argv=argv), patch.object(packages, "UsbSession") as usb, patch.object(packages, "catalog"):
                     client = usb.return_value.__enter__.return_value.client
-                    client.package_command.side_effect = [b'{"stage":"/stage"}', b'{}', b'{"pending":false}']
-                    epntool.main(["package", "install", *argv, "--scope", "app"])
-                    client.file_put.assert_called_once_with(package, "/stage")
+                    job = "a"*32
+                    stage = f"/overlay/persist/packages/jobs/{job}/image.eppk"
+                    client.package_command.side_effect = [json.dumps(dict(stage=stage)), b'{}', b'{"pending":false}']
+                    with patch.object(packages.secrets, "token_hex", return_value=job):
+                        epntool.main(["package", "install", *argv, "--scope", "app"])
+                    client.file_put.assert_called_once_with(package, stage, desire_storage="nand")
                     calls = [json.loads(call.args[0]) for call in client.package_command.call_args_list]
                     self.assertEqual([c["action"] for c in calls], ["prepare", "install", "poll"])
                     self.assertEqual(calls[1]["scope"], "app")
                     self.assertEqual(len({c["job"] for c in calls}), 1)
+
+
+    def test_sd_stage_matches_job_and_volume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "app.eppk"
+            package.write_bytes(b"demo")
+            job = "b"*32
+            sd = f"/sd/.epass/packages/.jobs/{job}/image.eppk"
+            for mode in ("success", "legacy", "wrong-job", "interrupted", "missing", "full"):
+                with self.subTest(mode=mode), patch.object(packages, "UsbSession") as usb, \
+                     patch.object(packages.secrets, "token_hex", return_value=job), \
+                     patch.object(packages, "catalog", return_value=dict(sdMount=0 if mode=="missing" else 2**32, sdBoot="boot")):
+                    client = usb.return_value.__enter__.return_value.client
+                    stage = {"legacy": f"/overlay/persist/packages/jobs/{job}/image.eppk",
+                             "wrong-job": sd.replace(job, "a"*32)}.get(mode, sd)
+                    reply = dict(error=28) if mode=="full" else dict(stage=stage)
+                    client.package_command.side_effect = [json.dumps(reply), b'{}', b'{"pending":false}']
+                    if mode=="interrupted":
+                        client.file_put.side_effect = OSError("upload failed")
+                    args = epntool.parser().parse_args(["package", "install", str(package), "--storage", "sd"])
+                    if mode=="success":
+                        packages.use_feed(args, None, None)
+                    else:
+                        message = {"full": "SD 卡空间不足", "missing": "无法确认", "interrupted": "upload failed"}
+                        with self.assertRaisesRegex((OSError, RuntimeError), message.get(mode, "更新设备固件")):
+                            packages.use_feed(args, None, None)
+                    calls = [json.loads(c.args[0]) for c in client.package_command.call_args_list]
+                    if mode in ("success","interrupted"):
+                        client.file_put.assert_called_once_with(package, sd, desire_storage="sd")
+                    else:
+                        client.file_put.assert_not_called()
+                    if mode=="missing":
+                        self.assertEqual(calls, [])
+                        continue
+                    self.assertEqual((calls[0]["bytes"],calls[0]["mount"],calls[0]["boot"]), (4,2**32,"boot"))
+                    after = ["install", "poll"] if mode=="success" else [] if mode=="full" else ["discard"]
+                    self.assertEqual([c["action"] for c in calls], ["prepare", *after])
 
 
 class ReleaseTest(unittest.TestCase):

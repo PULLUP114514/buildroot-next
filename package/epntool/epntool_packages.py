@@ -38,6 +38,8 @@ def request(session, **obj):
     reply = json.loads(session.client.package_command(json.dumps(obj).encode()))
     if reply.get("error") and reply.get("downgrade") and reply.get("error")==114:
         raise RuntimeError(f"降级 {reply['currentVersion']} → {reply['version']} 需要 --allow-downgrade")
+    if reply.get("error") == 28 and (reply.get("request") or obj).get("storage") == "sd":
+        raise RuntimeError("SD 卡空间不足，请为安装包、展开文件和剩余空间预留足够容量 (errno=28)")
     if reply.get("error") == 93:
         raise RuntimeError("软件包与本机的平台、架构或 ABI 不匹配 (errno=93)")
     if reply.get("error"):
@@ -293,9 +295,32 @@ def use_feed(args, images, feed, versions=None):
             opts["scope"] = args.scope
         if args.allow_downgrade:
             opts["allowDowngrade"] = True
-        prepared = request(session,action="prepare",**opts)
+        prepare = dict(opts)
+        if args.storage == "sd":
+            mount = data.get("sdMount")
+            if type(mount) is not int or mount <= 0:
+                raise RuntimeError("无法确认 SD 卡，请检查挂载并重试")
+            prepare["mount"] = mount
+            if data.get("sdBoot"):
+                prepare["boot"] = data["sdBoot"]
         if local:
-            session.client.file_put(local,prepared["stage"])
+            prepare["bytes"] = local.stat().st_size
+        prepared = request(session, action="prepare", **prepare)
+        if local:
+            root = "/sd/.epass/packages/.jobs" if args.storage == "sd" else "/overlay/persist/packages/jobs"
+            stage = f"{root}/{job}/image.eppk"
+            try:
+                if prepared.get("stage") != stage:
+                    raise RuntimeError("设备返回了错误的安装暂存路径，请更新设备固件并重试")
+                session.client.file_put(local, stage, desire_storage=args.storage)
+            except (Exception, KeyboardInterrupt):
+                # No install has been submitted. If disconnected, the device
+                # also reclaims abandoned uploads on boot or lease expiry.
+                try:
+                    request(session, action="discard", **opts)
+                except Exception:
+                    pass
+                raise
         else:
             opts["id"] = item
         print(f"job={job}",file=sys.stderr,flush=True)
