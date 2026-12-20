@@ -13,7 +13,7 @@ index 285694e..b5a5610 100644
 @@ -22,6 +23,14 @@ static int connect_sock(const char *path) {
          fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
      }
- 
+
 +    const struct timeval deadline = { .tv_sec = 2 };
 +    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof(deadline)) ||
 +        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline))) {
@@ -28,7 +28,7 @@ index 285694e..b5a5610 100644
 @@ -84,7 +93,7 @@ int ipc_client_send(ipc_client_t *client, const ipc_req_t *req) {
          return -1;
      }
- 
+
 -    ssize_t w = send(client->fd, req, len, 0);
 +    ssize_t w = send(client->fd, req, len, MSG_NOSIGNAL);
      if (w < 0 || (size_t)w != len) {

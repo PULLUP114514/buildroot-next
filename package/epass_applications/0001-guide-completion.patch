@@ -4,7 +4,7 @@ index 692596e..0fe49c5 100644
 +++ b/applications/quick_start/src/main.c
 @@ -98,8 +98,8 @@ int main(int argc, char **argv)
      epass_loop(tick, &app);
- 
+
      result = app.platform.display_failed ? 1 : 0;
 -    /* 手动重看时只有读完才恢复标记；首次开机由 S01app 写回。 */
 -    if(had_done_marker && app.platform.slider_guide && tutorial_ui_should_exit(app.ui) && !result) {

@@ -194,7 +194,7 @@ diff --git a/src/ui_screens/screens/screen_displayimg.c b/src/ui_screens/screens
 index e7a2982..6b285a2 100644
 --- a/src/ui_screens/screens/screen_displayimg.c
 +++ b/src/ui_screens/screens/screen_displayimg.c
-@@ -5,10 +5,11 @@
+@@ -5,11 +5,12 @@
  #include "ui_screens/ui_backend.h"
  #include "ui_metrics.h"
  #include <string.h>
@@ -207,3 +207,4 @@ index e7a2982..6b285a2 100644
      unsigned revision;
  } view;
 
+ static void update_image(void)
