@@ -1,0 +1,12 @@
+Subject: [PATCH] power: supply: epass: allow the preinit data migration window
+
+diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
+index ff483a957..187e2e58f 100644
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -447,4 +447,5 @@ static ssize_t bmc_control_store(struct device *dev, struct device_attribute *at
+ 	strim(command);
+ 	if (strcmp(command, "otg-on") && strcmp(command, "otg-off") &&
++	    strcmp(command, "boot-grow-start") && strcmp(command, "boot-grow-done") &&
+ 	    strcmp(command, "file-bench") && strcmp(command, "file-bench-cancel") &&
+ 	    strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&

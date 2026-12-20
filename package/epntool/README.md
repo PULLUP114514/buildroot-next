@@ -126,6 +126,23 @@ epntool model set "ArkEPassNext R0.6"
 
 普通更新省略 `--model` 即保留原型号及其他 BMC 配置。已有设备升级并指定型号时，先启动新固件，再在原端口进入 APP USB 管理模式。工具通过 BMC 单键写入型号，使用 `epnbmc fel` 和 USB 桥重启 BMC，再次连接 APP USB 核对型号。已是指定型号则跳过写入和这次重启。仅改名可用 `epntool model set`，支持 `--serial`、`--usb-port`、`--bridge-bin` 和 `--dry-run`。改名不修改用户设置的蓝牙别名。
 
+### 擦回空片待刷
+
+`erase-nand.bin` 由 srgnboot 包构建，与正常启动及维护共用 SPI1 NAND 驱动。HYF2GQ4U（C9 52）在 75 MHz 四线回读时延迟一周期采样。更新首级后请执行 `make srgnboot-rebuild` 刷新擦除程序。
+
+**不可撤销。** `epntool erase` 清除系统、用户数据、触控固件、BMC、型号、开机图和设备端蓝牙绑定，不重装固件。保留 NAND 坏块标记、芯片出厂信息和 SD 卡内容。坏块不保证可擦除，此命令不用于安全销毁数据。
+
+旧构建树先运行 `make srgnboot-rebuild uopbridge-rebuild host-epntool-reinstall`。只接一台 srgncity，可从原生 FEL、配套 USB 救援桥或「管理 APP」开始。在「快速上手」时先退出，在通行证「主菜单 → 设置 → 连接与设备 → USB 模式」选择「管理 APP」。执行期间保持供电。
+
+```sh
+epntool erase --dry-run
+epntool erase
+```
+
+可加 `--usb-port PORT` 限定物理端口。`--dry-run` 只检查本地工具和镜像。实际执行时，工具先由板端探测 NAND，支持 128、256、512 MiB，每块 128 KiB。每批 8 块，解锁前重新核对 SID、容量和范围，跳过坏块并逐页校验已擦除的块。旧版 `erase-nand.bin`、未知型号、容量变化或校验失败都会终止流程。
+
+NAND 通过后，工具擦除并回读 CH32 主 Flash，最后清空 ESP NOR 并比对整片空白摘要。全部通过后核对同一 D1s 返回 FEL，接着可用网页端「工具 → 首次刷机」或 `epntool flash --manual-fel --bmc` 安装系统。要一次清空并重装用下文的 `epntool flash --factory`。
+
 ### 出厂重置与维护入口
 
 `--factory` 清除整片 D1s NAND、ESP NOR 和 CH32 主 Flash。它重装全部系统镜像、

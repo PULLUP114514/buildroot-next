@@ -1,0 +1,75 @@
+Subject: [PATCH] mtd: spinand: heyangtek: support HYF2GQ4U
+
+diff --git a/drivers/mtd/nand/spi/heyangtek.c b/drivers/mtd/nand/spi/heyangtek.c
+index 7fc50fd3d..39805778e 100644
+--- a/drivers/mtd/nand/spi/heyangtek.c
++++ b/drivers/mtd/nand/spi/heyangtek.c
+@@ -15,5 +15,5 @@
+ #define SPINAND_MFR_HEYANGTEK			0xc9
+ 
+-#define HYF1GQ4_STATUS_ECC_LIMIT_BITFLIPS	(3 << 4)
++#define HYF_STATUS_ECC_LIMIT_BITFLIPS		(3 << 4)
+ 
+ static SPINAND_OP_VARIANTS(read_cache_variants,
+@@ -74,5 +74,35 @@ static const struct mtd_ooblayout_ops hyf1gq4_ooblayout = {
+ };
+ 
+-static int hyf1gq4_ecc_get_status(struct spinand_device *spinand, u8 status)
++/* HYF2GQ4U v2.7 pp. 32-34: four interleaved 8-byte metadata and
++ * 24-byte parity regions. The first spare word marks bad blocks.
++ */
++static int hyf2gq4_ooblayout_ecc(struct mtd_info *mtd, int section,
++				 struct mtd_oob_region *region)
++{
++	if (section >= 4)
++		return -ERANGE;
++
++	region->offset = section * 32 + 8;
++	region->length = 24;
++	return 0;
++}
++
++static int hyf2gq4_ooblayout_free(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section >= 4)
++		return -ERANGE;
++
++	region->offset = section ? section * 32 : 2;
++	region->length = section ? 8 : 6;
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf2gq4_ooblayout = {
++	.ecc = hyf2gq4_ooblayout_ecc,
++	.free = hyf2gq4_ooblayout_free,
++};
++
++static int hyf_ecc_get_status(struct spinand_device *spinand, u8 status)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+@@ -94,5 +124,5 @@ static int hyf1gq4_ecc_get_status(struct spinand_device *spinand, u8 status)
+ 		return nanddev_get_ecc_conf(nand)->strength / 2;
+ 
+-	case HYF1GQ4_STATUS_ECC_LIMIT_BITFLIPS:
++	case HYF_STATUS_ECC_LIMIT_BITFLIPS:
+ 		/*
+ 		 * "Corrected, refresh recommended": report the full ECC
+@@ -118,5 +148,16 @@ static const struct spinand_info heyangtek_spinand_table[] = {
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
+-				     hyf1gq4_ecc_get_status)),
++				     hyf_ecc_get_status)),
++	/* HYF2GQ4UAACAE and HYF2GQ4UADCAE share the same die ID. */
++	SPINAND_INFO("HYF2GQ4U",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x52),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf2gq4_ooblayout,
++				     hyf_ecc_get_status)),
+ };
+ 

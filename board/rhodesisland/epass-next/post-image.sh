@@ -7,7 +7,7 @@
 #   0x0040000  opensbi    1M  opensbi.itb (OpenSBI fw_dynamic)
 #   0x0140000  boot      10M  dtbs.itb in a 1M slot, then kernel.itb
 #   0x0B40000  rootfs    28M  ubi0, one 24M read-only volume (overlay lower)
-#   0x2740000  data    88.75M  ubi1, rootfs_data (overlay upper + work)
+#   0x2740000  data    to end  ubi1, rootfs_data (overlay upper + work)
 #
 # data is left erased on purpose: preinit builds its UBI device and volume on
 # first boot, which is what lets a full reflash keep the user's data.
@@ -28,7 +28,6 @@ BOOT_OFF=$((0x140000))
 DTBS_SLOT=$((0x100000))
 ROOTFS_OFF=$((0xb40000))
 DATA_OFF=$((0x2740000))
-FLASH_SIZE=$((128 * 1024 * 1024))
 
 need() {
 	if [ ! -f "$1" ] || [ ! -s "$1" ]; then

@@ -1,0 +1,91 @@
+#!/bin/sh
+set -eu
+[ "$$" = 1 ]
+export PATH=/bin:/usr/sbin
+/bin/busybox --install -s /bin
+trap 'echo "guest exit $?"; reboot -f' EXIT
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /real
+cat /proc/mtd
+n=$(sed -n 's/^mtd\([0-9]*\):.*"NAND simulator partition 0"$/\1/p' /proc/mtd)
+[ -n "$n" ]
+mkdir -p "/sys/class/mtd/mtd$n" /sys/class/power_supply/epass-bmc
+ln -s /real/class/ubi /sys/class/ubi
+ln -s /real/class/misc /sys/class/misc
+ln -s /real/dev /sys/dev
+echo data > "/sys/class/mtd/mtd$n/name"
+attach() { ubiattach /dev/ubi_ctrl -m "$n" -d 1 -O 2048; }
+grow() { sh /usr/sbin/epass-grow-data; }
+data() { mount -t ubifs -o rw,noatime,bulk_read ubi1:rootfs_data /mnt; }
+check() {
+    [ "$(sha256sum /mnt/user)" = "$hash" ]
+    [ /mnt/user -ef /mnt/link ] && [ "$(readlink /mnt/sym)" = user ] || exit 1
+    [ "$(stat -c '%a:%u:%g' /mnt/user)" = 640:123:456 ]
+    [ -c /mnt/whiteout ]
+    [ -p /mnt/pipe ]
+    grow-attrs
+}
+attach
+ubimkvol /dev/ubi1 -N rootfs_data -n 3 -S "$original"
+data
+dd if=/dev/urandom of=/mnt/user bs=4096 count=256
+chmod 640 /mnt/user
+chown 123:456 /mnt/user
+ln /mnt/user /mnt/link
+ln -s user /mnt/sym
+mkfifo /mnt/pipe
+mknod /mnt/whiteout c 0 0
+mkdir /mnt/opaque
+grow-attrs set
+hash=$(sha256sum /mnt/user)
+before=$(df -k /mnt | tail -1 | awk '{print $2}')
+umount /mnt
+
+ubimkvol /dev/ubi1 -N unrelated -S 16
+grow
+[ "$(cat /sys/class/ubi/ubi1_3/reserved_ebs)" = "$original" ]
+ubirmvol /dev/ubi1 -N unrelated
+
+mkdir /sys/class/power_supply/epass-bmc/bmc_control
+if grow; then exit 1; fi
+[ "$(cat /sys/class/ubi/ubi1/volumes_count)" = 1 ]
+rmdir /sys/class/power_supply/epass-bmc/bmc_control
+if [ "$original" != 680 ] || [ "$(cat /sys/class/ubi/ubi1/total_eraseblocks)" != 3782 ]; then
+    mv /bin/rsync /bin/rsync-real
+    mv /bin/grow-corrupt /bin/rsync
+    if grow; then exit 1; fi
+    [ -e /dev/injected ]
+    mv -f /bin/rsync-real /bin/rsync
+    [ "$(cat /sys/class/ubi/ubi1_3/name)" = rootfs_data ]
+    mv /usr/sbin/ubirename /bin/rename-real
+    if grow; then exit 1; fi
+    [ "$(cat /sys/class/ubi/ubi1/volumes_count)" = 2 ]
+    [ "$(cat /sys/class/power_supply/epass-bmc/bmc_control)" = boot-grow-done ]
+    ubidetach /dev/ubi_ctrl -d 1
+    attach
+    data
+    check
+    umount /mnt
+    mv -f /bin/rename-real /usr/sbin/ubirename
+    mv /usr/sbin/ubirsvol /bin/resize-real
+    if grow; then exit 1; fi
+    [ "$(cat /sys/class/ubi/ubi1/volumes_count)" = 1 ]
+    [ "$(cat /sys/class/ubi/ubi1/avail_eraseblocks)" -gt 0 ]
+    mv -f /bin/resize-real /usr/sbin/ubirsvol
+    ubidetach /dev/ubi_ctrl -d 1
+    attach
+fi
+grow
+[ "$(cat /sys/class/ubi/ubi1/avail_eraseblocks)" = 0 ]
+data
+check
+after=$(df -k /mnt | tail -1 | awk '{print $2}')
+echo "UBIFS KiB: $before -> $after"
+[ "$after" -gt "$((before * 2))" ]
+umount /mnt
+grow
+data
+check
+umount /mnt
+echo DATA_GROW_PASSED

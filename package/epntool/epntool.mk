@@ -61,6 +61,7 @@ define HOST_EPNTOOL_INSTALL_CMDS
 	ln -sfr "$(BINARIES_DIR)/epass-srgncity-qc.zip" "$(HOST_EPNTOOL_ROOT)/epass-srgncity-qc.zip"
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_monitor.py $(HOST_DIR)/lib/epntool/epntool_monitor.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_device.py $(HOST_DIR)/lib/epntool/epntool_device.py
+	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_erase.py $(HOST_DIR)/lib/epntool/epntool_erase.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_repository.py $(HOST_DIR)/lib/epntool/epntool_repository.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_compat.py $(HOST_DIR)/lib/epntool/epntool_compat.py
 	$(INSTALL) -m 0644 $(HOST_EPNTOOL_PKGDIR)/epntool_packages.py $(HOST_DIR)/lib/epntool/epntool_packages.py

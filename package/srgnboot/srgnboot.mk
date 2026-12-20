@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-SRGNBOOT_VERSION = 9234f9ee3d5954baaa2c559afc3015f59edaf796
+SRGNBOOT_VERSION = bf4802cb82ff42def3ce1008a38c5f5acb0a9c11
 SRGNBOOT_SITE = ssh://git@github.com/rhodesepass/srgnboot.git
 SRGNBOOT_SITE_METHOD = git
 SRGNBOOT_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude='/build/' --exclude='__pycache__/'
@@ -16,10 +16,18 @@ define SRGNBOOT_BUILD_CMDS
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) CROSS_COMPILE="$(TARGET_CROSS)" \
 		IMAGES_DIR="$(BINARIES_DIR)" HOST_DIR="$(HOST_DIR)" PYTHON="$(HOST_DIR)/bin/python3" \
 		ZLIB_DIR="$(LIBZLIB_DIR)" LIBFDT_DIR="$(HOST_DTC_DIR)/libfdt"
+	$(TARGET_CC) -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os \
+		-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -ffunction-sections \
+		-fdata-sections -nostdlib -static -no-pie -Wl,--no-relax,--gc-sections,--build-id=none \
+		-DSRGNBOOT_PACKED -I$(@D) -I$(@D)/boot-common -T$(@D)/boot-common/recovery/link.ld \
+		$(SRGNBOOT_PKGDIR)/erase-nand.S $(SRGNBOOT_PKGDIR)/erase-nand.c \
+		$(@D)/nand.c $(@D)/boot-common/recovery/runtime.c -o $(@D)/build/erase-nand.elf
+	$(TARGET_OBJCOPY) -O binary $(@D)/build/erase-nand.elf $(@D)/build/erase-nand.bin
 endef
 
 define SRGNBOOT_INSTALL_IMAGES_CMDS
 	$(INSTALL) -D -m 0644 $(@D)/build/srgnboot.bin $(BINARIES_DIR)/srgnboot.bin
+	$(INSTALL) -D -m 0644 $(@D)/build/erase-nand.bin $(BINARIES_DIR)/erase-nand.bin
 endef
 
 $(eval $(generic-package))
