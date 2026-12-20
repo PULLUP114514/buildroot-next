@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -166,6 +167,49 @@ class CommandTest(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 epntool.flash_options(self.args("flash", "--only", "bmc", flag), self.images, usb)
 
+    def test_rebuild_during_fel_or_wifi_keeps_verified_bytes(self):
+        image = self.images / "boot.itb"
+        original = image.read_bytes()
+        changed = bytearray(original)
+        changed[(1 << 20) - 1] ^= 1  # Same length, still a valid boot FIT.
+        records = {name: {"sha256": hashlib.sha256((self.images / name).read_bytes()).hexdigest()}
+                   for name in ("boot.itb", "srgnboot.bin")}
+        manifest = {"board": "epass-next", "platform": "srgncity", "artifacts": records}
+        (self.images / "release-manifest.json").write_text(json.dumps(manifest))
+        usb = epntool.backend("flash")
+        port = self.root / "1-1"
+
+        def dfu(options, stages):
+            self.assertEqual(image.read_bytes(), changed)
+            self.assertNotEqual(options.images, self.images)
+            self.assertEqual((options.images / stages[0][1]).read_bytes(), original)
+
+        with patch.object(epntool, "backend", return_value=usb), patch.object(epntool, "need_tools"), \
+                patch.object(epntool, "flash_target", return_value=(port, False)), \
+                patch.object(epntool, "wait_flash_usb", side_effect=lambda *args: image.write_bytes(changed)), \
+                patch.object(usb, "flash_usb", side_effect=dfu) as write, patch.object(usb, "finish_fel"):
+            asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            write.assert_called_once()
+            self.assertFalse(write.call_args.args[0].images.exists())
+            with self.assertRaisesRegex(ValueError, "发布清单"):
+                asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            write.assert_called_once()
+
+        image.write_bytes(original)
+        ota = epntool.backend("ota")
+        info = dict(mode="ap", url="http://192.0.2.1", token="fixture")
+        with patch.object(epntool, "backend", return_value=ota), \
+                patch("epntool_device.provision_usb", return_value=info), \
+                patch("builtins.input", side_effect=lambda _: image.write_bytes(changed)), \
+                patch.object(ota.client, "update_transaction") as transfer:
+            args = self.args("ota-wifi", "--via", "usb", "--ap", "--no-rootfs")
+            asyncio.run(epntool.ota(args))
+            self.assertEqual(image.read_bytes(), changed)
+            self.assertEqual(transfer.await_args.args[2], [(original, 1)])
+            with self.assertRaisesRegex(ValueError, "发布清单"):
+                asyncio.run(epntool.ota(args))
+            transfer.assert_awaited_once()
+
     def test_only_logo_from_gear_skips_dfu_and_waits_for_enumeration(self):
         usb = epntool.backend("flash")
         for name in ("boot.itb", "opensbi.itb", "rootfs.ubi",
@@ -194,11 +238,11 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn("dfu-util", tools.call_args.args)
         write.assert_called_once()
         options = write.call_args.args[0]
-        self.assertEqual(options.boot_logo, self.images / "boot-logo.c8.gz")
+        self.assertEqual(options.boot_logo, options.images / "boot-logo.c8.gz")
         self.assertFalse(options.system or options.esp)
         self.assertEqual(options.esp_port, "/dev/ttyACM9")
         self.assertNotIn("--clear-ota-pending", usb.esp_command(options))
-        finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin",
+        finish.assert_called_once_with(port, options.images, 120, options.images / "uopbridge/bridge-srgncity.bin",
                                        nand_recovery=False)
         verify.assert_not_called()
 
@@ -220,8 +264,9 @@ class CommandTest(unittest.TestCase):
             peripherals = stack.enter_context(patch.object(usb, "flash_peripherals"))
             verify = stack.enter_context(patch("epntool_device.verify_system"))
             asyncio.run(epntool.flash(self.args("flash", "--only", "boot")))
+            options = nand.call_args.args[0]
             self.assertEqual(nand.call_args.args[1], [("boot", "boot.itb")])
-            finish.assert_called_once_with(port, self.images, 120, self.images / "uopbridge/bridge-srgncity.bin",
+            finish.assert_called_once_with(port, options.images, 120, options.images / "uopbridge/bridge-srgncity.bin",
                                            nand_recovery=False)
             verify.assert_not_called()
             peripherals.assert_not_called()
@@ -392,7 +437,7 @@ class CommandTest(unittest.TestCase):
                 options = order.peripherals.call_args.args[0]
                 self.assertEqual(options.esp_port, "/dev/ttyACM9")
                 self.assertIn("--clear-ota-pending", usb.esp_command(options))
-                self.assertEqual(options.boot_logo, self.images / "boot-logo.c8.gz")
+                self.assertEqual(options.boot_logo, options.images / "boot-logo.c8.gz")
                 self.assertEqual(options.esp, "--bmc" in flags)
                 self.assertEqual(order.finish.call_args.args[0], port)
                 after_dfu = wait_usb.await_args_list[2 if "request" in expected else 1]

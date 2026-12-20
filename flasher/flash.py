@@ -298,6 +298,42 @@ def prepare(args):
     return stages
 
 
+def snapshot(args, stages, directory):
+    """Pin every DFU and peripheral input before entering maintenance mode."""
+    source, images = args.images, Path(directory)
+
+    def copy(path, name):
+        target = images / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        return target
+
+    for _, name in stages:
+        copy(source / name, name)
+    if stages or args.boot_logo:
+        copy(source / "srgnboot.bin", "srgnboot.bin")
+    if args.boot_logo:
+        args.boot_logo = copy(args.boot_logo, "boot-logo.c8.gz")
+    if args.esp_image:
+        args.esp_image = copy(args.esp_image, "esp/epass_bmc.bin")
+    if args.esp_bootloader:
+        for name in ("partition-table.bin", "ota_data_initial.bin"):
+            sibling = args.esp_bootloader.with_name(name)
+            if sibling.is_file():
+                copy(sibling, "esp/" + name)
+        args.esp_bootloader = copy(args.esp_bootloader, "esp/bootloader.bin")
+    if args.factory:
+        copy(args.touch_image, "ch32-touch.bin")
+        openocd = args.openocd
+    bridge = "uopbridge/bridge-srgncity.bin"
+    args.bridge_bin = copy(args.bridge_bin, bridge) if args.bridge_bin.is_file() else images / bridge
+    args.images = images
+    # Check the bytes in the private copy, even when no release manifest exists.
+    prepare(args)
+    if args.factory:
+        args.openocd = openocd
+
+
 def esp_command(args, *, logo_result=None, model_result=None):
     cmd = [sys.executable, str(HERE / "flash_esp.py"), "--port", args.esp_port]
     if args.factory:
@@ -552,8 +588,15 @@ def flash_peripherals(args):
 def main():
     ap = parser()
     args = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="epass-images-") as directory:
+        run_flash(ap, args, directory)
+
+
+def run_flash(ap, args, directory):
     try:
         stages = prepare(args)
+        if not args.dry_run:
+            snapshot(args, stages, directory)
     except (ValueError, OSError) as error:
         ap.error(str(error))
     print(f"通道=USB，系统={[name for name, _ in stages]}，ESP={args.esp}")

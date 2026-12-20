@@ -50,6 +50,13 @@ epntool pair --forget <id|all>          # 删除本机保存的绑定记录
 
 本机绑定凭据保存在 `$XDG_CONFIG_HOME/epass/ble-bonds.json`（默认 `~/.config/epass/ble-bonds.json`，权限 `0600`）。完成配对后，`info`、`monitor`、`ota-ble`、`ota-wifi`、`flash`、`wifi --via ble`、`sync-time`、`boot`、`reset`、`fel` 等 BLE 命令会自动查本地凭证完成前向保密 `RESUME` 与全通道 AEAD 加解密；设备未配对或被板端清除绑定时，会提示重新运行 `epntool pair`。
 
+## 输入镜像
+
+USB 刷写会在主机临时目录保存本轮所选镜像的独立副本，完成或报错后清理。
+请预留足够的临时空间。无线升级将同一批字节保存在内存中。
+清单校验、生成传输摘要和刷写均使用已固定的内容。进入 FEL、配网或等待连接期间
+重新构建镜像不会改变本轮传输，使用新版镜像需要重新执行命令。
+
 ## USB 全量烧录
 
 `flash --via usb` 会在请求进入 FEL 前锁定 APP 的物理端口。指定

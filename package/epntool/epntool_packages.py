@@ -70,7 +70,7 @@ def result(args, job):
     raise TimeoutError(f"设备未确认，重连后运行 epntool package poll {job}")
 
 
-def verify_release(images, selected):
+def verify_release(images, selected, *, contents=None):
     path = images / "release-manifest.json"
     if not path.exists() and not (images / "packages/packages.json").exists():
         return
@@ -82,7 +82,8 @@ def verify_release(images, selected):
         record = manifest["artifacts"].get(name)
         if name == "ch32-touch.bin" and manifest.get("touch_firmware", {}).get("file") == name:
             record = manifest["touch_firmware"]
-        if not record or hashlib.sha256(Path(file).read_bytes()).hexdigest() != record["sha256"]:
+        data = Path(file).read_bytes() if contents is None else contents[file]
+        if not record or hashlib.sha256(data).hexdigest() != record["sha256"]:
             raise ValueError(f"发布清单与 {name} 不一致，请重新生成镜像")
 
 

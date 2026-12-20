@@ -662,16 +662,28 @@ async def flash(args):
     images = buildroot()
     usb = backend("flash")
     options, stages = flash_options(args, images, usb)
+    with tempfile.TemporaryDirectory(prefix="epntool-flash-") as directory:
+        usb.snapshot(options, stages, directory)
+        await flash_snapshot(args, images, usb, options, stages)
+
+
+async def flash_snapshot(args, source, usb, options, stages):
     from epntool_packages import verify_release
-    files = [images / filename for _,filename in stages]
-    if stages:
-        files += [images/"srgnboot.bin"]
-    if options.factory or options.initial_model is not None:
-        files.extend([options.esp_bootloader.with_name("partition-table.bin"),
-                      options.esp_bootloader.with_name("ota_data_initial.bin")])
+    images = options.images
+    files = [images / filename for _, filename in stages]
+    if stages or options.boot_logo:
+        files.append(images / "srgnboot.bin")
+    if options.esp_bootloader:
+        for name in ("partition-table.bin", "ota_data_initial.bin"):
+            file = options.esp_bootloader.with_name(name)
+            if file.exists() or options.factory or options.initial_model is not None:
+                files.append(file)
     if options.factory:
         files.append(options.touch_image)
-    verify_release(images, files + [f for f in (options.esp_image,options.esp_bootloader,options.boot_logo) if f])
+    files.extend(f for f in (options.esp_image, options.esp_bootloader, options.boot_logo) if f)
+    contents = {source / file.relative_to(images): file.read_bytes() for file in files}
+    verify_release(source, contents.keys(), contents=contents)
+    del contents
     bootloader = "及 bootloader" if options.esp_bootloader else ""
     if stages:
         print(f"USB DFU 写入 {' / '.join(name for name, _ in stages)}（{options.dfu_speed.upper()}）")
@@ -694,7 +706,7 @@ async def flash(args):
         elif stages and options.ram_bridge:
             print("DFU 成功后若仍停留在救援桥，检查并清除 BMC 的 ota_pending")
     if args.dry_run:
-        print(f"镜像校验通过：{images}")
+        print(f"镜像校验通过：{source}")
         print("入口探测：原生 FEL → uopbridge USB 桥 → 请求 FEL")
         if stages:
             print("由 srgnboot 直接运行 DFU")
@@ -910,7 +922,8 @@ async def ota(args):
     options = ota_options(args, images, module)
     from epntool_packages import verify_release
     files = [Path(item.split("=",1)[1]) for item in options.extra_images]
-    verify_release(images,files)
+    contents = {file: data for file, (data, _) in zip(files, options.loaded_images, strict=True)}
+    verify_release(images, files, contents=contents)
     print("OTA 更新：" + ", ".join(item.split("=", 1)[0] for item in options.extra_images))
     print("系统更新由 BMC 内的 srgnboot 直接执行。")
     if args.dry_run:

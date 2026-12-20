@@ -26,8 +26,9 @@ LOGO_MAX = 65536
 U32 = 0xFFFFFFFF
 
 
-def validate_firmware(path, *, role=None):
-    data = Path(path).read_bytes()
+def validate_firmware(path, *, role=None, data=None):
+    if data is None:
+        data = Path(path).read_bytes()
     if len(data) < 24 or data[0] != 0xE9:
         raise ValueError(f"{path}: missing or truncated ESP image header")
     if struct.unpack_from("<H", data, 12)[0] != 5:

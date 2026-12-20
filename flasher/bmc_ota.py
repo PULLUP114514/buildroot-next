@@ -484,7 +484,7 @@ def open_ble(args):
 
 
 async def run(args):
-    images = load_images(args)
+    images = getattr(args, "loaded_images", None) or load_images(args)
     url, token = getattr(args, 'url', None), getattr(args, 'token', None)
     wants_wifi = getattr(args, 'wifi_sta', None) is not None or getattr(args, 'wifi_ap', False)
     if wants_wifi:
