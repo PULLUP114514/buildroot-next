@@ -54,6 +54,7 @@ touch "$BASE/once"; exit 1''')
                  '/rom/usr/lib/epass/': 'rom/', '/usr/bin/': 'bin/', '/usr/sbin/': 'bin/',
                  '/root': 'root', '/var/run/': 'run/', '/run/': 'run/', '/dev/kmsg': 'log',
                  '/dev/mmcblk0': 'dev/mmcblk0', '/proc/mounts': 'mounts', '/tmp/appstart': 'appstart'}
+        src = src.replace('. /usr/sbin/sd-root || exit 1', 'sd_root() { return 1; }')
         import re
         src = re.sub('|'.join(map(re.escape, paths)), lambda m: str(self.base) + '/' + paths[m[0]], src)
         src = src.replace(' /sd', ' ' + str(self.base / 'sd')).replace('[ -b ', '[ -f ')
