@@ -1,4 +1,4 @@
-"""Exercise both inbox clients. To include the UI, cache its Buildroot source tarball in dl/."""
+"""Exercise both inbox clients using DRM_SRC or the cached drm_app_neo archive."""
 import base64
 import binascii
 import json
@@ -27,6 +27,20 @@ def record(seq, body=None):
                 b64=base64.b64encode(frame).decode())
 
 
+def drm_source(tmp):
+    if os.environ.get("DRM_SRC"):
+        return Path(os.environ["DRM_SRC"]).resolve()
+    version = re.search(r"EPASS_DRM_APP_VERSION = (\w+)",
+                        (DRM / "epass_drm_app.mk").read_text())[1]
+    archive = ROOT / "dl/epass_drm_app" / f"epass_drm_app-{version}.tar.gz"
+    if not archive.exists():
+        raise unittest.SkipTest("set DRM_SRC or cache the epass_drm_app source tarball")
+    with tarfile.open(archive) as tar:
+        tar.extractall(tmp, filter="data")
+    source, = Path(tmp).iterdir()
+    return source
+
+
 @unittest.skipUnless(shutil.which("cc"), "requires cc and zlib")
 class PassSync(unittest.TestCase):
     client = "cli"
@@ -39,16 +53,7 @@ class PassSync(unittest.TestCase):
         command = ["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
                    "-I", BOARD, Path(__file__).with_name("pass_sync.c")]
         if cls.client == "ui":
-            version = re.search(r"EPASS_DRM_APP_VERSION = (\w+)",
-                                (DRM / "epass_drm_app.mk").read_text())[1]
-            archive = ROOT / "dl/epass_drm_app" / f"epass_drm_app-{version}.tar.gz"
-            if not archive.exists():
-                raise unittest.SkipTest("cache the epass_drm_app source tarball to test the UI")
-            with tarfile.open(archive) as tar:
-                tar.extractall(tmp.name, filter="data")
-            source, = Path(tmp.name).iterdir()
-            subprocess.run([ROOT / "support/scripts/apply-patches.sh", "-s", source, DRM, "*.patch"],
-                           check=True)
+            source = drm_source(tmp.name)
             command.extend(["-DTEST_UI", "-DEPASS_PC_TARGET", "-DSTREETPASS_TEST",
                             '-DSP_STORE_DIR="store"', "-I", source / "src", "-ffunction-sections",
                             "-Wl,--gc-sections", source / "src/system/streetpass.c",
